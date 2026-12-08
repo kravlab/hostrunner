@@ -3,6 +3,7 @@ package watchtest_test
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"testing"
 
@@ -12,7 +13,13 @@ import (
 
 func containers(t *testing.T, r *watchtest.Runtime) []watch.Container {
 	t.Helper()
-	got, err := r.Containers(context.Background(), "/home/u/app")
+	return listed(t, r, "devcontainer.local_folder=/home/u/app")
+}
+
+// listed returns the containers r lists for the label filter filter.
+func listed(t *testing.T, r *watchtest.Runtime, filter string) []watch.Container {
+	t.Helper()
+	got, err := r.Containers(context.Background(), filter)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,6 +113,94 @@ func TestVolumeMountsCarryTheirVolumes(t *testing.T) {
 	if m := containers(t, r)[0].Mounts[0]; m.Volume == nil || m.VolumeErr != nil {
 		t.Fatalf("v again: got %+v; want its volume", m)
 	}
+}
+
+// A container whose labels no test set belongs to every workspace: it is
+// listed for any filter, carrying the label the filter names.
+func TestContainerWithoutSetLabelsCarriesTheFiltersLabel(t *testing.T) {
+	r := &watchtest.Runtime{}
+	r.Start("c")
+	for filter, want := range map[string]map[string]string{
+		"devcontainer.local_folder=/home/u/app": {"devcontainer.local_folder": "/home/u/app"},
+		"com.example.id=a=b":                    {"com.example.id": "a=b"},
+		"devcontainer.config_file":              {"devcontainer.config_file": ""},
+	} {
+		if got := listed(t, r, filter); len(got) != 1 || !maps.Equal(got[0].Labels, want) {
+			t.Fatalf("filter %s: got %+v; want c with labels %v", filter, got, want)
+		}
+	}
+}
+
+// A name=value filter lists, as docker does, only the containers that
+// carry that label with that value, each with the labels SetLabels set.
+func TestSetLabelsSelectByANameValueFilter(t *testing.T) {
+	r := &watchtest.Runtime{}
+	own := map[string]string{"devcontainer.local_folder": "/home/u/app", "devcontainer.config_file": "/home/u/app/.devcontainer/devcontainer.json"}
+	r.SetLabels("own", own)
+	r.SetLabels("other", map[string]string{"devcontainer.local_folder": "/home/u/other"})
+	r.SetLabels("bare", map[string]string{"devcontainer.config_file": "/home/u/app/.devcontainer/devcontainer.json"})
+	r.Start("own")
+	r.Start("other")
+	r.Start("bare")
+	got := listed(t, r, "devcontainer.local_folder=/home/u/app")
+	if len(got) != 1 || got[0].ID != "own" || !maps.Equal(got[0].Labels, own) {
+		t.Fatalf("got %+v; want only own, with labels %v", got, own)
+	}
+}
+
+// A bare label name as the filter lists, as docker does, the containers
+// that carry that label, whatever its value.
+func TestSetLabelsSelectByABareNameFilter(t *testing.T) {
+	r := &watchtest.Runtime{}
+	r.SetLabels("a", map[string]string{"devcontainer.config_file": "/home/u/app/.devcontainer/devcontainer.json"})
+	r.SetLabels("b", map[string]string{"devcontainer.config_file": ""})
+	r.SetLabels("none", map[string]string{"devcontainer.local_folder": "/home/u/app"})
+	r.Start("a")
+	r.Start("b")
+	r.Start("none")
+	if got := ids(listed(t, r, "devcontainer.config_file")); !slices.Equal(got, []string{"a", "b"}) {
+		t.Fatalf("got %v; want a and b", got)
+	}
+}
+
+func TestContainersReturnCopiesOfLabels(t *testing.T) {
+	r := &watchtest.Runtime{}
+	in := map[string]string{"devcontainer.local_folder": "/home/u/app"}
+	r.SetLabels("c", in)
+	r.Start("c")
+	in["devcontainer.local_folder"] = "/changed by the caller of SetLabels"
+	first := containers(t, r)
+	if len(first) != 1 {
+		t.Fatalf("got %+v; want c, its labels unchanged by the caller of SetLabels", first)
+	}
+	first[0].Labels["devcontainer.local_folder"] = "/changed by the caller of Containers"
+	if got := containers(t, r); len(got) != 1 || got[0].Labels["devcontainer.local_folder"] != "/home/u/app" {
+		t.Fatalf("got %+v; want c with its labels unchanged", got)
+	}
+}
+
+// A container reports the name SetName gave it, kept across Stop and
+// Start and remembered for an id that does not exist yet; one no name was
+// set for reports none.
+func TestSetNameIsReportedAcrossStartAndStop(t *testing.T) {
+	r := &watchtest.Runtime{}
+	r.SetName("a", "app-devcontainer-1")
+	r.Start("a")
+	r.Start("b")
+	r.Stop("a")
+	r.Start("a")
+	if got := containers(t, r); len(got) != 2 || got[0].Name != "app-devcontainer-1" || got[1].Name != "" {
+		t.Fatalf("got %+v; want a named app-devcontainer-1 and b without a name", got)
+	}
+}
+
+// ids returns the IDs of containers, in their order.
+func ids(containers []watch.Container) []string {
+	var out []string
+	for _, c := range containers {
+		out = append(out, c.ID)
+	}
+	return out
 }
 
 // Panic makes the next Containers call panic with the value given, and

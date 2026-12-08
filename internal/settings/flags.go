@@ -14,8 +14,11 @@ import (
 // has --settings; a command that knows a workspace also has
 // --workspace-settings. Each key the command takes has its flag
 // (--rules-file, --grace, --stop-timeout and so on); --rules-file also
-// has the synonym --config, and a bool key both its flag and the flag
-// negating it (--reread and --no-reread). Register them, parse, then
+// has the synonym --config, a bool key both its flag and the flag
+// negating it (--reread and --no-reread), and a list key a flag each use
+// of which adds one entry (--id-label a=b --id-label c=d). --config-file,
+// the devcontainer config, is not --config: unlike --rules-file, its
+// relative path is read against the workspace. Register them, parse, then
 // resolve.
 type Flags struct {
 	fs            *flag.FlagSet
@@ -26,6 +29,8 @@ type Flags struct {
 	bools         map[string]*bool          // by key name
 	ints          map[string]*int           // by key name
 	choices       map[string]*string        // by key name
+	lists         map[string]*list          // by key name
+	texts         map[string]*string        // the kindString flags, by key name
 	negated       map[string]*bool          // the --no- flags, by key name
 	scopes        scopes                    // the keys the command takes, which alone are read
 }
@@ -33,8 +38,9 @@ type Flags struct {
 // FlagError is a settings flag given a value no setting can take
 // (`--grace: must be positive`, `--approve-tail-lines: must not be
 // negative`), or --reread with --no-reread, or --rules-file with
-// --config, as the resolving methods of Flags return it, so a caller can
-// tell it from an invalid variable or file and add its usage.
+// --config, or --config-file with an --id-label of another config, as the
+// resolving methods of Flags return it, so a caller can tell it from an
+// invalid variable or file and add its usage.
 type FlagError struct{ err error }
 
 // Error is the problem with the flag, naming it.
@@ -95,6 +101,8 @@ func (f *Flags) register(fs *flag.FlagSet, flagged []key, in ...scope) {
 	f.bools, f.negated = map[string]*bool{}, map[string]*bool{}
 	f.ints = map[string]*int{}
 	f.choices = map[string]*string{}
+	f.lists = map[string]*list{}
+	f.texts = map[string]*string{}
 	fs.StringVar(&f.file, "settings", "", "host settings file (default $XDG_CONFIG_HOME/hostrunner/settings.yaml)")
 	if f.scopes.knowWorkspace() {
 		fs.StringVar(&f.workspaceFile, "workspace-settings", "", "workspace settings file (default <workspace>/.devcontainer/hostrunner.yaml)")
@@ -118,6 +126,11 @@ func (f *Flags) register(fs *flag.FlagSet, flagged []key, in ...scope) {
 			f.ints[k.name] = (*int)(&n)
 		case kindChoice:
 			f.choices[k.name] = fs.String(k.flagName(), k.get(&defaults).(string), k.usage)
+		case kindList:
+			f.lists[k.name] = &list{}
+			fs.Var(f.lists[k.name], k.flagName(), k.usage)
+		case kindString:
+			f.texts[k.name] = fs.String(k.flagName(), "", k.usage)
 		}
 	}
 }
@@ -145,6 +158,18 @@ func (d *decimal) Set(s string) error {
 	return nil
 }
 
+// list is the value of a list flag: each use adds one entry.
+type list []string
+
+// String writes the entries as Go quotes them: ["a=b" "c=d"].
+func (l *list) String() string { return fmt.Sprintf("%q", []string(*l)) }
+
+// Set adds s as an entry.
+func (l *list) Set(s string) error {
+	*l = append(*l, s)
+	return nil
+}
+
 // Resolve returns the settings of the parsed command line for the
 // workspace at the host path workspace, those ResolveHost does not
 // resolve, each key taken from the highest source that sets it: its
@@ -167,9 +192,11 @@ func (f *Flags) Resolve(getenv func(string) string, workspace string) (Resolved,
 }
 
 // ResolveAsGiven is Resolve, except that when the flags set every key
-// serve takes neither the variables nor any file is read: a daemon its
-// `up` started with every setting as a flag runs with them as given. It
-// returns the Settings alone: serve warns of no ignored rules file.
+// serve takes but the optional ones (the container selector's) neither
+// the variables nor any file is read: a daemon its `up` started with
+// every setting as a flag runs with them as given, its container
+// selector unset unless a flag sets it. It returns the Settings alone:
+// serve warns of no ignored rules file.
 func (f *Flags) ResolveAsGiven(getenv func(string) string, workspace string) (Settings, error) {
 	in := f.scopes.workspaceSettable()
 	flags, err := f.given(in)
@@ -177,13 +204,15 @@ func (f *Flags) ResolveAsGiven(getenv func(string) string, workspace string) (Se
 		return Settings{}, err
 	}
 	for _, k := range keysOf(scopeDaemon) {
-		if _, given := flags[k.name]; !given {
+		if _, given := flags[k.name]; !given && !k.optional {
 			r, err := resolve(in, flags, f.file, f.workspaceFile, workspace, getenv)
 			return r.Settings, err
 		}
 	}
 	s := defaults(workspace)
-	apply(&s, flags)
+	if err := stack(&s, workspace, getenv, flags); err != nil {
+		return Settings{}, err
+	}
 	return s, nil
 }
 
@@ -215,10 +244,13 @@ func (f *Flags) given(in scopes) (layer, error) {
 
 // layer returns the keys the parsed command line sets: only flags given
 // count, even with their default value. A path is made absolute against
-// the current directory. A duration at or below zero (`--grace: must be
-// positive`), an integer below zero (`--approve-tail-lines: must not be
-// negative`), an empty path, --reread with --no-reread and a flag with
-// its synonym (--rules-file with --config) are *FlagErrors.
+// the current directory, but that of a key marked flagInWorkspace, which
+// stack reads against the workspace. A duration at or below zero
+// (`--grace: must be positive`), an integer below zero
+// (`--approve-tail-lines: must not be negative`), an empty path, a value
+// a key's own check refuses (see setValidated), --reread with --no-reread
+// and a flag with its synonym (--rules-file with --config) are
+// *FlagErrors.
 func (f *Flags) layer() (layer, error) {
 	l := layer{}
 	var err error
@@ -244,6 +276,10 @@ func (f *Flags) layer() (layer, error) {
 				err = &FlagError{fmt.Errorf("--%s: %w", fl.Name, errEmptyPath)}
 				return
 			}
+			if mustLookup(name).flagInWorkspace { // read against the workspace (see flagPaths)
+				l[name] = fl.Value.String()
+				return
+			}
 			p, absErr := filepath.Abs(fl.Value.String())
 			if absErr != nil {
 				err = &FlagError{fmt.Errorf("--%s: %w", fl.Name, absErr)}
@@ -252,6 +288,10 @@ func (f *Flags) layer() (layer, error) {
 			l[name] = p
 		case f.choices[name] != nil:
 			err = f.setChoice(l, name, fl.Name)
+		case f.lists[name] != nil:
+			err = setValidated(l, mustLookup(name), fl.Name, []string(*f.lists[name]))
+		case f.texts[name] != nil:
+			err = setValidated(l, mustLookup(name), fl.Name, *f.texts[name])
 		case f.bools[name] != nil:
 			err = setBool(l, name, *f.bools[name]) // --reread=X rereads X
 		case negating && f.negated[negatedName] != nil:
@@ -288,6 +328,18 @@ func (f *Flags) setChoice(l layer, name, flagName string) error {
 		return &FlagError{fmt.Errorf("--%s: %w", flagName, err)}
 	}
 	l[name] = v
+	return nil
+}
+
+// setValidated sets the key k in l to v, the value of its flag,
+// flagName; a value k's own check (valid) refuses (`--id-label: id label
+// "ab": no '=' between name and value`) is a *FlagError.
+func setValidated(l layer, k key, flagName string, v any) error {
+	v, err := k.validated(v)
+	if err != nil {
+		return &FlagError{fmt.Errorf("--%s: %w", flagName, err)}
+	}
+	l[k.name] = v
 	return nil
 }
 

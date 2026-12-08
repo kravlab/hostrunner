@@ -1,10 +1,13 @@
 // Package watch follows a devcontainer's lifecycle through the container
 // runtime, so the daemon can exit once its container is gone.
 //
-// Containers are identified by the devcontainer.local_folder label, which
-// the devcontainer tooling puts on every container of a workspace. Keying
-// on the label rather than a container ID lets a rebuild (old container
-// removed, new one started) keep the same daemon.
+// Containers are identified by the daemon's container selector (see
+// package selector and CONTEXT.md): the id labels the devcontainer tooling
+// puts on the containers of one devcontainer config, by default the
+// workspace's devcontainer.local_folder label, and optionally a
+// devcontainer id. The armed containers are only ever among those it
+// picks. Keying on labels rather than a container ID lets a rebuild (old
+// container removed, new one started) keep the same daemon.
 package watch
 
 import (
@@ -18,13 +21,13 @@ import (
 	"os/exec"
 	"path"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/kravlab/hostrunner/internal/contain"
 	"github.com/kravlab/hostrunner/internal/procgroup"
+	"github.com/kravlab/hostrunner/internal/selector"
 )
 
 // Errors Run returns when it gives up.
@@ -37,10 +40,16 @@ var (
 // has not attached since the last arm.
 var ErrNotAttached = errors.New("not attached to the armed container since the last arm")
 
-// Container is what a runtime reports about one container of the
-// workspace.
+// Container is what a runtime reports about one container it lists.
 type Container struct {
-	ID      string
+	ID string
+	// Name is the container's name as the runtime reports it; empty when
+	// it reports none.
+	Name string
+	// Labels are the container's labels, name to value, as the runtime
+	// reports them; the container selector picks by them (see
+	// Config.Selector).
+	Labels  map[string]string
 	Running bool
 	// Pid is the host process ID of the container's init process as the
 	// runtime reports it; 0 when it does not run, and while it restarts.
@@ -113,11 +122,17 @@ type Volume struct {
 	Options map[string]string
 }
 
-// Runtime lists a workspace's containers, stopped ones included: a stopped
+// Runtime lists containers by a label, stopped ones included: a stopped
 // container keeps its start time, so one that ran between two polls is
-// still seen. An error means the runtime did not answer.
+// still seen.
 type Runtime interface {
-	Containers(ctx context.Context, workspace string) ([]Container, error)
+	// Containers lists the containers carrying the label filter names, in
+	// every state: filter is `name=value` for that label with that value,
+	// or a bare name for that label with any value, as a container
+	// selector's Filter gives it. Each container comes with its labels; the
+	// selector itself is applied by the Watcher. An error means the runtime
+	// did not answer.
+	Containers(ctx context.Context, filter string) ([]Container, error)
 	// MountTable returns the live mount table of the process pid, in the
 	// order of mountinfo: a later entry is mounted over an earlier one at
 	// the same point. The error wraps ErrProcessGone when the process does
@@ -127,7 +142,13 @@ type Runtime interface {
 
 // Config tunes a Watcher.
 type Config struct {
-	Workspace    string        // host workspace folder (the label value)
+	Workspace string // host workspace folder, which logs name
+	// Selector is the container selector that picks the workspace's
+	// containers the watcher follows; the others are never armed, joined,
+	// counted for absence or returned by Live. Nil means the selector of
+	// Workspace without settings, which picks the containers whose
+	// devcontainer.local_folder label is Workspace.
+	Selector     *selector.Selector
 	PollInterval time.Duration // how often runtimes are queried
 	// StoppedInspectionMaxAge is how old an inspection that found an armed
 	// container stopped may be before Live inspects it again; zero means
@@ -157,8 +178,8 @@ type Config struct {
 	Armed func(armedAt time.Time)
 }
 
-// Watcher follows one workspace's armed container: the container the last
-// arm was for.
+// Watcher follows one devcontainer's armed containers: the containers the
+// last arm was for, among those its container selector picks.
 //
 // It is waiting after an arm, attached once it knows the armed container,
 // and ends once that container has been observed absent for Grace, counted
@@ -221,6 +242,9 @@ func (w *Watcher) setStopped(armedAt time.Time, stopped bool) {
 
 // New returns a Watcher over runtimes, armed now.
 func New(runtimes []Runtime, cfg Config, log *slog.Logger) *Watcher {
+	if cfg.Selector == nil {
+		cfg.Selector = workspaceSelector(cfg.Workspace)
+	}
 	return &Watcher{
 		runtimes:  runtimes,
 		cfg:       cfg,
@@ -229,6 +253,16 @@ func New(runtimes []Runtime, cfg Config, log *slog.Logger) *Watcher {
 		failing:   make(map[Runtime]bool),
 		armedAt:   time.Now(),
 	}
+}
+
+// workspaceSelector returns the container selector of workspace without
+// settings.
+func workspaceSelector(workspace string) *selector.Selector {
+	s, err := selector.New(workspace, nil, "", "")
+	if err != nil { // selector.New fails on settings only, and none are given
+		panic(err)
+	}
+	return s
 }
 
 // Arm makes a running Watcher wait for a container started from now on,
@@ -513,8 +547,9 @@ func (a *arming) armed(inspected inspection) []tracked {
 }
 
 // copyContainer returns a copy of c that shares nothing with it: its
-// mounts, their volumes and its live mount points are copied too.
+// labels, mounts, their volumes and its live mount points are copied too.
 func copyContainer(c Container) Container {
+	c.Labels = maps.Clone(c.Labels)
 	c.Mounts = slices.Clone(c.Mounts)
 	for i, m := range c.Mounts {
 		if m.Volume != nil {
@@ -654,19 +689,21 @@ func (in inspection) tracked(i int) tracked {
 // it did not answer.
 type runtimeAnswer struct {
 	rt         Runtime     // the runtime queried
-	containers []Container // the workspace's containers it reported; nil when err is set
+	containers []Container // the containers it reported that the selector picks; nil when err is set
 	err        error       // why it did not answer; nil when it did
 }
 
-// pollRuntimes queries every runtime, each within QueryTimeout, and returns
-// their answers in the order of the runtimes. It keeps no state, so it is
-// safe for concurrent use.
+// pollRuntimes queries every runtime, each within QueryTimeout, for the
+// containers of the container selector's filter, and returns their
+// answers in the order of the runtimes, each with only the containers the
+// selector picks. It keeps no state, so it is safe for concurrent use.
 func (w *Watcher) pollRuntimes(ctx context.Context) []runtimeAnswer {
 	answers := make([]runtimeAnswer, 0, len(w.runtimes))
 	for _, rt := range w.runtimes {
 		qctx, cancel := context.WithTimeout(ctx, w.cfg.QueryTimeout)
-		found, err := rt.Containers(qctx, w.cfg.Workspace)
+		found, err := rt.Containers(qctx, w.cfg.Selector.Filter())
 		cancel()
+		found = slices.DeleteFunc(found, func(c Container) bool { return !w.cfg.Selector.Picks(c.Labels) })
 		answers = append(answers, runtimeAnswer{rt: rt, containers: found, err: err})
 	}
 	return answers
@@ -740,11 +777,29 @@ type CLI struct {
 	env    Environment
 }
 
-// Containers lists the containers carrying the workspace's
-// devcontainer.local_folder label, in every state, then inspects them and
-// the volumes their mounts name (see inspectVolumes).
-func (c CLI) Containers(ctx context.Context, workspace string) ([]Container, error) {
-	out, _, err := c.run(ctx, "ps", "-aq", "--filter", "label=devcontainer.local_folder="+workspace)
+// inspectFormat is the format CLI.Containers inspects containers with: one
+// JSON object per container, every field through {{json}}, as labels hold
+// any string, spaces included. Docker and podman both name the fields
+// ID, Name, State.Running, State.Pid, State.StartedAt, Config.Labels and
+// Mounts. The id is .ID, not .Id: podman rewrites .Id only in a bare
+// {{.Id}}, and docker's .ID is its field. {{json}} renders docker's start
+// time, a string, and podman's, a time.Time, alike, as RFC 3339.
+const inspectFormat = `{"Id":{{json .ID}},"Name":{{json .Name}},"Running":{{json .State.Running}},"Pid":{{json .State.Pid}},` +
+	`"StartedAt":{{json .State.StartedAt}},"Labels":{{json .Config.Labels}},"Mounts":{{json .Mounts}}}`
+
+// Containers lists the containers carrying the label filter names, in
+// every state, then inspects them and the volumes their mounts name (see
+// inspectVolumes). The listing takes filter as its one label filter; the
+// caller applies the rest of its container selector to the labels each
+// container is reported with, its config labels (nil when it has none).
+// A name is reported without the leading '/' docker prints and podman
+// does not, so both report it alike.
+//
+// A container removed between the listing and the inspection is absent;
+// any other failed inspection, or a line of it that is not a container,
+// is an error. Mounts that cannot be read are that container's MountsErr.
+func (c CLI) Containers(ctx context.Context, filter string) ([]Container, error) {
+	out, _, err := c.run(ctx, "ps", "-aq", "--filter", "label="+filter)
 	if err != nil {
 		return nil, err
 	}
@@ -752,10 +807,7 @@ func (c CLI) Containers(ctx context.Context, workspace string) ([]Container, err
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	// json renders docker's string and podman's time.Time alike, as RFC 3339.
-	args := append([]string{"inspect", "--type", "container", "--format",
-		"{{.Id}} {{.State.Running}} {{.State.Pid}} {{json .State.StartedAt}} {{json .Mounts}}"}, ids...)
-	out, stderr, err := c.run(ctx, args...)
+	out, stderr, err := c.run(ctx, append([]string{"inspect", "--type", "container", "--format", inspectFormat}, ids...)...)
 	// A container removed since the listing fails the inspection but not
 	// the others: it is absent. Any other failure is the runtime's.
 	if err != nil && !strings.Contains(strings.ToLower(stderr), "no such container") {
@@ -763,22 +815,24 @@ func (c CLI) Containers(ctx context.Context, workspace string) ([]Container, err
 	}
 	var found []Container
 	for line := range strings.Lines(out) {
-		// The mounts are JSON and may hold spaces, so they are the rest of the line.
-		fields := strings.SplitN(strings.TrimRight(line, "\r\n"), " ", 5)
-		if len(fields) < 4 {
-			return nil, fmt.Errorf("%s inspect: unexpected line %q", c.Binary, line)
+		var inspected struct {
+			ID        string `json:"Id"`
+			Name      string
+			Running   bool
+			Pid       int
+			StartedAt time.Time
+			Labels    map[string]string
+			Mounts    json.RawMessage
 		}
-		pid, perr := strconv.Atoi(fields[2])
-		if perr != nil {
-			return nil, fmt.Errorf("%s inspect: pid %s: %w", c.Binary, fields[2], perr)
+		if err := json.Unmarshal([]byte(line), &inspected); err != nil {
+			return nil, fmt.Errorf("%s inspect: unexpected line %q: %w", c.Binary, line, err)
 		}
-		started, perr := parseStartedAt(fields[3])
-		if perr != nil {
-			return nil, fmt.Errorf("%s inspect: %w", c.Binary, perr)
+		container := Container{
+			ID: inspected.ID, Name: strings.TrimPrefix(inspected.Name, "/"), Labels: inspected.Labels,
+			Running: inspected.Running, Pid: inspected.Pid, StartedAt: inspected.StartedAt,
 		}
-		container := Container{ID: fields[0], Running: fields[1] == "true", Pid: pid, StartedAt: started}
-		if len(fields) == 5 {
-			container.Mounts, container.MountsErr = parseMounts(fields[4])
+		if len(inspected.Mounts) > 0 {
+			container.Mounts, container.MountsErr = parseMounts(inspected.Mounts)
 		} else {
 			container.MountsErr = errors.New("no mounts reported")
 		}
@@ -889,19 +943,10 @@ func (c CLI) run(ctx context.Context, args ...string) (stdout, stderr string, er
 	return string(out), stderr, err
 }
 
-// parseStartedAt reads a start time as {{json}} renders it.
-func parseStartedAt(raw string) (time.Time, error) {
-	var t time.Time
-	if err := json.Unmarshal([]byte(raw), &t); err != nil {
-		return time.Time{}, fmt.Errorf("start time %s: %w", raw, err)
-	}
-	return t, nil
-}
-
 // parseMounts reads mounts as {{json .Mounts}} renders them: docker and
 // podman both name a mount's keys Type, Name (a volume's), Source,
 // Destination and RW. null is no mounts.
-func parseMounts(raw string) ([]Mount, error) {
+func parseMounts(raw json.RawMessage) ([]Mount, error) {
 	var parsed []struct {
 		Type        string
 		Name        string
@@ -909,7 +954,7 @@ func parseMounts(raw string) ([]Mount, error) {
 		Destination string
 		RW          bool
 	}
-	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil, err
 	}
 	var mounts []Mount

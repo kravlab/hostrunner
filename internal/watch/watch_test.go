@@ -17,6 +17,7 @@ import (
 
 	"github.com/kravlab/hostrunner/internal/procgroup"
 	"github.com/kravlab/hostrunner/internal/procgroup/procgrouptest"
+	"github.com/kravlab/hostrunner/internal/selector"
 	"github.com/kravlab/hostrunner/internal/watch"
 	"github.com/kravlab/hostrunner/internal/watch/watchtest"
 )
@@ -569,11 +570,18 @@ const (
 	dataVolume = `echo '{"CreatedAt":"2026-10-09T10:00:00Z","Driver":"local","Labels":null,"Mountpoint":"/var/lib/example/volumes/data/_data","Name":"data","Options":{"device":"/home/u/data","o":"bind","type":"none"},"Scope":"local"}'`
 )
 
+// inspectFormat is the format the watch.CLI runtime inspects containers
+// with: one JSON object per container.
+const inspectFormat = `{"Id":{{json .ID}},"Name":{{json .Name}},"Running":{{json .State.Running}},"Pid":{{json .State.Pid}},` +
+	`"StartedAt":{{json .State.StartedAt}},"Labels":{{json .Config.Labels}},"Mounts":{{json .Mounts}}}`
+
 // fakeCLI writes an executable that answers a container listing for
-// workspace with containers a (running, with mountsOfA) and b (stopped, its
-// start time with an offset as podman prints it, without mounts), and their
-// inspection in the format the watch.CLI runtime asks for. With bErr set,
-// inspecting b fails with that message instead, as when it is gone by then.
+// workspace with containers a (running, with mountsOfA, named as docker
+// names it, with labels whose values hold a space and a '=') and b
+// (stopped, its start time with an offset as podman prints it, without
+// mounts, named as podman names it), and their inspection in
+// inspectFormat. With bErr set, inspecting b fails with that message
+// instead, as when it is gone by then.
 func fakeCLI(t *testing.T, workspace, bErr string) string {
 	t.Helper()
 	return fakeCLIMounts(t, workspace, bErr, mountsOfA, noMounts)
@@ -590,7 +598,8 @@ func fakeCLIMounts(t *testing.T, workspace, bErr, mountsA, mountsB string) strin
 func fakeCLIVolumes(t *testing.T, workspace, bErr, mountsA, mountsB, volume string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "fakert")
-	inspectB := `echo 'b false 0 "2026-10-09T12:00:05.5+02:00" ` + mountsB + `'`
+	inspectB := `printf '%s\n' '{"Id":"b","Name":"app-b","Running":false,"Pid":0,"StartedAt":"2026-10-09T12:00:05.5+02:00",` +
+		`"Labels":{"devcontainer.local_folder":"` + workspace + `"},"Mounts":` + mountsB + `}'`
 	if bErr != "" {
 		inspectB = `echo '` + bErr + `' >&2; status=1`
 	}
@@ -600,8 +609,9 @@ case "$*" in
 "ps -aq --filter label=devcontainer.local_folder=` + workspace + `")
 	echo a; echo b ;;
 "ps -aq --filter label=devcontainer.local_folder="*) ;;
-"inspect --type container --format {{.Id}} {{.State.Running}} {{.State.Pid}} {{json .State.StartedAt}} {{json .Mounts}} a b")
-	echo 'a true 4242 "2026-10-09T10:00:00.123456789Z" ` + mountsA + `'
+'inspect --type container --format ` + inspectFormat + ` a b')
+	printf '%s\n' '{"Id":"a","Name":"/app-a","Running":true,"Pid":4242,"StartedAt":"2026-10-09T10:00:00.123456789Z",` +
+		`"Labels":{"devcontainer.local_folder":"` + workspace + `","note":"two words","expr":"x=y"},"Mounts":` + mountsA + `}'
 	` + inspectB + ` ;;
 "volume inspect --format {{json .}} data")
 	` + volume + ` ;;
@@ -617,7 +627,7 @@ exit $status
 
 func TestCLIRuntimeListsWorkspaceContainersInEveryState(t *testing.T) {
 	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "")}
-	got, err := rt.Containers(context.Background(), "/home/u/app")
+	got, err := rt.Containers(context.Background(), "devcontainer.local_folder=/home/u/app")
 	want := []watch.Container{
 		{ID: "a", Running: true, StartedAt: time.Date(2026, 10, 9, 10, 0, 0, 123456789, time.UTC)},
 		{ID: "b", Running: false, StartedAt: time.Date(2026, 10, 9, 10, 0, 5, 500000000, time.UTC)},
@@ -627,9 +637,36 @@ func TestCLIRuntimeListsWorkspaceContainersInEveryState(t *testing.T) {
 	}
 }
 
+// The listing takes the container selector's filter as its one label
+// filter, a bare label name as well as `name=value`.
+func TestCLIRuntimeListsWithTheOneLabelFilterGiven(t *testing.T) {
+	for _, filter := range []string{"devcontainer.local_folder=/home/u/my app", "devcontainer.config_file"} {
+		t.Run(filter, func(t *testing.T) {
+			dir := t.TempDir()
+			path, argsFile := filepath.Join(dir, "fakert"), filepath.Join(dir, "args")
+			script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + argsFile + "'\n"
+			if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := (watch.CLI{Binary: path}).Containers(context.Background(), filter); err != nil || len(got) != 0 {
+				t.Fatalf("got %v, %v; want none, nil", got, err)
+			}
+			recorded, err := os.ReadFile(argsFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := strings.Split(strings.TrimSuffix(string(recorded), "\n"), "\n")
+			want := []string{"ps", "-aq", "--filter", "label=" + filter}
+			if !slices.Equal(got, want) {
+				t.Fatalf("listed with %q; want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestCLIRuntimeReportsTheInitProcessOfEachContainer(t *testing.T) {
 	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "")}
-	got, err := rt.Containers(context.Background(), "/home/u/app")
+	got, err := rt.Containers(context.Background(), "devcontainer.local_folder=/home/u/app")
 	if err != nil || len(got) != 2 {
 		t.Fatalf("got %v, %v; want two containers, nil", got, err)
 	}
@@ -638,9 +675,58 @@ func TestCLIRuntimeReportsTheInitProcessOfEachContainer(t *testing.T) {
 	}
 }
 
+// Labels hold any string, spaces and '=' included.
+func TestCLIRuntimeReportsLabels(t *testing.T) {
+	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "")}
+	got, err := rt.Containers(context.Background(), "devcontainer.local_folder=/home/u/app")
+	if err != nil || len(got) != 2 {
+		t.Fatalf("got %v, %v; want two containers, nil", got, err)
+	}
+	wantA := map[string]string{"devcontainer.local_folder": "/home/u/app", "note": "two words", "expr": "x=y"}
+	if !maps.Equal(got[0].Labels, wantA) {
+		t.Fatalf("a: got labels %v; want %v", got[0].Labels, wantA)
+	}
+	wantB := map[string]string{"devcontainer.local_folder": "/home/u/app"}
+	if !maps.Equal(got[1].Labels, wantB) {
+		t.Fatalf("b: got labels %v; want %v", got[1].Labels, wantB)
+	}
+}
+
+// Docker reports a name as /app-a and podman as app-b; both are reported
+// without the slash.
+func TestCLIRuntimeReportsNames(t *testing.T) {
+	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "")}
+	got, err := rt.Containers(context.Background(), "devcontainer.local_folder=/home/u/app")
+	if err != nil || len(got) != 2 {
+		t.Fatalf("got %v, %v; want two containers, nil", got, err)
+	}
+	if got[0].Name != "app-a" || got[1].Name != "app-b" {
+		t.Fatalf("got names %q (docker's /app-a), %q (podman's app-b); want app-a, app-b", got[0].Name, got[1].Name)
+	}
+}
+
+// A container without labels, which the runtime reports as null, is
+// reported with none.
+func TestCLIRuntimeReportsAContainerWithoutLabels(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fakert")
+	script := `#!/bin/sh
+case "$1" in
+ps) echo a ;;
+inspect) echo '{"Id":"a","Name":"/app-a","Running":true,"Pid":4242,"StartedAt":"2026-10-09T10:00:00Z","Labels":null,"Mounts":null}' ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err := (watch.CLI{Binary: path}).Containers(context.Background(), "devcontainer.config_file")
+	if err != nil || len(got) != 1 || got[0].ID != "a" || len(got[0].Labels) != 0 {
+		t.Fatalf("got %+v, %v; want a without labels, nil", got, err)
+	}
+}
+
 func TestCLIRuntimeReportsMounts(t *testing.T) {
 	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "")}
-	got, err := rt.Containers(context.Background(), "/home/u/app")
+	got, err := rt.Containers(context.Background(), "devcontainer.local_folder=/home/u/app")
 	if err != nil || len(got) != 2 {
 		t.Fatalf("got %v, %v; want two containers, nil", got, err)
 	}
@@ -660,8 +746,8 @@ func TestCLIRuntimeReportsMounts(t *testing.T) {
 }
 
 func TestCLIRuntimeReportsUnparsableMountsPerContainer(t *testing.T) {
-	rt := watch.CLI{Binary: fakeCLIMounts(t, "/home/u/app", "", mountsOfA, "{not json")}
-	got, err := rt.Containers(context.Background(), "/home/u/app")
+	rt := watch.CLI{Binary: fakeCLIMounts(t, "/home/u/app", "", mountsOfA, `"not a list"`)}
+	got, err := rt.Containers(context.Background(), "devcontainer.local_folder=/home/u/app")
 	if err != nil || len(got) != 2 {
 		t.Fatalf("got %v, %v; want two containers, nil", got, err)
 	}
@@ -682,13 +768,13 @@ func TestCLIRuntimeReportsMissingMountsField(t *testing.T) {
 	script := `#!/bin/sh
 case "$1" in
 ps) echo a ;;
-inspect) echo 'a true 4242 "2026-10-09T10:00:00Z"' ;;
+inspect) echo '{"Id":"a","Name":"/app-a","Running":true,"Pid":4242,"StartedAt":"2026-10-09T10:00:00Z","Labels":null}' ;;
 esac
 `
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	got, err := (watch.CLI{Binary: path}).Containers(context.Background(), "/home/u/app")
+	got, err := (watch.CLI{Binary: path}).Containers(context.Background(), "devcontainer.local_folder=/home/u/app")
 	if err != nil || len(got) != 1 || got[0].MountsErr == nil || !got[0].Running {
 		t.Fatalf("got %+v, %v; want container a with a MountsErr, nil", got, err)
 	}
@@ -699,20 +785,20 @@ func TestCLIRuntimeReportsUnparsablePidAsInspectionError(t *testing.T) {
 	script := `#!/bin/sh
 case "$1" in
 ps) echo a ;;
-inspect) echo 'a true not-a-pid "2026-10-09T10:00:00Z" null' ;;
+inspect) echo '{"Id":"a","Name":"/app-a","Running":true,"Pid":"not-a-pid","StartedAt":"2026-10-09T10:00:00Z","Labels":null,"Mounts":null}' ;;
 esac
 `
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := (watch.CLI{Binary: path}).Containers(context.Background(), "/home/u/app"); err == nil {
+	if got, err := (watch.CLI{Binary: path}).Containers(context.Background(), "devcontainer.local_folder=/home/u/app"); err == nil {
 		t.Fatalf("got %v, nil; want an error for the unparsable pid", got)
 	}
 }
 
 func TestCLIRuntimeSkipsInspectionWithoutContainers(t *testing.T) {
 	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "")}
-	got, err := rt.Containers(context.Background(), "/home/u/other")
+	got, err := rt.Containers(context.Background(), "devcontainer.local_folder=/home/u/other")
 	if err != nil || len(got) != 0 {
 		t.Fatalf("other workspace: got %v, %v; want none, nil", got, err)
 	}
@@ -720,7 +806,7 @@ func TestCLIRuntimeSkipsInspectionWithoutContainers(t *testing.T) {
 
 func TestCLIRuntimeTreatsContainerGoneBeforeInspectionAsAbsent(t *testing.T) {
 	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "Error: No such container: b")}
-	got, err := rt.Containers(context.Background(), "/home/u/app")
+	got, err := rt.Containers(context.Background(), "devcontainer.local_folder=/home/u/app")
 	onlyA := len(got) == 1 && got[0].ID == "a"
 	if err != nil || !onlyA {
 		t.Fatalf("got %v, %v; want only a, nil", got, err)
@@ -729,7 +815,7 @@ func TestCLIRuntimeTreatsContainerGoneBeforeInspectionAsAbsent(t *testing.T) {
 
 func TestCLIRuntimeReportsOtherInspectionFailure(t *testing.T) {
 	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "Error: open /var/lib/containers/x: no such file or directory")}
-	if got, err := rt.Containers(context.Background(), "/home/u/app"); err == nil {
+	if got, err := rt.Containers(context.Background(), "devcontainer.local_folder=/home/u/app"); err == nil {
 		t.Fatalf("got %v, nil; want the runtime's error", got)
 	}
 }
@@ -744,7 +830,7 @@ func TestCLIRuntimeReportsAVolumeItCannotInspect(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			rt := watch.CLI{Binary: fakeCLIVolumes(t, "/home/u/app", "", mountsOfA, noMounts, tt.volume)}
-			got, err := rt.Containers(context.Background(), "/home/u/app")
+			got, err := rt.Containers(context.Background(), "devcontainer.local_folder=/home/u/app")
 			if err != nil || len(got) != 2 || got[0].MountsErr != nil || len(got[0].Mounts) != 4 {
 				t.Fatalf("got %+v, %v; want a with its four mounts, nil", got, err)
 			}
@@ -764,7 +850,7 @@ func TestCLIRuntimeReportsAVolumeItCannotInspect(t *testing.T) {
 func TestCLIRuntimeReportsAVolumeMountWithoutAName(t *testing.T) {
 	mounts := `[{"Type":"volume","Source":"/var/lib/example/volumes/x/_data","Destination":"/x","RW":true}]`
 	rt := watch.CLI{Binary: fakeCLIVolumes(t, "/home/u/app", "", mounts, noMounts, `echo unexpected >&2; exit 2`)}
-	got, err := rt.Containers(context.Background(), "/home/u/app")
+	got, err := rt.Containers(context.Background(), "devcontainer.local_folder=/home/u/app")
 	if err != nil || len(got) != 2 || len(got[0].Mounts) != 1 {
 		t.Fatalf("got %+v, %v; want a with its mount, nil", got, err)
 	}
@@ -793,7 +879,7 @@ func TestCLIRuntimeReportsFailingBinary(t *testing.T) {
 	if err := os.WriteFile(path, []byte("#!/bin/sh\necho 'daemon down' >&2\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := (watch.CLI{Binary: path}).Containers(context.Background(), "/home/u/app"); err == nil {
+	if _, err := (watch.CLI{Binary: path}).Containers(context.Background(), "devcontainer.local_folder=/home/u/app"); err == nil {
 		t.Fatal("expected an error from a failing runtime binary")
 	}
 }
@@ -809,7 +895,7 @@ type containersResult struct {
 func queryContainers(ctx context.Context, binary string) <-chan containersResult {
 	result := make(chan containersResult, 1)
 	go func() {
-		containers, err := (watch.CLI{Binary: binary}).Containers(ctx, "/home/u/app")
+		containers, err := (watch.CLI{Binary: binary}).Containers(ctx, "devcontainer.local_folder=/home/u/app")
 		result <- containersResult{containers, err}
 	}()
 	return result
@@ -1119,6 +1205,250 @@ func TestAttachedIsCalledAgainWhenANewContainerJoinsTheArm(t *testing.T) {
 	expectResult(t, done, nil)
 }
 
+// The devcontainer configs of the tests' workspace /home/u/app, as the
+// devcontainer tooling's devcontainer.config_file label names them.
+const (
+	appConfig   = "/home/u/app/.devcontainer/devcontainer.json"
+	otherConfig = "/home/u/app/.devcontainer/other/devcontainer.json"
+)
+
+// configLabels returns the labels the devcontainer tooling puts on a
+// container of the config file config in the workspace folder.
+func configLabels(folder, config string) map[string]string {
+	return map[string]string{"devcontainer.local_folder": folder, "devcontainer.config_file": config}
+}
+
+// newSelector returns the container selector of a daemon of workspace
+// with the given settings, failing the test if they pick nothing.
+func newSelector(t *testing.T, workspace string, idLabels []string, configFile, devcontainerID string) *selector.Selector {
+	t.Helper()
+	s, err := selector.New(workspace, idLabels, configFile, devcontainerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// lastArmed reports whether the last Attached call rec recorded got the
+// containers of IDs want, in that order.
+func lastArmed(rec *attachRecorder, want ...string) bool {
+	calls := rec.snapshot()
+	return len(calls) > 0 && slices.Equal(ids(calls[len(calls)-1]), want)
+}
+
+// With two configs of one workspace and config_file set, the watcher arms
+// and follows its own config's container only: the other config's
+// container, started after the arm, is not attached to, does not join
+// when it starts again, its stop does not count, and its running does
+// not keep the watch alive once the own container stops.
+func TestSelectorFollowsOnlyItsConfigsContainer(t *testing.T) {
+	rt := &watchtest.Runtime{}
+	rt.SetLabels("own", configLabels("/home/u/app", appConfig))
+	rt.SetLabels("other", configLabels("/home/u/app", otherConfig))
+	rec := &attachRecorder{}
+	cfg := testConfig
+	cfg.Selector = newSelector(t, "/home/u/app", nil, appConfig, "")
+	cfg.Attached = rec.attached
+	w, done := startWatcherWith(context.Background(), cfg, nil, rt)
+	rt.Start("other")
+	rt.Start("own")
+	eventually(t, func() bool { return rec.count() == 1 }, "Attached was not called")
+	if got := ids(rec.snapshot()[0]); !slices.Equal(got, []string{"own"}) {
+		t.Fatalf("attached to %v; want own only", got)
+	}
+	if got := ids(expectLive(t, w)); !slices.Equal(got, []string{"own"}) {
+		t.Fatalf("Live got %v; want own only", got)
+	}
+
+	rt.Stop("other")
+	expectNotStopped(t, w, 2*testConfig.Grace, "after the other config's container stopped")
+	rt.Start("other")
+	time.Sleep(5 * testConfig.PollInterval)
+	if n := rec.count(); n != 1 {
+		t.Fatalf("Attached called %d times; want once: the other config's container does not join", n)
+	}
+
+	rt.Stop("own")
+	expectResult(t, done, nil)
+}
+
+// Without a selector the watcher picks the workspace's containers by
+// their devcontainer.local_folder label alone, as before the container
+// selector: both configs' containers are armed, and either one running
+// keeps the watch.
+func TestWithoutSelectorEveryConfigsContainerIsArmed(t *testing.T) {
+	rt := &watchtest.Runtime{}
+	rt.SetLabels("own", configLabels("/home/u/app", appConfig))
+	rt.SetLabels("other", configLabels("/home/u/app", otherConfig))
+	rec := &attachRecorder{}
+	cfg := testConfig
+	cfg.Attached = rec.attached
+	_, done := startWatcherWith(context.Background(), cfg, nil, rt)
+	time.Sleep(cfg.PollInterval / 2)
+	rt.Start("own")
+	rt.Start("other")
+	eventually(t, func() bool { return lastArmed(rec, "own", "other") }, "own and other were not both armed")
+	rt.Stop("own")
+	expectRunning(t, done, 2*testConfig.Grace, "while the other config's armed container runs")
+	rt.Stop("other")
+	expectResult(t, done, nil)
+}
+
+// An id_label replaces the default devcontainer.local_folder label: a
+// container that carries the id labels but no local folder label is
+// selected and attached to, one with another value of an id label is not.
+// The fake runtime lists only the containers of the filter it is asked
+// with, so this holds only if the runtimes are asked with the selector's.
+func TestIDLabelReplacesTheLocalFolderLabel(t *testing.T) {
+	rt := &watchtest.Runtime{}
+	rt.SetLabels("own", map[string]string{"com.example.project": "app", "com.example.config": "main"})
+	rt.SetLabels("other", map[string]string{"com.example.project": "app", "com.example.config": "other"})
+	rec := &attachRecorder{}
+	cfg := testConfig
+	cfg.Selector = newSelector(t, "/home/u/app", []string{"com.example.project=app", "com.example.config=main"}, "", "")
+	cfg.Attached = rec.attached
+	_, done := startWatcherWith(context.Background(), cfg, nil, rt)
+	rt.Start("other")
+	rt.Start("own")
+	eventually(t, func() bool { return rec.count() > 0 }, "Attached was not called for the container with the id labels")
+	if got := ids(rec.snapshot()[0]); !slices.Equal(got, []string{"own"}) {
+		t.Fatalf("attached to %v; want own only", got)
+	}
+	rt.Stop("own")
+	expectResult(t, done, nil)
+}
+
+// A container the selector picks that starts after the attach, as one a
+// Compose devcontainer recreated, joins the armed containers; one of the
+// other config started then does not.
+func TestOnlyASelectedContainerJoinsTheArm(t *testing.T) {
+	rt := &watchtest.Runtime{}
+	rt.SetLabels("first", configLabels("/home/u/app", appConfig))
+	rt.SetLabels("recreated", configLabels("/home/u/app", appConfig))
+	rt.SetLabels("other", configLabels("/home/u/app", otherConfig))
+	rec := &attachRecorder{}
+	cfg := testConfig
+	cfg.Selector = newSelector(t, "/home/u/app", nil, appConfig, "")
+	cfg.Attached = rec.attached
+	_, done := startWatcherWith(context.Background(), cfg, nil, rt)
+	rt.Start("first")
+	eventually(t, func() bool { return rec.count() == 1 }, "Attached was not called for the first container")
+
+	rt.Start("other")
+	time.Sleep(5 * testConfig.PollInterval)
+	if n := rec.count(); n != 1 {
+		t.Fatalf("Attached called %d times; want once: the other config's container does not join", n)
+	}
+	rt.Start("recreated")
+	eventually(t, func() bool { return rec.count() == 2 }, "Attached was not called again for the recreated container")
+	if got := ids(rec.snapshot()[1]); !slices.Equal(got, []string{"first", "recreated"}) {
+		t.Fatalf("armed %v; want first and recreated", got)
+	}
+	rt.Stop("first")
+	rt.Stop("recreated")
+	expectResult(t, done, nil)
+}
+
+// The selector applies to the containers of every runtime: of the merged
+// containers of two runtimes, only those it picks are armed, in the order
+// of the runtimes.
+func TestSelectorAppliesToTheContainersOfEveryRuntime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		docker, podman := &watchtest.Runtime{}, &watchtest.Runtime{}
+		docker.SetLabels("docker-own", configLabels("/home/u/app", appConfig))
+		docker.SetLabels("docker-other", configLabels("/home/u/app", otherConfig))
+		podman.SetLabels("podman-other", configLabels("/home/u/app", otherConfig))
+		podman.SetLabels("podman-own", configLabels("/home/u/app", appConfig))
+		rec := &attachRecorder{}
+		cfg := testConfig
+		cfg.Selector = newSelector(t, "/home/u/app", nil, appConfig, "")
+		cfg.Attached = rec.attached
+		_, done := startWatcherWith(context.Background(), cfg, nil, docker, podman)
+		time.Sleep(cfg.PollInterval / 2)
+		docker.Start("docker-own")
+		docker.Start("docker-other")
+		podman.Start("podman-other")
+		podman.Start("podman-own")
+		time.Sleep(cfg.PollInterval)
+		calls := rec.snapshot()
+		if len(calls) != 1 || !slices.Equal(ids(calls[0]), []string{"docker-own", "podman-own"}) {
+			t.Fatalf("got %+v; want one call with docker-own and podman-own", calls)
+		}
+		docker.Stop("docker-own")
+		podman.Stop("podman-own")
+		expectResult(t, done, nil)
+	})
+}
+
+// Known devcontainer ids of the devcontainer tooling: that of a container
+// whose id labels are the local folder /home/u/app alone, and that of one
+// with the local folder /home/u/app and the config file appConfig.
+const (
+	appFolderID       = "0lmrsub9s2fk6f6ccnghbpj90et0ggel5j0q1i5n01q9t7fiimj8"
+	appFolderConfigID = "1nes5920mmbiqp8b5fijl7tu4vaqscdt4a75v9cup3fsoks3nmn7"
+)
+
+// config_file and devcontainer_id add to the default
+// devcontainer.local_folder label: a container of another workspace with
+// the same config file, or with the same devcontainer id, is not selected,
+// so the watcher never attaches and gives up.
+func TestConfigFileAndDevcontainerIDKeepTheLocalFolderLabel(t *testing.T) {
+	tests := []struct {
+		name     string
+		selector func(t *testing.T) *selector.Selector
+		labels   map[string]string // of the other workspace's container
+	}{
+		{
+			name:     "same config file",
+			selector: func(t *testing.T) *selector.Selector { return newSelector(t, "/home/u/app", nil, appConfig, "") },
+			labels:   configLabels("/home/u/other", appConfig),
+		},
+		{
+			name:     "same devcontainer id",
+			selector: func(t *testing.T) *selector.Selector { return newSelector(t, "/home/u/other", nil, "", appFolderID) },
+			labels:   map[string]string{"devcontainer.local_folder": "/home/u/app"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			rt := &watchtest.Runtime{}
+			rt.SetLabels("theirs", tt.labels)
+			rec := &attachRecorder{}
+			cfg := testConfig
+			cfg.Selector = tt.selector(t)
+			cfg.Attached = rec.attached
+			_, done := startWatcherWith(context.Background(), cfg, nil, rt)
+			rt.Start("theirs")
+			expectResult(t, done, watch.ErrNeverStarted)
+			if n := rec.count(); n != 0 {
+				t.Fatalf("Attached called %d times; want none", n)
+			}
+		})
+	}
+}
+
+// devcontainer_id picks the container whose id labels hash to it: of two
+// configs of the workspace, the one of the config the id was computed for.
+func TestDevcontainerIDPicksItsConfigsContainer(t *testing.T) {
+	rt := &watchtest.Runtime{}
+	rt.SetLabels("own", configLabels("/home/u/app", appConfig))
+	rt.SetLabels("other", configLabels("/home/u/app", otherConfig))
+	rec := &attachRecorder{}
+	cfg := testConfig
+	cfg.Selector = newSelector(t, "/home/u/app", nil, "", appFolderConfigID)
+	cfg.Attached = rec.attached
+	_, done := startWatcherWith(context.Background(), cfg, nil, rt)
+	rt.Start("other")
+	rt.Start("own")
+	eventually(t, func() bool { return rec.count() > 0 }, "Attached was not called")
+	if got := ids(rec.snapshot()[0]); !slices.Equal(got, []string{"own"}) {
+		t.Fatalf("attached to %v; want own only", got)
+	}
+	rt.Stop("own")
+	expectResult(t, done, nil)
+}
+
 // sharedRuntime reports one container whose Mounts slice is the same on
 // every call, as a runtime that does not copy it would.
 type sharedRuntime struct {
@@ -1149,7 +1479,7 @@ func TestAttachedContainersAreCopiesTheCallbackMayChange(t *testing.T) {
 	want := []watch.Mount{{Source: "/home/u/app", Destination: "/workspace"}, {Destination: "/tmp"},
 		{Type: "volume", Name: "v", Destination: "/v", Volume: &watch.Volume{Driver: "local", Options: map[string]string{"device": "/home/u/v"}}}}
 	wantLive := []watch.MountPoint{{Path: "/workspace"}, {Path: "/tmp", ReadOnly: true}}
-	rt := &sharedRuntime{c: watch.Container{ID: "c", Mounts: slices.Clone(want),
+	rt := &sharedRuntime{c: watch.Container{ID: "c", Labels: map[string]string{"devcontainer.local_folder": "/home/u/app"}, Mounts: slices.Clone(want),
 		Live: &watch.LiveMounts{Points: slices.Clone(wantLive)}}}
 	var mu sync.Mutex
 	var seen [][]watch.Mount
@@ -1170,6 +1500,7 @@ func TestAttachedContainersAreCopiesTheCallbackMayChange(t *testing.T) {
 		armed[0].Mounts[2].Volume.Options["device"] = "/changed by the callback"
 		armed[0].Mounts[2].Volume.Driver = "changed by the callback"
 		armed[0].Mounts = append(armed[0].Mounts, watch.Mount{Destination: "/added by the callback"})
+		armed[0].Labels["devcontainer.local_folder"] = "/changed by the callback"
 	}
 	count := func() int { mu.Lock(); defer mu.Unlock(); return len(seen) }
 	w, done := startWatcherWith(context.Background(), cfg, nil, rt)

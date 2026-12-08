@@ -3,6 +3,7 @@ package settings_test
 import (
 	"flag"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -39,13 +40,13 @@ func TestRestartResolvesItsSettingsAndTheNewDaemonsApart(t *testing.T) {
 	vars := env(withXDG(map[string]string{"HOSTRUNNER_READY_TIMEOUT": "5s"}))
 
 	own, err := f.ResolveHost(vars)
-	if want := (settings.Settings{RuntimeRoot: "/root", StopTimeout: time.Minute}); err != nil || own != want {
+	if want := (settings.Settings{RuntimeRoot: "/root", StopTimeout: time.Minute}); err != nil || !reflect.DeepEqual(own, want) {
 		t.Fatalf("ResolveHost: got %+v, %v; want %+v", own, err, want)
 	}
 	got, err := f.Resolve(vars, ws)
 	want := defaults
 	want.RulesFile, want.Grace, want.PollInterval, want.AskTimeout, want.ReadyTimeout = "/r/hostrun.yaml", 2*time.Minute, 3*time.Second, 4*time.Minute, 5*time.Second
-	if err != nil || got.Settings != want {
+	if err != nil || !reflect.DeepEqual(got.Settings, want) {
 		t.Fatalf("Resolve: got %+v, %v; want %+v", got, err, want)
 	}
 }

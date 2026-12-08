@@ -108,6 +108,7 @@ import (
 	"github.com/kravlab/hostrunner/internal/protocol"
 	"github.com/kravlab/hostrunner/internal/rules"
 	"github.com/kravlab/hostrunner/internal/rulesfile"
+	"github.com/kravlab/hostrunner/internal/selector"
 	"github.com/kravlab/hostrunner/internal/settings"
 	"github.com/kravlab/hostrunner/internal/shared"
 	"github.com/kravlab/hostrunner/internal/stop"
@@ -926,6 +927,12 @@ func serve(ctx context.Context, cfg serveConfig, log *slog.Logger, runtimes []wa
 	if err != nil {
 		return err
 	}
+	var wc watch.Config // the watcher's, with cfg.watch
+	if cfg.watch {
+		if wc, err = watcherConfig(cfg); err != nil {
+			return err
+		}
+	}
 	// The approval socket lies beside the runtime directory, the socket's
 	// directory, which the container mounts: the container must not reach
 	// the channel a human approves on.
@@ -956,7 +963,6 @@ func serve(ctx context.Context, cfg serveConfig, log *slog.Logger, runtimes []wa
 		bindMountCheck func(*daemon.Server, *watch.Watcher) // see wireMountCheck
 	)
 	if cfg.watch {
-		wc := watcherConfig(cfg)
 		mountOpts, bindMountCheck = wireMountCheck(cfg, &wc)
 		watcher = watch.New(runtimes, wc, log)
 	}
@@ -1000,18 +1006,25 @@ func serve(ctx context.Context, cfg serveConfig, log *slog.Logger, runtimes []wa
 }
 
 // watcherConfig returns the configuration of the watcher of a `serve
-// --watch` of cfg: its workspace and the settings that tune it. The
-// callbacks of the mount check are set in it afterwards (see
-// wireMountCheck).
-func watcherConfig(cfg serveConfig) watch.Config {
+// --watch` of cfg: its workspace, its container selector, built from the
+// settings id_label, config_file and devcontainer_id, and the settings
+// that tune it. The callbacks of the mount check are set in it afterwards
+// (see wireMountCheck). It fails when the selector's settings pick no
+// container.
+func watcherConfig(cfg serveConfig) (watch.Config, error) {
+	sel, err := selector.New(cfg.workspace, cfg.IDLabels, cfg.ConfigFile, cfg.DevcontainerID)
+	if err != nil {
+		return watch.Config{}, err
+	}
 	return watch.Config{
 		Workspace:               cfg.workspace,
+		Selector:                sel,
 		PollInterval:            cfg.PollInterval,
 		StoppedInspectionMaxAge: cfg.StoppedInspectionMaxAge,
 		QueryTimeout:            queryTimeout,
 		StartupTimeout:          cfg.StartupTimeout,
 		Grace:                   cfg.Grace,
-	}
+	}, nil
 }
 
 // wireMountCheck sets up the mount check of a `serve --watch` of cfg, the
@@ -1136,10 +1149,11 @@ func checkApprovalSocket(workspace, socket string) error {
 // daemon's settings (settings.Settings.ArmSettings, not AllowedSettings:
 // the process is compared too), reread among them. The daemon steps aside
 // for a new one when the digests differ, when a setting the arm carries is
-// not its own, when an arm carrying none, from an `up` that predates them,
-// does not reread as the daemon does, or when watcher has ended and will
-// not follow the arm; otherwise watcher, if any, waits for the container of
-// this arm.
+// not its own or an arm carrying settings lacks a key of the daemon's
+// container selector (see changedSettings), when an arm carrying none, from
+// an `up` that predates them, does not reread as the daemon does, or when
+// watcher has ended and will not follow the arm; otherwise watcher, if
+// any, waits for the container of this arm.
 func armHandler(rulesFile string, reread bool, ownSettings map[string]string, watcher *watch.Watcher, log *slog.Logger) func(a protocol.Arm, digest string) (stepAside bool) {
 	return func(a protocol.Arm, digest string) bool {
 		if a.ConfigDigest != digest {
@@ -1153,11 +1167,7 @@ func armHandler(rulesFile string, reread bool, ownSettings map[string]string, wa
 		if changed := changedSettings(ownSettings, a.Settings); len(changed) > 0 {
 			var args []any // each key changed, with the daemon's value and the arm's
 			for _, name := range changed {
-				own, ok := ownSettings[name]
-				if !ok {
-					own = "(none)"
-				}
-				args = append(args, name, own+" → "+a.Settings[name])
+				args = append(args, name, valueOrNone(ownSettings, name)+" → "+valueOrNone(a.Settings, name))
 			}
 			log.Info("stepping aside: the settings changed", args...)
 			return true
@@ -1173,14 +1183,34 @@ func armHandler(rulesFile string, reread bool, ownSettings map[string]string, wa
 	}
 }
 
+// valueOrNone is the value of the setting name in m as the log of a step
+// aside shows it: "(none)" when m lacks it.
+func valueOrNone(m map[string]string, name string) string {
+	if v, ok := m[name]; ok {
+		return v
+	}
+	return "(none)"
+}
+
 // changedSettings returns the keys, sorted, of the settings in armed
 // whose value differs from own; a key own lacks differs, whatever its
-// value.
+// value. A key armed lacks is compared only when armed carries settings
+// and the key is one left out when unset (settings.OmittedWhenUnset, the
+// container selector's): such a key own has and armed lacks was dropped,
+// and differs. Any other key armed lacks is not compared, as an older up
+// carried fewer keys.
 func changedSettings(own, armed map[string]string) []string {
 	var changed []string
 	for name, v := range armed {
 		if got, ok := own[name]; !ok || got != v {
 			changed = append(changed, name)
+		}
+	}
+	if armed != nil {
+		for name := range own {
+			if _, ok := armed[name]; !ok && settings.OmittedWhenUnset(name) {
+				changed = append(changed, name)
+			}
 		}
 	}
 	slices.Sort(changed)

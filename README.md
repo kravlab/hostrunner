@@ -368,6 +368,103 @@ workspace settings file changes what the daemon allows, held back only
 by the allow (a rewrite takes effect only once a human allows it) and
 by what the human reads before allowing.
 
+### Container selector
+
+A daemon follows, and mount-checks, only the containers its container
+selector picks. By default that is the containers of the workspace, the
+ones labelled `devcontainer.local_folder=<workspace>`. A workspace with
+two devcontainer configs has containers of both under that label, so
+the daemon of one would follow the other's container too, and a
+container of the other config that can write `.devcontainer/` would make
+the mount check refuse every command. The selector settings (all
+optional) tell the daemons apart; a container must meet every one that
+is set:
+
+- `id_label` is a list of `name=value` labels, as the devcontainer
+  tooling's `--id-label` takes them (repeat the flag for each). A
+  container must carry all of them, and they replace the default
+  `devcontainer.local_folder` label, as `--id-label` replaces the
+  default id labels in the devcontainer tooling. Two values for one
+  name, or an entry with no `=` or an empty name, are an error.
+- `config_file` adds the label `devcontainer.config_file=<path>`, the
+  path of the config a container was made from. A relative path is read
+  against the workspace from every source, the flag included. The label
+  matches literally or through symbolic links (both paths resolve to the
+  same file).
+- `devcontainer_id` keeps only the container whose devcontainer id is
+  that value. The daemon computes the id of a container from its id
+  labels the way the devcontainer tooling does (the labels named in
+  `id_label` when given, else the workspace folder and the config file
+  labels). It is the `${devcontainerId}` of a config, 52 characters of
+  `0-9a-v`; in YAML an id of digits alone must be quoted, or it is read
+  as a number and refused.
+
+`config_file` together with an `id_label` that names another config is
+refused, naming the source of each. An empty `id_label: []` is the same
+as none: the default label applies. Without any of the three, the daemon
+picks by the default label alone.
+
+The selector decides which containers the mount check covers, so its
+settings are part of an allow and of an arm: a changed selector needs a
+new `hostrunner allow` (which prints the selector settings it allows,
+see [Allow](#allow)), and a running daemon started with another selector
+steps aside for a new one on the next `up`, as for changed rules.
+
+Example: one workspace with `.devcontainer/devcontainer.json` and
+`.devcontainer/agent/devcontainer.json`. Each config's
+`initializeCommand` names its own containers. The devcontainer tooling
+has no variable for the path of the config file, so `--config-file`
+writes it out, relative to the workspace. In
+`.devcontainer/devcontainer.json`:
+
+```jsonc
+"initializeCommand": [
+  "hostrunner", "up",
+  "--dir", "${localEnv:XDG_RUNTIME_DIR}/hostrunner/${devcontainerId}",
+  "--workspace", "${localWorkspaceFolder}",
+  "--container-workspace", "${containerWorkspaceFolder}",
+  "--config-file", ".devcontainer/devcontainer.json"
+]
+```
+
+In `.devcontainer/agent/devcontainer.json`, by the path of its config:
+
+```jsonc
+"initializeCommand": [
+  "hostrunner", "up",
+  "--dir", "${localEnv:XDG_RUNTIME_DIR}/hostrunner/${devcontainerId}",
+  "--workspace", "${localWorkspaceFolder}",
+  "--container-workspace", "${containerWorkspaceFolder}",
+  "--config-file", ".devcontainer/agent/devcontainer.json"
+]
+```
+
+or by the devcontainer id, with no path to write:
+
+```jsonc
+"initializeCommand": [
+  "hostrunner", "up",
+  "--dir", "${localEnv:XDG_RUNTIME_DIR}/hostrunner/${devcontainerId}",
+  "--workspace", "${localWorkspaceFolder}",
+  "--container-workspace", "${containerWorkspaceFolder}",
+  "--devcontainer-id", "${devcontainerId}"
+]
+```
+
+or by labels of your own, which the config puts on its container with
+`runArgs`:
+
+```jsonc
+"runArgs": ["--label", "example.app=agent"],
+"initializeCommand": [
+  "hostrunner", "up",
+  "--dir", "${localEnv:XDG_RUNTIME_DIR}/hostrunner/${devcontainerId}",
+  "--workspace", "${localWorkspaceFolder}",
+  "--container-workspace", "${containerWorkspaceFolder}",
+  "--id-label", "example.app=agent"
+]
+```
+
 ### Allow
 
 `hostrunner up` starts a daemon only for rules and settings a human on
@@ -511,6 +608,9 @@ Besides its rules, a daemon has settings:
 | `ask_timeout` | `HOSTRUNNER_ASK_TIMEOUT` | `--ask-timeout` | `10m` | how long an `--ask` request waits for an answer when hostrun sets no limit |
 | `request_timeout` | `HOSTRUNNER_REQUEST_TIMEOUT` | `--request-timeout` | `10s` | how long a new connection may take to send its request |
 | `mount_check` | `HOSTRUNNER_MOUNT_CHECK` | `--mount-check`, `--no-mount-check` | `true` | whether it checks that its container cannot write its configuration (see [Mount check](#mount-check)); not in the workspace settings file |
+| `id_label` | `HOSTRUNNER_ID_LABEL` | `--id-label <name=value>`, repeatable | none | a label its containers must carry, as the devcontainer tooling's `--id-label`; replaces the default `devcontainer.local_folder` label (see [Container selector](#container-selector)); a list in a settings file and a variable |
+| `config_file` | `HOSTRUNNER_CONFIG_FILE` | `--config-file` | none | the devcontainer config whose containers it follows: the label `devcontainer.config_file=<path>` its containers must carry; a relative path is read against the workspace (see [Container selector](#container-selector)) |
+| `devcontainer_id` | `HOSTRUNNER_DEVCONTAINER_ID` | `--devcontainer-id` | none | the devcontainer id (`${devcontainerId}`) its containers must have (see [Container selector](#container-selector)) |
 | `ready_timeout` | `HOSTRUNNER_READY_TIMEOUT` | `--ready-timeout` (`up` only) | `10s` | how long `up` waits for the daemon it starts to listen; with `process: shared`, for the whole add to the shared process; a shared process `up` starts waits for its first daemon for what remains of it |
 | `process` | `HOSTRUNNER_PROCESS` | `--process` | `shared` | whether `up` adds the daemon to the shared process of its build (`shared`, see [Shared process](#shared-process)) or starts it in a process of its own (`own`); in the arm, outside the allow |
 

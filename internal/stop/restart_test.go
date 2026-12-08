@@ -319,12 +319,14 @@ func (d *currentDaemon) stillServes(t *testing.T) {
 	}
 }
 
-// fakeRuntime reports one container for every workspace, running as
-// running says.
+// fakeRuntime reports one container for every label filter, running as
+// running says. It carries the filter's label, as a container a runtime
+// lists by that filter does; a bare name gets an empty value.
 type fakeRuntime struct{ running bool }
 
-func (r fakeRuntime) Containers(context.Context, string) ([]watch.Container, error) {
-	return []watch.Container{{ID: "c", Running: r.running, StartedAt: time.Now()}}, nil
+func (r fakeRuntime) Containers(_ context.Context, filter string) ([]watch.Container, error) {
+	name, value, _ := strings.Cut(filter, "=")
+	return []watch.Container{{ID: "c", Labels: map[string]string{name: value}, Running: r.running, StartedAt: time.Now()}}, nil
 }
 
 func (r fakeRuntime) MountTable(context.Context, int) ([]watch.MountPoint, error) {

@@ -24,6 +24,7 @@ import (
 	"github.com/kravlab/hostrunner/internal/hostterm"
 	"github.com/kravlab/hostrunner/internal/launch"
 	"github.com/kravlab/hostrunner/internal/protocol"
+	"github.com/kravlab/hostrunner/internal/selector"
 	"github.com/kravlab/hostrunner/internal/settings"
 	"github.com/kravlab/hostrunner/internal/transport"
 	"github.com/kravlab/hostrunner/internal/watch"
@@ -440,23 +441,32 @@ func changes(info *protocol.DaemonInfo, s settings.Settings) []string {
 }
 
 // containerRuns asks runtimes whether a container of the host workspace
-// workspace is running; no runtime answering is an error.
+// workspace is running, one the container selector of workspace without
+// settings picks (its devcontainer.local_folder label is workspace): a
+// container counts only when the selector picks it and it runs. The
+// runtimes list by the selector's filter alone, so the selector is applied
+// to what they list, as the watcher does. No runtime answering is an
+// error.
 func containerRuns(ctx context.Context, runtimes []watch.Runtime, workspace string) (bool, error) {
 	if len(runtimes) == 0 {
 		return false, errors.New("whether its container runs needs docker or podman in PATH")
+	}
+	sel, err := selector.New(workspace, nil, "", "")
+	if err != nil {
+		return false, err
 	}
 	var errs []error
 	answered := false
 	for _, rt := range runtimes {
 		qctx, cancel := context.WithTimeout(ctx, runtimeTimeout)
-		found, err := rt.Containers(qctx, workspace)
+		found, err := rt.Containers(qctx, sel.Filter())
 		cancel()
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
 		answered = true
-		if slices.ContainsFunc(found, func(c watch.Container) bool { return c.Running }) {
+		if slices.ContainsFunc(found, func(c watch.Container) bool { return sel.Picks(c.Labels) && c.Running }) {
 			return true, nil
 		}
 	}

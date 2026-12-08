@@ -45,7 +45,7 @@ func TestDetectInRunsRuntimesWithTheGivenEnvironment(t *testing.T) {
 	env := daemon.NewEnvironment([]string{"PATH=" + givenDir, "HR_GIVEN=from-the-daemon", "HR_RECORD=" + record})
 	rt := watch.DetectIn(env)[0]
 
-	if _, err := rt.Containers(context.Background(), "/home/u/app"); err != nil {
+	if _, err := rt.Containers(context.Background(), "devcontainer.local_folder=/home/u/app"); err != nil {
 		t.Fatal(err)
 	}
 

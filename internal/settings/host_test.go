@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -105,7 +106,7 @@ func TestResolveHostTakesEachKeyFromTheHighestSource(t *testing.T) {
 		got, err := parseWith(t, (*settings.Flags).RegisterStop, tt.flags...).ResolveHost(env(withXDG(tt.vars)))
 		want := stopDefaults()
 		want.RuntimeRoot, want.StopTimeout = tt.root, tt.stop
-		if err != nil || got != want {
+		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Errorf("%s: got %+v, %v; want %+v", tt.name, got, err, want)
 		}
 	}
@@ -191,7 +192,7 @@ func TestResolveHostForStopIgnoresTheApproveTailLines(t *testing.T) {
 		"HOSTRUNNER_SETTINGS":           file,
 		"HOSTRUNNER_APPROVE_TAIL_LINES": "-1",
 	})))
-	if want := stopDefaults(); err != nil || got != want {
+	if want := stopDefaults(); err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, %v; want %+v", got, err, want)
 	}
 }
@@ -256,7 +257,7 @@ func TestResolveHostReadsTheCommonPartAlone(t *testing.T) {
 		"HOSTRUNNER_GRACE":              "abc",
 		"HOSTRUNNER_WORKSPACE_SETTINGS": "/nonexistent/hostrunner.yaml",
 	})))
-	if want := stopDefaults(); err != nil || got != want {
+	if want := stopDefaults(); err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, %v; want %+v", got, err, want)
 	}
 }

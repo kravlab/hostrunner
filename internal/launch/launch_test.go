@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -824,6 +825,44 @@ func TestServeArgsOmitAnUnnamedWorkspaceSettingsFile(t *testing.T) {
 	}
 }
 
+// The daemon gets the parts of the container selector up resolved, and
+// only those that are set: one --id-label per id label, in their order,
+// --config-file and --devcontainer-id; without them its argv is as
+// before.
+func TestServeArgsGiveTheSetPartsOfTheContainerSelector(t *testing.T) {
+	const id = "0123456789abcdefghijklmnopqrstuv0123456789abcdefghij"
+	base := Config{Workspace: "/home/u/app", ContainerWorkspace: "/workspaces/app", Settings: settings.Settings{
+		RulesFile: "/r.yaml", StartupTimeout: time.Minute, Grace: time.Second, PollInterval: time.Second,
+		AskTimeout: time.Minute, RequestTimeout: time.Second, Process: settings.ProcessOwn, Reread: true, MountCheck: true,
+	}}
+	start := []string{"serve", "--socket", "/run/h.sock", "--workspace", "/home/u/app", "--container-workspace", "/workspaces/app",
+		"--rules-file", "/r.yaml", "--watch", "--startup-timeout", "1m0s", "--grace", "1s", "--poll-interval", "1s",
+		"--stopped-inspection-max-age", "0s", "--ask-timeout", "1m0s", "--request-timeout", "1s", "--process", "own", "--reread", "--mount-check"}
+	for _, tt := range []struct {
+		name           string
+		idLabels       []string
+		configFile, id string
+		flags          []string
+	}{
+		{name: "none", flags: nil},
+		{name: "id labels", idLabels: []string{"z=1", "a=2"}, flags: []string{"--id-label", "z=1", "--id-label", "a=2"}},
+		{name: "config file", configFile: "/home/u/app/.devcontainer/b/devcontainer.json",
+			flags: []string{"--config-file", "/home/u/app/.devcontainer/b/devcontainer.json"}},
+		{name: "devcontainer id", id: id, flags: []string{"--devcontainer-id", id}},
+		{name: "all", idLabels: []string{"app=agent"}, configFile: "/c.json", id: id,
+			flags: []string{"--id-label", "app=agent", "--config-file", "/c.json", "--devcontainer-id", id}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := base
+			cfg.IDLabels, cfg.ConfigFile, cfg.DevcontainerID = tt.idLabels, tt.configFile, tt.id
+			want := append(slices.Clone(start), tt.flags...)
+			if got := serveArgs(cfg, "/run/h.sock"); !slices.Equal(got, want) {
+				t.Errorf("got %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestLockDirMakesTheNextWait(t *testing.T) {
 	dir := t.TempDir()
 	unlock, err := LockDir(dir)
@@ -1019,8 +1058,8 @@ func TestArmCarriesTheDaemonSettings(t *testing.T) {
 }
 
 // The daemon up starts, parsing the flags serveArgs gives it as serve
-// does, has the daemon settings up resolved, so its first arm does not
-// make it step aside.
+// does, has the settings up resolved, its container selector included, so
+// its first arm does not make it step aside.
 func TestServeArgsResolveToUpsSettings(t *testing.T) {
 	full := settings.Settings{
 		RulesFile: "/home/u/app/.devcontainer/hostrun.yaml", StartupTimeout: 30 * time.Minute, Grace: 15 * time.Second,
@@ -1031,10 +1070,14 @@ func TestServeArgsResolveToUpsSettings(t *testing.T) {
 	elsewhere := full
 	elsewhere.RulesFile, elsewhere.Reread, elsewhere.Grace = "/home/u/rules/hostrun.yaml", false, 90*time.Second
 	elsewhere.MountCheck, elsewhere.Process = false, settings.ProcessShared
+	selected := full
+	selected.IDLabels = []string{"z=1", "app=agent"}
+	selected.ConfigFile = "/home/u/app/.devcontainer/b/devcontainer.json"
+	selected.DevcontainerID = "0123456789abcdefghijklmnopqrstuv0123456789abcdefghij"
 	for _, tt := range []struct {
 		name string
 		s    settings.Settings
-	}{{"the defaults", full}, {"another rules file", elsewhere}} {
+	}{{"the defaults", full}, {"another rules file", elsewhere}, {"a container selector", selected}} {
 		cfg := Config{Workspace: "/home/u/app", ContainerWorkspace: "/workspaces/app", Settings: tt.s}
 		fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 		fs.String("socket", "", "")
@@ -1047,8 +1090,8 @@ func TestServeArgsResolveToUpsSettings(t *testing.T) {
 			t.Fatalf("%s: %v", tt.name, err)
 		}
 		got, err := sf.ResolveAsGiven(func(string) string { return "" }, cfg.Workspace)
-		if err != nil || !maps.Equal(got.ArmSettings(), tt.s.ArmSettings()) {
-			t.Errorf("%s: got %v, %v; want %v", tt.name, got.ArmSettings(), err, tt.s.ArmSettings())
+		if err != nil || !reflect.DeepEqual(got, tt.s) {
+			t.Errorf("%s: got %+v, %v; want %+v", tt.name, got, err, tt.s)
 		}
 	}
 }

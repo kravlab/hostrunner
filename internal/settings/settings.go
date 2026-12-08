@@ -1,6 +1,8 @@
 // Package settings resolves what tunes a daemon besides its rules: its
-// rules file, its timeouts, whether it rereads the rules file and whether
-// it checks its container's mounts; and what tunes stop, restart and
+// rules file, its timeouts, whether it rereads the rules file, whether
+// it checks its container's mounts and its container selector (id_label,
+// config_file and devcontainer_id, each optional, checked as package
+// selector checks them); and what tunes stop, restart and
 // approve: where they look for daemons, how long they wait for one to
 // stop, and how many tail lines approve shows.
 //
@@ -14,13 +16,17 @@
 // are refused in some parts of the settings files (see key.allowedIn):
 // a key the container must not set, such as mount_check, only the host
 // settings file may set (see key.hostOnly). An unknown key or an invalid
-// value in any source is an error naming the source and the key: a
-// daemon must not start with settings nobody chose.
+// value in any source is an error naming the source and the key, and
+// keys that contradict each other (config_file and an id label of the
+// config file) an error naming the source of each: a daemon must not
+// start with settings nobody chose.
 package settings
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -28,6 +34,7 @@ import (
 	"time"
 
 	"github.com/kravlab/hostrunner/internal/rulesfile"
+	"github.com/kravlab/hostrunner/internal/selector"
 )
 
 // Settings are the resolved settings of a daemon, of the up that starts
@@ -85,6 +92,18 @@ type Settings struct {
 	// that its armed container cannot write its configuration (the mount
 	// check); only a human on the host may turn it off.
 	MountCheck bool
+	// IDLabels (id_label) are the id labels of the container selector,
+	// `name=value` labels a container must all carry, in the order their
+	// source gives them; nil when no source sets any.
+	IDLabels []string
+	// ConfigFile (config_file) is the devcontainer config whose containers
+	// the container selector picks, absolute when the workspace path is;
+	// empty when no source sets it.
+	ConfigFile string
+	// DevcontainerID (devcontainer_id) is the devcontainer id the
+	// container selector requires, the `${devcontainerId}` of the
+	// devcontainer config; empty when no source sets it.
+	DevcontainerID string
 }
 
 // Process is the value of the setting process: where up runs the daemon.
@@ -116,6 +135,15 @@ const RulesFileKey = "rules_file"
 // takes and the refusals of a failed mount check name (see
 // MountCheckOffHint).
 const mountCheckKey = "mount_check"
+
+// idLabelKey is the name of the key id_label, which must agree with
+// config_file (see checkConfigFile).
+const idLabelKey = "id_label"
+
+// ConfigFileKey is the name of the key config_file, a path the allow store
+// holds with links followed, as it holds rules_file, and which must agree
+// with id_label (see checkConfigFile).
+const ConfigFileKey = "config_file"
 
 // processKey is the name of the key process, which restart also takes a
 // flag for: it starts the new daemon in the process kind it names.
@@ -175,17 +203,45 @@ func applyDefs(s *Settings, ks []key) {
 }
 
 // ArmSettings returns the settings serve takes, keyed by their names, each
-// value written as a settings file writes it (`1m30s`, `true`, a path):
+// value written as a settings file writes it (`1m30s`, `true`, a path)
+// and id_label as a JSON array of its entries, sorted (see kind.format):
 // what an arm of up carries to the daemon and the daemon compares, every
-// daemon setting, the process included. The allow takes AllowedSettings
-// instead.
+// daemon setting, the process included, but a key of the container
+// selector that no source sets, which is left out. The allow takes
+// AllowedSettings instead.
 func (s Settings) ArmSettings() map[string]string {
 	daemonKeys := keysOf(scopeDaemon)
 	out := make(map[string]string, len(daemonKeys))
 	for _, k := range daemonKeys {
-		out[k.name] = k.kind.format(k.get(&s))
+		v := k.get(&s)
+		if k.optional && unset(v) {
+			continue
+		}
+		out[k.name] = k.kind.format(v)
 	}
 	return out
+}
+
+// unset says whether v, the value of an optional key, is the one no
+// source sets: an empty string or list.
+func unset(v any) bool {
+	switch v := v.(type) {
+	case string:
+		return v == ""
+	case []string:
+		return len(v) == 0
+	}
+	return false
+}
+
+// OmittedWhenUnset says whether the daemon setting named name is one
+// ArmSettings and AllowedSettings leave out when no source sets it: a key
+// of the container selector (id_label, config_file, devcontainer_id). Such
+// a key missing from an arm or an allow is unset, not unknown; false for
+// every other name, including one that names no key.
+func OmittedWhenUnset(name string) bool {
+	k, ok := lookup(name)
+	return ok && k.optional
 }
 
 // AllowedSettings returns the daemon settings the allow covers, written as
@@ -234,6 +290,8 @@ const (
 	kindAbsPath                      // a directory path, not empty; a relative one is an error
 	kindCount                        // a non-negative int, written in decimal
 	kindChoice                       // one of the strings its key lists (values)
+	kindList                         // a []string, nil for none
+	kindString                       // a string, as given
 )
 
 // String names the kind in errors ("invalid duration") and usages.
@@ -247,6 +305,10 @@ func (k kind) String() string {
 		return "integer"
 	case kindChoice:
 		return "value"
+	case kindList:
+		return "list"
+	case kindString:
+		return "string"
 	}
 	return "duration"
 }
@@ -286,16 +348,32 @@ type key struct {
 	// compares, but the allow neither records nor compares: changing it
 	// never needs a new `hostrunner allow`.
 	outsideAllow bool
+	// optional marks a daemon key with no value when no source sets it (a
+	// key of the container selector): unset, it is left out of ArmSettings
+	// and AllowedSettings, so that arms and allows without it stay as they
+	// were.
+	optional bool
+	// arg names the flag's argument in usages, instead of the kind: the
+	// <name=value> of [--id-label <name=value>]...; empty for the kind.
+	arg string
+	// valid is the key's own check of a value of its kind, beyond the
+	// kind's, whatever its source; nil when it has none.
+	valid func(v any) error
+	// flagInWorkspace reads a relative path its flag gives against the
+	// workspace, as a file's or a variable's, not against the current
+	// directory.
+	flagInWorkspace bool
 	// values are the strings a kindChoice key takes, in the order errors and
 	// usages list them; nil for the other kinds.
 	values []string
 	usage  string                // the flag's help
-	field  func(s *Settings) any // a *string, *Process, *time.Duration, *bool or *int into s
+	field  func(s *Settings) any // a *string, *Process, *time.Duration, *bool, *int or *[]string into s
 	def    any                   // the value no source sets, of the kind; nil when defaults or hostDefaults give it
 }
 
-// get returns the value of k in s: a string, a time.Duration, a bool or
-// an int, as k's kind says; a Process is returned as its string.
+// get returns the value of k in s: a string, a time.Duration, a bool, an
+// int or a []string, as k's kind says; a Process is returned as its
+// string.
 func (k key) get(s *Settings) any {
 	switch p := k.field(s).(type) {
 	case *string:
@@ -307,6 +385,8 @@ func (k key) get(s *Settings) any {
 	case *bool:
 		return *p
 	case *int:
+		return *p
+	case *[]string:
 		return *p
 	default:
 		panic(fmt.Sprintf("settings: key %s has a field of type %T", k.name, p))
@@ -327,6 +407,8 @@ func (k key) set(s *Settings, v any) {
 		*p = v.(bool)
 	case *int:
 		*p = v.(int)
+	case *[]string:
+		*p = v.([]string)
 	default:
 		panic(fmt.Sprintf("settings: key %s has a field of type %T", k.name, p))
 	}
@@ -378,6 +460,23 @@ var keys = []key{
 		name: mountCheckKey, kind: kindBool, scope: scopeDaemon, hostOnly: true,
 		usage: "check, with --watch, that the container cannot write its configuration",
 		field: func(s *Settings) any { return &s.MountCheck },
+	},
+	{
+		name: idLabelKey, kind: kindList, scope: scopeDaemon, optional: true, arg: "name=value",
+		usage: "an id label the containers must carry, as the devcontainer tooling's --id-label; repeat for each",
+		field: func(s *Settings) any { return &s.IDLabels },
+		valid: checkIDLabels,
+	},
+	{
+		name: ConfigFileKey, kind: kindPath, scope: scopeDaemon, optional: true, flagInWorkspace: true,
+		usage: "the devcontainer config whose containers to pick, relative to the workspace",
+		field: func(s *Settings) any { return &s.ConfigFile },
+	},
+	{
+		name: "devcontainer_id", kind: kindString, scope: scopeDaemon, optional: true, arg: "id",
+		usage: "the devcontainer id, ${devcontainerId}, the containers must have",
+		field: func(s *Settings) any { return &s.DevcontainerID },
+		valid: func(v any) error { return selector.CheckDevcontainerID(v.(string)) },
 	},
 	{
 		name: "ready_timeout", kind: kindDuration, scope: scopeUp,
@@ -543,7 +642,9 @@ const (
 )
 
 // usageOf is k's flag as a usage line shows it: [--grace <duration>]; a
-// choice lists its values: [--process <own|shared>].
+// choice lists its values: [--process <own|shared>]; a key's own arg
+// replaces its kind, and a list's flag repeats: [--id-label
+// <name=value>]....
 func (k key) usageOf() string {
 	if k.kind == kindBool {
 		return fmt.Sprintf("[--%s | --no-%[1]s]", k.flagName())
@@ -551,7 +652,15 @@ func (k key) usageOf() string {
 	if k.kind == kindChoice {
 		return fmt.Sprintf("[--%s <%s>]", k.flagName(), strings.Join(k.values, "|"))
 	}
-	return fmt.Sprintf("[--%s <%s>]", k.flagName(), k.kind)
+	arg := k.arg
+	if arg == "" {
+		arg = k.kind.String()
+	}
+	usage := fmt.Sprintf("[--%s <%s>]", k.flagName(), arg)
+	if k.kind == kindList {
+		usage += "..."
+	}
+	return usage
 }
 
 // errNotPositive is the problem with a duration at or below zero, which
@@ -566,11 +675,34 @@ var errEmptyPath = errors.New("empty path")
 var errNegative = errors.New("must not be negative")
 
 // parse reads raw, the text a variable or a file gives, as a value of
-// k's kind; the error describes the problem without naming the source. A
-// kindChoice value must be one of k's values: `invalid value "x" (want own
-// or shared)`.
+// k's kind that k's own check (valid) accepts; the error describes the
+// problem without naming the source. A kindChoice value must be one of
+// k's values: `invalid value "x" (want own or shared)`.
 func (k key) parse(raw string) (any, error) {
-	return k.kind.parse(raw, k.values)
+	v, err := k.kind.parse(raw, k.values)
+	if err != nil {
+		return nil, err
+	}
+	return k.validated(v)
+}
+
+// validated returns v, a value of k's kind, or the problem k's own check
+// (valid) finds with it.
+func (k key) validated(v any) (any, error) {
+	if k.valid != nil {
+		if err := k.valid(v); err != nil {
+			return nil, err
+		}
+	}
+	return v, nil
+}
+
+// checkIDLabels checks v, the entries of id_label, as the container
+// selector does (see selector.New): each `name=value` with a name, and no
+// two values for one name.
+func checkIDLabels(v any) error {
+	_, err := selector.New("", v.([]string), "", "")
+	return err
 }
 
 // check returns the problem with v, a value of kind k, that no setting
@@ -598,8 +730,14 @@ func (k kind) check(v any) error {
 // parse reads raw, the text a variable or a file gives, as a value of
 // kind k; the error describes the problem without naming the source.
 // values are the strings a kindChoice takes, which no other kind reads.
+// A list is a YAML flow sequence, as a settings file may write it: [a=b,
+// "c=d,e"].
 func (k kind) parse(raw string, values []string) (any, error) {
 	switch k {
+	case kindList:
+		return parseList(raw)
+	case kindString:
+		return raw, nil
 	case kindChoice:
 		if !slices.Contains(values, raw) {
 			return nil, fmt.Errorf("invalid %s %q (want %s)", k, raw, strings.Join(values, " or "))
@@ -640,9 +778,17 @@ func (k kind) checked(v any, raw string) (any, error) {
 }
 
 // format writes v, a value of kind k, as a settings file writes it:
-// `1m30s`, `true`, a path, `3`.
+// `1m30s`, `true`, a path, `3`; a list as a JSON array of its entries,
+// sorted and without repeats, so that lists of the same entries in any
+// order write the same string: `["a=b","c=d"]`.
 func (k kind) format(v any) string {
 	switch k {
+	case kindList:
+		b, err := json.Marshal(slices.Compact(slices.Sorted(slices.Values(v.([]string)))))
+		if err != nil {
+			panic(fmt.Sprintf("settings: list %q: %v", v, err)) // strings always marshal
+		}
+		return string(b)
 	case kindDuration, kindOptionalDuration:
 		return v.(time.Duration).String()
 	case kindBool:
@@ -680,7 +826,8 @@ func apply(s *Settings, l layer) {
 // is the --workspace-settings flag (see workspaceFile) and hostNamed the
 // --settings flag (see hostFile), each empty when not given. A path a
 // file or a variable gives is read against the workspace, after ~
-// expansion; flags gives its paths absolute already. The default rules
+// expansion; flags gives its paths absolute already, but config_file's,
+// which stack reads against the workspace too. The default rules
 // file is chosen (see rulesfile.Choose) only when no source sets
 // rules_file, whatever path it names; the older file it leaves unread is
 // IgnoredRules of the result.
@@ -722,17 +869,70 @@ type sourced struct {
 
 // stack sets in s, lowest first, what each of sources sets, its paths
 // made absolute for the workspace at the host path workspace (see
-// hostPaths), then what flags, whose paths are absolute already, set.
+// hostPaths), then what flags set, whose paths are absolute already but
+// those read against the workspace (see flagPaths). It then checks the
+// keys that must agree with each other (see checkConfigFile), naming the
+// source each value came from.
 func stack(s *Settings, workspace string, getenv func(string) string, flags layer, sources ...sourced) error {
+	from := map[string]string{} // how errors name the source of each key set, by key name
 	for _, src := range sources {
 		l, err := hostPaths(src, workspace, getenv)
 		if err != nil {
 			return err
 		}
 		apply(s, l)
+		for name := range l {
+			from[name] = src.name(mustLookup(name))
+		}
 	}
-	apply(s, flags)
+	apply(s, flagPaths(flags, workspace))
+	for name := range flags {
+		from[name] = "--" + mustLookup(name).flagName()
+	}
+	if err := checkConfigFile(*s, from); err != nil {
+		if _, given := flags[ConfigFileKey]; given && sets(idLabelKey, flags) {
+			return &FlagError{err}
+		}
+		return err
+	}
 	return nil
+}
+
+// checkConfigFile checks that config_file and an id_label entry of the
+// label devcontainer.config_file, both of which the container selector
+// requires, name one devcontainer config (see selector.SameConfigFile):
+// otherwise it would pick no container. The error names the source of
+// each, as from has it by key name.
+func checkConfigFile(s Settings, from map[string]string) error {
+	if s.ConfigFile == "" {
+		return nil
+	}
+	for _, entry := range s.IDLabels {
+		// The entries are checked already (see checkIDLabels).
+		name, value, _ := selector.ParseIDLabel(entry)
+		if name == selector.ConfigFileLabel && !selector.SameConfigFile(s.ConfigFile, value) {
+			return fmt.Errorf("%s and %s: config file %q and id label %q name different devcontainer configs",
+				from[ConfigFileKey], from[idLabelKey], s.ConfigFile, entry)
+		}
+	}
+	return nil
+}
+
+// flagPaths is flags with the path of each key marked flagInWorkspace
+// read against the workspace at the host path workspace when relative,
+// and cleaned.
+func flagPaths(flags layer, workspace string) layer {
+	out := maps.Clone(flags)
+	for name, v := range flags {
+		if k, _ := lookup(name); k.flagInWorkspace {
+			if p := v.(string); filepath.IsAbs(p) {
+				out[name] = filepath.Clean(p)
+			} else {
+				out[name] = filepath.Join(workspace, p)
+			}
+		}
+	}
+	return out
 }
 
 // hostPaths is the layer of src with each path ~ expanded (with $HOME

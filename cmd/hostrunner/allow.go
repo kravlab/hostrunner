@@ -157,7 +157,9 @@ func staleRequest(req allow.Entry) (string, error) {
 // (settings.DaemonDefaults) carries the default, as
 // `mount_check: false (default true)`: the settings flags of a refused up
 // come from initializeCommand, not from the human, who sees here which of
-// them the allow takes. The defaults are compared as the store holds the
+// them the allow takes. A setting the defaults lack, a key of the
+// container selector, which no source sets by default, carries
+// `(default none)`. The defaults are compared as the store holds the
 // settings of e, with links followed (allow.CanonicalSettings), so a
 // workspace reached through a link has the default rules file. When they
 // cannot be put that way, no setting is marked, and a last line says that
@@ -173,8 +175,12 @@ func allowMessage(workspace string, e allow.Entry) string {
 	b.WriteString("  settings:\n")
 	for _, name := range slices.Sorted(maps.Keys(e.Settings)) {
 		fmt.Fprintf(&b, "    %s: %s", name, hostterm.Display(e.Settings[name]))
-		if def, ok := defaults[name]; ok && def != e.Settings[name] {
+		def, ok := defaults[name]
+		switch {
+		case ok && def != e.Settings[name]:
 			fmt.Fprintf(&b, " (default %s)", hostterm.Display(def))
+		case !ok && defaultsErr == nil:
+			b.WriteString(" (default none)")
 		}
 		b.WriteString("\n")
 	}

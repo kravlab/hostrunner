@@ -3,6 +3,7 @@ package settings_test
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -59,7 +60,7 @@ func TestNoDefaultHostFileWithoutXDGOrHome(t *testing.T) {
 	writeHostFile(t, filepath.Join(dir, ".config"), "4m")
 	t.Chdir(dir)
 	got, err := parse(t).Resolve(env(nil), noWorkspace)
-	if err != nil || got.Settings != defaults {
+	if err != nil || !reflect.DeepEqual(got.Settings, defaults) {
 		t.Fatalf("got %+v, %v; want the defaults", got, err)
 	}
 }
@@ -105,7 +106,7 @@ mount_check: false
 		Process:        settings.ProcessShared,
 	}
 	want.StoppedInspectionMaxAge = 7 * time.Second
-	if err != nil || got.Settings != want {
+	if err != nil || !reflect.DeepEqual(got.Settings, want) {
 		t.Fatalf("got %+v, %v; want %+v", got, err, want)
 	}
 }
@@ -113,7 +114,7 @@ mount_check: false
 func TestHostFileWithoutSettingsSetsNothing(t *testing.T) {
 	for _, content := range []string{"", "# nothing set\n"} {
 		got, err := parse(t, "--settings", writeFile(t, content)).Resolve(env(nil), noWorkspace)
-		if err != nil || got.Settings != defaults {
+		if err != nil || !reflect.DeepEqual(got.Settings, defaults) {
 			t.Errorf("%q: got %+v, %v; want the defaults", content, got, err)
 		}
 	}

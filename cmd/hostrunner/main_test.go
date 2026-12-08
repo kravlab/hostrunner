@@ -157,7 +157,7 @@ func TestParseServeAcceptsAllFlags(t *testing.T) {
 		environment:       daemon.ProcessEnvironment(),
 		Settings:          tuned("/home/u/app/.devcontainer/hostrunner-rules.yaml", 30*time.Minute, 15*time.Second, true),
 	}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }
@@ -184,12 +184,16 @@ func TestWatcherConfigTakesTheWatchSettingsOfTheServeConfig(t *testing.T) {
 		StoppedInspectionMaxAge: 7 * time.Second,
 	}}
 	cfg.workspace = "/w"
-	got := watcherConfig(cfg)
+	got, err := watcherConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tt := range []struct {
 		name      string
 		got, want any
 	}{
 		{"Workspace", got.Workspace, "/w"},
+		{"Selector's filter", got.Selector.Filter(), "devcontainer.local_folder=/w"},
 		{"PollInterval", got.PollInterval, 2 * time.Second},
 		{"StoppedInspectionMaxAge", got.StoppedInspectionMaxAge, 7 * time.Second},
 		{"QueryTimeout", got.QueryTimeout, queryTimeout},
@@ -199,6 +203,36 @@ func TestWatcherConfigTakesTheWatchSettingsOfTheServeConfig(t *testing.T) {
 		if tt.got != tt.want {
 			t.Errorf("%s: got %v, want %v", tt.name, tt.got, tt.want)
 		}
+	}
+}
+
+// The watcher's container selector is the one the serve config's
+// settings give: id labels in place of the workspace's local folder
+// label, and a config file that leaves out the containers of the
+// workspace's other configs.
+func TestWatcherConfigTakesTheContainerSelectorOfTheServeConfig(t *testing.T) {
+	cfg := serveConfig{Settings: settings.Settings{IDLabels: []string{"app=agent"}}}
+	cfg.workspace = "/w"
+	got, err := watcherConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f := got.Selector.Filter(); f != "app=agent" {
+		t.Errorf("with an id label: filter %q, want %q", f, "app=agent")
+	}
+
+	cfg = serveConfig{Settings: settings.Settings{ConfigFile: "/w/.devcontainer/a/devcontainer.json"}}
+	cfg.workspace = "/w"
+	if got, err = watcherConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	own := map[string]string{"devcontainer.local_folder": "/w", "devcontainer.config_file": "/w/.devcontainer/a/devcontainer.json"}
+	other := map[string]string{"devcontainer.local_folder": "/w", "devcontainer.config_file": "/w/.devcontainer/b/devcontainer.json"}
+	if !got.Selector.Picks(own) {
+		t.Error("with a config file: the container of that config is not picked")
+	}
+	if got.Selector.Picks(other) {
+		t.Error("with a config file: the container of another config is picked")
 	}
 }
 
@@ -258,7 +292,7 @@ func TestParseUpBuildsLaunchConfig(t *testing.T) {
 		WorkspaceSettings:  "/home/u/app/.devcontainer/hostrunner.yaml",
 		Settings:           tuned("/home/u/app/.devcontainer/hostrunner-rules.yaml", 30*time.Minute, 15*time.Second, true),
 	}
-	if got.launch != want || got.restart || got.answer != stop.Ask {
+	if !reflect.DeepEqual(got.launch, want) || got.restart || got.answer != stop.Ask {
 		t.Fatalf("got %+v, want %+v without --restart", got, want)
 	}
 }
@@ -412,7 +446,7 @@ func TestUpAndServeResolveEachSettingFromTheHighestSource(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if got != tt.want {
+				if !reflect.DeepEqual(got, tt.want) {
 					t.Fatalf("got %+v, want %+v", got, tt.want)
 				}
 			})
@@ -501,7 +535,7 @@ func TestServeGivenEverySettingReadsNoOtherSource(t *testing.T) {
 	want.PollInterval, want.AskTimeout, want.RequestTimeout = time.Second, time.Minute, time.Second
 	want.StoppedInspectionMaxAge = 3 * time.Second
 	want.Process = settingstest.GivenProcess
-	if err != nil || got != want {
+	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, %v; want %+v", got, err, want)
 	}
 }
@@ -725,7 +759,7 @@ func TestUpAndServeResolveTheTimings(t *testing.T) {
 			if name == "serve" {
 				want.ReadyTimeout = 10 * time.Second
 			}
-			if got, err := resolve(tt.flags, envOf(env)); err != nil || got != want {
+			if got, err := resolve(tt.flags, envOf(env)); err != nil || !reflect.DeepEqual(got, want) {
 				t.Errorf("%s, %s: got %+v, %v; want %+v", name, tt.name, got, err, want)
 			}
 		}
@@ -734,11 +768,11 @@ func TestUpAndServeResolveTheTimings(t *testing.T) {
 	maps.Copy(env, vars)
 	want := timings(5 * time.Second)
 	want.ReadyTimeout = 10 * time.Second
-	if got, err := resolveServe(flags, envOf(env)); err != nil || got != want {
+	if got, err := resolveServe(flags, envOf(env)); err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("serve, flags over the variables: got %+v, %v; want %+v", got, err, want)
 	}
 	want.ReadyTimeout = 5 * time.Second
-	if got, err := resolveUp(append(flags, "--ready-timeout", "5s"), envOf(env)); err != nil || got != want {
+	if got, err := resolveUp(append(flags, "--ready-timeout", "5s"), envOf(env)); err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("up, flags over the variables: got %+v, %v; want %+v", got, err, want)
 	}
 	if _, err := resolveServe([]string{"--ready-timeout", "5s"}, noEnv); err == nil {
@@ -1090,8 +1124,9 @@ func with(m map[string]string, key, value string) map[string]string {
 
 // An arm carrying daemon settings other than the daemon's makes it step
 // aside, so a settings edit applies on the next container start; the
-// daemon compares only the settings the arm carries, and an arm with
-// none, from an up that predates them, compares nothing.
+// daemon compares only the settings the arm carries (but the container
+// selector's, see TestArmHandlerStepsAsideWhenTheContainerSelectorChanges),
+// and an arm with none, from an up that predates them, compares nothing.
 func TestArmHandlerStepsAsideWhenSettingsDiffer(t *testing.T) {
 	own := map[string]string{"rules_file": "/w/rules.yaml", "grace": "15s", "reread": "true"}
 	onArm := armHandler("rules.yaml", true, own, nil, slog.New(slog.DiscardHandler))
@@ -1112,6 +1147,60 @@ func TestArmHandlerStepsAsideWhenSettingsDiffer(t *testing.T) {
 		if got := onArm(protocol.Arm{ConfigDigest: "digest", Settings: tt.carried}, "digest"); got != tt.stepAside {
 			t.Errorf("%s: stepped aside %v, want %v", tt.name, got, tt.stepAside)
 		}
+	}
+}
+
+// A change of the container selector makes the daemon step aside, also
+// when the arm drops it: an arm carrying settings but no selector key is
+// an arm without that key, not one from an older up, though a subset of
+// the other keys still compares nothing more. The same id labels in
+// another order are the same selector, and an arm from an up that
+// predates the settings compares nothing. The log names the side that
+// lacks a key as (none).
+func TestArmHandlerStepsAsideWhenTheContainerSelectorChanges(t *testing.T) {
+	plain := settings.Settings{RulesFile: "/w/rules.yaml", Grace: 15 * time.Second, Reread: true}
+	selected := plain
+	selected.IDLabels = []string{"app=agent", "role=dev"}
+	selected.ConfigFile = "/w/.devcontainer/a/devcontainer.json"
+	reordered := selected
+	reordered.IDLabels = []string{"role=dev", "app=agent"}
+	other := selected
+	other.IDLabels = []string{"app=other"}
+	for _, tt := range []struct {
+		name      string
+		own       settings.Settings
+		carried   map[string]string
+		stepAside bool
+		logged    []string
+	}{
+		{name: "the same selector", own: selected, carried: selected.ArmSettings()},
+		{name: "the id labels in another order", own: selected, carried: reordered.ArmSettings()},
+		{name: "an arm from an older up", own: selected, carried: nil},
+		{name: "another selector", own: selected, carried: other.ArmSettings(), stepAside: true,
+			logged: []string{`id_label="[\"app=agent\",\"role=dev\"] → [\"app=other\"]"`}},
+		{name: "an arm without a selector", own: selected, carried: plain.ArmSettings(), stepAside: true,
+			logged: []string{
+				`config_file="/w/.devcontainer/a/devcontainer.json → (none)"`,
+				`id_label="[\"app=agent\",\"role=dev\"] → (none)"`,
+			}},
+		{name: "a daemon without a selector", own: plain, carried: selected.ArmSettings(), stepAside: true,
+			logged: []string{
+				`config_file="(none) → /w/.devcontainer/a/devcontainer.json"`,
+				`id_label="(none) → [\"app=agent\",\"role=dev\"]"`,
+			}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var logged bytes.Buffer
+			onArm := armHandler("rules.yaml", true, tt.own.ArmSettings(), nil, slog.New(slog.NewTextHandler(&logged, nil)))
+			if got := onArm(protocol.Arm{ConfigDigest: "digest", Settings: tt.carried}, "digest"); got != tt.stepAside {
+				t.Errorf("stepped aside %v, want %v", got, tt.stepAside)
+			}
+			for _, want := range tt.logged {
+				if !strings.Contains(logged.String(), want) {
+					t.Errorf("logged %q, want %s", logged.String(), want)
+				}
+			}
+		})
 	}
 }
 
