@@ -143,7 +143,7 @@ func (s *Selector) Picks(labels map[string]string) bool {
 			return false
 		}
 	}
-	return s.devcontainerID == "" || s.devcontainerID == DevcontainerID(s.idLabelsOf(labels))
+	return s.devcontainerID == "" || s.devcontainerID == s.DevcontainerIDOf(labels)
 }
 
 // Filter returns the label filter for listing the candidate containers
@@ -161,6 +161,22 @@ func (s *Selector) Filter() string {
 		}
 	}
 	return ConfigFileLabel
+}
+
+// Default reports whether the selector was built without any selector
+// setting (no id labels, config file or devcontainer id), so it picks
+// every container of the workspace.
+func (s *Selector) Default() bool {
+	return s.idLabelNames == nil && s.devcontainerID == "" &&
+		!slices.ContainsFunc(s.required, func(l label) bool { return !l.literal() })
+}
+
+// DevcontainerIDOf returns the devcontainer id of a container with the
+// given labels (name to value), as Picks compares it with the
+// configured one: the hash of the container's id labels (see
+// idLabelsOf), whether or not the selector picks the container.
+func (s *Selector) DevcontainerIDOf(labels map[string]string) string {
+	return DevcontainerID(s.idLabelsOf(labels))
 }
 
 // idLabelsOf returns the id labels of a container with the given labels,

@@ -432,9 +432,9 @@ func TestServeWatchTellsTheApprovalSessionOnceOfAFailedMountRequirement(t *testi
 	if code, stderr := runServedOutput(cfg, "true"); code != protocol.ExitRejected {
 		t.Fatalf("got %d, %q; want %d while the table cannot be read", code, stderr, protocol.ExitRejected)
 	}
-	s.waitFor(t, mountCheckNotice+"container c: cannot tell whether")
+	s.waitFor(t, mountCheckNotice+"container c (no config file label): cannot tell whether")
 	out := s.out.String()
-	want := gitRequirementNotice + "container c: .git is not a mount of its own: nothing is mounted at " + cfg.containerWorkspace + "/.git"
+	want := gitRequirementNotice + "container c (no config file label): .git is not a mount of its own: nothing is mounted at " + cfg.containerWorkspace + "/.git"
 	if n := strings.Count(out, want); n != 1 {
 		t.Errorf("the session was told %d times of the failed requirement %q, want once:\n%s", n, want, out)
 	}

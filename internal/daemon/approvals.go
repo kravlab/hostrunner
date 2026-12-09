@@ -128,6 +128,7 @@ type sessionConn struct {
 	notices         atomic.Bool             // it reads FrameRulesReread (protocol.Serve.Notices)
 	readsMountCheck atomic.Bool             // it reads FrameMountCheckFailed (protocol.Serve.MountCheck)
 	readsNotAllowed atomic.Bool             // it reads FrameRulesNotAllowed (protocol.Serve.RulesNotAllowed)
+	readsWarnings   atomic.Bool             // it reads FrameDaemonWarning (protocol.Serve.Warnings)
 	runs            atomic.Pointer[runFeed] // where its run frames go, once it asked for them (protocol.Serve.Runs)
 	// helloMountFailures is the count of failed mount checks
 	// (mountSnapshot.failures) as its DaemonInfo was sent: a failure that
@@ -135,6 +136,10 @@ type sessionConn struct {
 	// (protocol.DaemonInfo.MountCheckFailed), which serveSession does not
 	// send it again; only its handleSession uses it.
 	helloMountFailures uint64
+	// helloWarnings are the texts of the warnings that held as its
+	// DaemonInfo was sent (protocol.DaemonInfo.Warnings), which
+	// serveSession does not send it again; only its handleSession uses it.
+	helloWarnings []string
 }
 
 // approvalRequest is a request waiting for its outcome, which arrives once
@@ -656,12 +661,14 @@ func (s *Server) handleSession(ctx context.Context, conn net.Conn) {
 	host, container := s.mapper.Roots()
 	mountFailed, mountFailures := s.mount.failure()
 	c.helloMountFailures = mountFailures
+	c.helloWarnings = s.currentWarnings()
 	_ = out.writeJSON(protocol.FrameDaemonInfo, protocol.DaemonInfo{
 		Version: protocol.ApprovalVersion, Workspace: host, ContainerWorkspace: container,
 		RulesFile: s.approvals.rulesFile, RulesDigest: s.rulesDigest(), Served: s.approvals.served(),
 		Stops: true, ContainerStopped: s.containerStopped != nil && s.containerStopped(),
 		Rereads: s.rereadsByItself(), NoReread: !s.rereadsByItself(), BuildVersion: s.buildVersion,
 		Runs: true, Settings: s.settings, MountCheckFailed: mountFailed, Process: s.process,
+		Warnings: c.helloWarnings,
 	})
 	defer func() {
 		// The daemon stopping closes the connection too: its requests end
@@ -699,6 +706,7 @@ func (s *Server) handleSession(ctx context.Context, conn net.Conn) {
 			c.notices.Store(sv.Notices)
 			c.readsMountCheck.Store(sv.MountCheck)
 			c.readsNotAllowed.Store(sv.RulesNotAllowed)
+			c.readsWarnings.Store(sv.Warnings)
 			if sv.Runs && c.runs.Load() == nil {
 				feed := newRunFeed(out)
 				c.runs.Store(feed)
@@ -835,8 +843,10 @@ func (a *approvals) waitingMsg(id uint64) (protocol.ApprovalRequest, bool) {
 // not allowed (protocol.Serve.RulesNotAllowed) is told of each change not
 // allowed pending (see pendingChanges), its allow checked again, so not of
 // one allowed by now; what the session serving was told becomes those
-// changes (see noticeChanges). It then tells the session it replaced,
-// which it drops. Take-overs run one at a time.
+// changes (see noticeChanges), and a c that reads the warnings
+// (protocol.Serve.Warnings) is told of each warning that holds now but
+// its DaemonInfo did not carry (see untoldWarnings). It then tells the
+// session it replaced, which it drops. Take-overs run one at a time.
 func (s *Server) serveSession(c *sessionConn, takeOver bool) string {
 	s.approvals.takeovers.Lock()
 	defer s.approvals.takeovers.Unlock()
@@ -852,6 +862,11 @@ func (s *Server) serveSession(c *sessionConn, takeOver bool) string {
 		h   handover
 	)
 	pending := s.pendingChanges()
+	// A warning of the latest arm reaches c in its DaemonInfo, here or from
+	// Warned once c serves (see Warned).
+	s.warnMu.Lock()
+	defer s.warnMu.Unlock()
+	warnings := s.untoldWarnings(c)
 	err := c.out.batch(func(send func(protocol.FrameType, any) error) error {
 		if why, h = s.approvals.serve(c, takeOver); why != "" {
 			return nil
@@ -867,6 +882,13 @@ func (s *Server) serveSession(c *sessionConn, takeOver bool) string {
 		if c.readsNotAllowed.Load() {
 			for _, n := range pending {
 				if err := send(protocol.FrameRulesNotAllowed, n); err != nil {
+					return err
+				}
+			}
+		}
+		if c.readsWarnings.Load() {
+			for _, text := range warnings {
+				if err := send(protocol.FrameDaemonWarning, protocol.DaemonWarning{Text: text}); err != nil {
 					return err
 				}
 			}
@@ -956,7 +978,7 @@ func (s *Server) ask(ctx context.Context, x exchange, f protocol.Frame) {
 			return
 		}
 	}
-	if s.mountRefused(x.daemon, s.arrivalRequirements(req.Argv), s.rejecter(x.out)) {
+	if s.mountRefused(x.daemon, x.requester, s.arrivalRequirements(req.Argv), s.rejecter(x.out)) {
 		return
 	}
 	need, r := s.assessApproval(x.daemon, req)
@@ -1009,7 +1031,7 @@ func (s *Server) ask(ctx context.Context, x exchange, f protocol.Frame) {
 	}
 	// The mount check may have failed between the gate above and the
 	// enqueue, after the requests waiting then were ended for it.
-	o, rechecked := s.mount.recheck(id, request)
+	o, rechecked := s.mount.recheck(id, request, x.requester)
 	guarded := need.text.guarded()
 	s.log.Info("approval requested", "approval_id", id, "argv", req.Argv, "dir", need.hostDir, "reasons", need.text.agentReasons, "guarded", guarded, "timeout", timeout)
 	_ = x.out.writeJSON(protocol.FrameWaiting, protocol.Waiting{Reasons: need.text.agentReasons, Guarded: guarded, Warning: s.pendingAllowWarning()})

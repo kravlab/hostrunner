@@ -1,9 +1,11 @@
 # Spec: the container selector
 
 Spec: [#200](https://github.com/kravlab/hostrunner/issues/200)
-(Container selector). Ticket:
+(Container selector). Tickets:
 [#201](https://github.com/kravlab/hostrunner/issues/201) (`id_label`,
-`config_file` and `devcontainer_id` pick the daemon's containers).
+`config_file` and `devcontainer_id` pick the daemon's containers),
+[#202](https://github.com/kravlab/hostrunner/issues/202) (warnings and
+mount-check refusals name the container).
 Decision record: [ADR 0013](../adr/0013-container-selector.md).
 Changes the watcher of [watch-armed-container.md](watch-armed-container.md);
 vocabulary in [CONTEXT.md](../../CONTEXT.md) (container selector, id label,
@@ -149,6 +151,69 @@ file) of what it refuses:
   runtime lists with the default label filter
   `devcontainer.local_folder=<workspace>`, with no further selection.
 
+## Diagnostics
+
+Ticket #202. Two warnings of the watcher (`internal/watch/warning.go`),
+each raised once per arm, logged in `daemon.log` and shown to the approval
+session as a notice (also at its hello, from `DaemonInfo.Warnings`):
+
+- Several configs: no selector setting is set and the armed containers
+  belong to more than one devcontainer config. Config files are compared
+  as the same file (`selector.SameConfigFile`); a container without a
+  config file label counts as a config of its own. Text:
+  `the armed containers belong to more than one devcontainer config and no
+  container selector is set: <containers>; --config-file or
+  --devcontainer-id on hostrunner up selects one config`.
+- Picks nothing: a selector setting is set, `Grace` has passed since the
+  arm and the selector picks none of the containers, while the workspace
+  has containers, listed by the label
+  `devcontainer.local_folder=<workspace>` with the selector not applied.
+  The daemon keeps waiting. Text: `the container selector picks none of
+  the workspace's containers: <containers>; the daemon keeps waiting for a
+  container it picks`, each container followed by
+  `with devcontainer id <id>`.
+
+A container is named `container <id> "<name>" (config file <path>)`
+(`watch.DescribeContainer`), without the name when the runtime reports
+none, with `(no config file label)` for no config file label.
+
+The refusals of a failed mount check, both stages, name the failing
+container (`the container "<name>"`, by its ID when it has no name; exit
+code 126), never its config file, as the message holds no host path. The
+log, the approval session's notice and `DaemonInfo.MountCheckFailed` carry
+the error's text, which names ID, name and config file
+(`internal/mountcheck`).
+
+- The refusal says `another container ("<name>")` when the request is
+  identified as coming from a different armed container than the failing
+  one. The requester is identified from the connection's `SO_PEERCRED` pid
+  and a comparison of its mount namespace with that of each armed
+  container's init process (`cmd/hostrunner` `identifyRequester` and
+  `armedContainerOf`, `internal/mountns`).
+- While the several-configs warning holds, the refusals of a failed mount
+  check carry, before the way to turn the check off:
+  `; another devcontainer config's container is armed: --config-file or
+  --devcontainer-id on hostrunner up selects one config`.
+- The dry run gets the same message as a run.
+
+Decisions:
+
+- The ticket said `SO_PEERCRED` plus a mount-namespace comparison. The
+  namespaces are compared by the `/proc/<pid>/ns/mnt` links first
+  (`os.SameFile`) and, when a link cannot be read, by the mount ID of the
+  root mount in `/proc/<pid>/mountinfo`: an unprivileged daemon cannot
+  read the ns link of a root-owned container process (as with rootful
+  docker).
+- A request that is not identified (any failure, or no armed container
+  matches) is worded as from the failing container: the refusal does not
+  say "another".
+- The several-configs line is added to the refusals of a failed mount
+  check only, not to other refusals.
+- Config files are compared as the same file, as `config_file` is.
+- The refusals for asks a failing check withdraws (`mountCheckFailed`) are
+  one refusal for all of them and carry no requester, so none says
+  "another".
+
 ## Tests
 
 Seams:
@@ -185,10 +250,6 @@ Seams:
 
 ## Out of scope
 
-- The warnings (no selector with armed containers of more than one
-  config; workspace containers exist but none passes the selector) and the
-  mount-check messages naming the container:
-  [#202](https://github.com/kravlab/hostrunner/issues/202).
 - `hostrunner restart` keeping the running daemon's selector, and the e2e
   test with two configs:
   [#203](https://github.com/kravlab/hostrunner/issues/203).

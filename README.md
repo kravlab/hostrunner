@@ -302,7 +302,8 @@ check as unreadable mounts do.
   125 (retry) for up to the grace period (about 15 s).
 - If the container can write any of them, or its mounts cannot be read,
   every request is refused with 126. The message names the container path
-  only, never a host path. Waiting `--ask` requests are withdrawn. The
+  and the failing container (see [Diagnostics](#diagnostics)), never a
+  host path. Waiting `--ask` requests are withdrawn. The
   daemon log and the approval session report the failure, the log with the
   host path.
 - The check before a request makes the same refusal, but does not
@@ -412,6 +413,70 @@ settings are part of an allow and of an arm: a changed selector needs a
 new `hostrunner allow` (which prints the selector settings it allows,
 see [Allow](#allow)), and a running daemon started with another selector
 steps aside for a new one on the next `up`, as for changed rules.
+
+#### Diagnostics
+
+The daemon warns of two situations in which its selector is probably not
+what was meant. Each warning is raised once per arm (`hostrunner up`),
+written to `daemon.log` and shown to the approval session as a notice,
+also at its start for a warning that already holds.
+
+- Several configs: no selector setting is set and the armed containers
+  belong to more than one devcontainer config (their
+  `devcontainer.config_file` labels name more than one file, paths that
+  are the same file counting as one; a container without the label counts
+  as a config of its own):
+
+  ```text
+  the armed containers belong to more than one devcontainer config and no container selector is set: container c0ffee "app-1" (config file /home/u/app/.devcontainer/devcontainer.json), container c0ffed "app-2" (config file /home/u/app/.devcontainer/agent/devcontainer.json); --config-file or --devcontainer-id on hostrunner up selects one config
+  ```
+
+- Picks nothing: a selector setting is set, the grace period has passed
+  since the arm and the selector picks none of the containers, while the
+  workspace has containers (those labelled
+  `devcontainer.local_folder=<workspace>`, which the warning lists with
+  the ID, name, config file and computed devcontainer id of each, so the
+  setting can be compared with them). The daemon keeps waiting for a
+  container the selector picks:
+
+  ```text
+  the container selector picks none of the workspace's containers: container c0ffee "app-1" (config file /home/u/app/.devcontainer/devcontainer.json) with devcontainer id <52 characters>; the daemon keeps waiting for a container it picks
+  ```
+
+  A container with no name is listed without the quoted name, one with no
+  `devcontainer.config_file` label as `(no config file label)`.
+
+A refusal of a failed [mount check](#mount-check) names the failing
+container, by its name in quotes, or by its ID when the runtime reports
+no name, but never by its config file, a host path:
+
+```text
+the container "app-1" can write /workspace/.devcontainer, so it could change the daemon's configuration: every command is refused until it is mounted read-only; a human on the host can turn the mount check off: <how>
+```
+
+A refusal for a failure of a mount requirement of a rule names the
+container the same way, before the container path and the rule. When the
+request is identified as coming from another armed container than the
+failing one, the container is worded `another container ("app-2")`
+instead of `the container "app-2"`, so a client knows the failure is not
+its own container's. The daemon identifies the client from the
+connection's peer credentials: the container whose init process shares
+the client's mount namespace is the client's (the
+`/proc/<pid>/ns/mnt` links are compared first and, when the daemon cannot
+read them, as for a root-owned container process, the mount ID of the
+root mount in `/proc/<pid>/mountinfo`). When it cannot tell, or no armed
+container matches, the request is not identified and the refusal does not
+say "another". A dry run gets the same message as a run.
+
+While the several-configs warning holds, a refusal of a failed mount
+check says so, before the way to turn the check off:
+
+```text
+…; another devcontainer config's container is armed: --config-file or --devcontainer-id on hostrunner up selects one config; a human on the host can turn the mount check off: <how>
+```
+
+The daemon log, the approval session's notice and the mount check's
+failure told at its start name the container by ID, name and config file.
 
 Example: one workspace with `.devcontainer/devcontainer.json` and
 `.devcontainer/agent/devcontainer.json`. Each config's

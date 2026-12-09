@@ -7,7 +7,10 @@
 // workspace's devcontainer.local_folder label, and optionally a
 // devcontainer id. The armed containers are only ever among those it
 // picks. Keying on labels rather than a container ID lets a rebuild (old
-// container removed, new one started) keep the same daemon.
+// container removed, new one started) keep the same daemon. Without a
+// selector setting, the watcher warns when the armed containers belong to
+// more than one devcontainer config; with one, when Grace after an arm it
+// picks none of the workspace's containers (see Warning).
 package watch
 
 import (
@@ -36,7 +39,7 @@ var (
 	ErrRuntimeUnavailable = errors.New("no container runtime answered within the startup timeout")
 )
 
-// ErrNotAttached is why Live has no armed containers to read: the watcher
+// ErrNotAttached is why Live and Armed have no armed containers: the watcher
 // has not attached since the last arm.
 var ErrNotAttached = errors.New("not attached to the armed container since the last arm")
 
@@ -176,6 +179,17 @@ type Config struct {
 	// container start. Concurrent arms may call it out of order. The arm
 	// New makes is not reported.
 	Armed func(armedAt time.Time)
+
+	// Warned, when set, is called with each warning of the arm at armedAt,
+	// once per arm (see Watcher.Warnings): the WarningSeveralConfigs when
+	// the Selector is the default one (no selector setting) and an attach
+	// or a join leaves armed containers of more than one devcontainer
+	// config; the WarningPicksNothing when it is not, Grace has passed
+	// since the arm while waiting, it picks none of the containers a poll
+	// reported and the workspace has containers. Run calls it after
+	// logging the warning, outside the watcher's lock; as for Attached, a
+	// call may come after a later arm.
+	Warned func(armedAt time.Time, w Warning)
 }
 
 // Watcher follows one devcontainer's armed containers: the containers the
@@ -191,6 +205,11 @@ type Config struct {
 // the arm is the armed container, running or already stopped. If none
 // starts, `up` found the container running: a container started before the
 // arm that still runs Grace after it is the armed container.
+//
+// Without a selector setting, armed containers of more than one
+// devcontainer config are warned of once per arm; with one, a selector
+// that picks none of the workspace's containers Grace after the arm is
+// warned of once per arm, and the watcher keeps waiting (see Warning).
 type Watcher struct {
 	runtimes  []Runtime
 	cfg       Config
@@ -210,6 +229,9 @@ type Watcher struct {
 	// it read is still the latest; Run's later polls and Live calls update
 	// its entries.
 	latest *attachment
+	// warnings is the warnings of the latest arm, which Warnings reads;
+	// each arm resets it.
+	warnings []Warning
 }
 
 // attachment is the armed containers of one attach, each with the
@@ -294,6 +316,7 @@ func (w *Watcher) arm() (time.Time, error) {
 	w.armedAt = time.Now()
 	w.stopped = false // waiting from the arm on
 	w.latest = nil    // the arm has not attached yet
+	w.warnings = nil  // nor warned
 	select {
 	case w.armSignal <- struct{}{}:
 	default: // an arm is already pending; it reads the latest time
@@ -376,6 +399,7 @@ func (w *Watcher) Run(ctx context.Context) error {
 				armed := arm.armed(inspected)
 				w.readAttached(ctx, armed)
 				w.setAttachment(arm.at, armed)
+				w.warnOfArmed(&arm, armed)
 				if w.cfg.Attached != nil {
 					w.cfg.Attached(arm.at, containersOf(armed))
 				}
@@ -383,6 +407,9 @@ func (w *Watcher) Run(ctx context.Context) error {
 				w.takePoll(arm.at, inspected)
 			}
 			w.setStopped(arm.at, arm.attached() && !arm.absentSince.IsZero())
+			if !arm.attached() && len(inspected.containers) == 0 && now.Sub(arm.at) >= w.cfg.Grace {
+				w.warnOfPickingNothing(ctx, &arm)
+			}
 		} else {
 			arm.absentSince = time.Time{} // unknown does not count
 		}
@@ -428,6 +455,21 @@ func (w *Watcher) setAttachment(armedAt time.Time, armed []tracked) {
 	if armedAt.Equal(w.armedAt) {
 		w.latest = &attachment{armed: copyTracked(armed)}
 	}
+}
+
+// Armed returns copies of the armed containers of the latest attach, those
+// Live reads, as last recorded: by the attach, a later poll or a Live call.
+// It queries no runtime and reads no mount table; each container's Pid is
+// the one that inspection reported, so a caller can tell an armed container
+// by its init process. Before the latest arm has attached it returns
+// ErrNotAttached. It is safe for concurrent use with Run and Live.
+func (w *Watcher) Armed() ([]Container, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.latest == nil {
+		return nil, ErrNotAttached
+	}
+	return containersOf(copyTracked(w.latest.armed)), nil
 }
 
 // takePoll makes the reports in inspected, a poll for the arm at armedAt
@@ -499,6 +541,10 @@ type arming struct {
 	at          time.Time       // when the arm happened
 	ids         map[string]bool // the armed container's IDs; nil while waiting
 	absentSince time.Time       // zero unless the armed container is seen absent
+	warned      bool            // whether its armed containers were warned of
+	// warnedPicksNothing is whether it warned that the selector picks none
+	// of the workspace's containers.
+	warnedPicksNothing bool
 }
 
 func (a *arming) attached() bool { return a.ids != nil }

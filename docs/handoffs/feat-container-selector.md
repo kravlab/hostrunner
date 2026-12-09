@@ -210,3 +210,131 @@ Checks of the fixes:
   watchtest): all ok, run outside the sandbox for the unix sockets.
 - Left out: e2e (needs a real devcontainer runtime; unchanged scope),
   Markdown lint (none configured), `bats scripts/` (no script changed).
+
+# Implementation of #202: diagnostics naming the container
+
+- Branch: `feat/container-selector`.
+- Fixed point: `b1a8186` (fix: apply container selector review fixes).
+- Spec: #200 (Container selector). Ticket: #202 (Diagnostics: warnings
+  and mount-check refusals name the container). Status: done; it
+  closes through `Closes #202` when the branch merges into `main`.
+  Left out: #203 (restart keeps the selector, e2e test).
+- Plan: `docs/plans/container-selector-diagnostics.md` (steps 1-9 done).
+
+## What was built
+
+- `internal/selector`: `Selector.Default`, `Selector.DevcontainerIDOf`.
+- `internal/mountcheck`: `WritableError`, `UnreadableError`,
+  `UnresolvableError` and `RequirementFailure` carry the container's
+  name and config file; `Error()` describes the container with
+  `watch.DescribeContainer` (`container <ID> "<name>" (config file
+  <path>)`).
+- `internal/mountns` (new): `Same(a, b)` compares the mount namespaces
+  of two processes: the `/proc/<pid>/ns/mnt` links first, then the
+  mount ID of the root mount in `/proc/<pid>/mountinfo`.
+- `internal/watch`: `Warning` (`WarningSeveralConfigs`,
+  `WarningPicksNothing`), `Warning.Text`, `Config.Warned`,
+  `Watcher.Warnings`, `Watcher.Armed`. Several configs: once per arm,
+  no selector set, armed containers of more than one config. Picks
+  nothing: once per arm, a grace after the arm, the selector set and
+  picking none; it lists the workspace's containers with their
+  computed devcontainer ids; the watcher keeps waiting.
+- `internal/protocol`: `FrameDaemonWarning` (wire value 44),
+  `DaemonWarning`, `Serve.Warnings`, `DaemonInfo.Warnings`.
+- `internal/daemon`: `Warning`, `WithWarnings`, `Server.Warned` (the
+  approval session gets the warnings as notices, also at hello);
+  `WithRequester`; refusals of a failed mount check name the container
+  (`the container "<name>"`, `another container ("<name>")` when the
+  request is identified as from another armed container), add the
+  several-configs line while that warning holds, carry no host path,
+  exit 126; the dry run gets the same message.
+- `internal/approval`: shows `FrameDaemonWarning` and
+  `DaemonInfo.Warnings` as notices.
+- `cmd/hostrunner`: `wireWatch` joins `wireMountCheck` and the new
+  `wireDiagnostics` (warnings, `identifyRequester`); `watchBinding`
+  holds the Server and the watcher; `armedContainerOf`; `daemonWarning`.
+- Docs: README `#### Diagnostics`; `docs/specs/container-selector.md`
+  section `## Diagnostics` with its decisions; `CONTEXT.md` Notice
+  lists a warning about the armed containers.
+
+## Decisions (asked and answered during the session)
+
+- Branch: continue in `feat/container-selector`.
+- Requester identification: ns/mnt links first, then the root mount ID
+  in mountinfo (an unprivileged daemon cannot read the ns link of a
+  root-owned container process; checked on a host: readlink of
+  `/proc/1/ns/mnt` fails for a user, mountinfo reads).
+- The several-configs line goes on refusals of a failed mount check
+  only.
+- No armed container matching the requester means not identified: the
+  refusal says no "another" (the ticket's "(or none of them)" read as
+  the fallback).
+- CONTEXT.md's Notice entry updated.
+- Socket tests and the race run made once at the end, outside the
+  sandbox.
+
+## Deviations and decisions on the way
+
+- Config files are compared with `selector.SameConfigFile`, so two
+  paths to the same file are one config; a missing config-file label
+  counts as its own config.
+- The picks-nothing query logs no errors; an empty result retries at
+  the next poll.
+- A warning may reach a session twice in a narrow race between hello
+  and serve (documented in `internal/daemon/warning.go`); duplicates
+  are recognised by text.
+- Refusals of asks withdrawn by a failing check carry no requester
+  (one refusal for all of them).
+- The requirement-uncheckable message still names no container; only a
+  protected-path `UnresolvableError` with a container gets the named
+  form. Two uncheckable failures of different containers are now
+  different failures for the notice dedup.
+- "Another" is exact equality of the identified ID and the error's
+  container ID; an identification error is not logged.
+- `identify` is called lazily, at most once per request, only for a
+  refusal that names a container.
+
+## Risks and what the reviewer should check
+
+- `internal/daemon/mountcheck.go`: `failureRefusal` reads the warnings
+  while `mountState.reporting` may be held; safe only because the
+  watcher calls `Warned` outside its own mutex.
+- The recheck path (failure between the ask gate and the enqueue)
+  passes the requester but has no test of its own (needs a race).
+- `warnMu` interleaving between hello and serve is not tested
+  deterministically.
+- `armedContainerOf` against a real container is not covered (no
+  runtime in the tests); the serve tests do not assert "another"
+  through a real socket.
+- The `!Default()` gate of the picks-nothing warning cannot be observed
+  through behaviour.
+- README example refusal is shown without the `hostrun:` prefix.
+
+## Checks
+
+- `gofmt -l internal cmd`: clean. `go vet ./...`: ok. `go build ./...`:
+  ok.
+- `go test -race -count=1 ./...` once at the end, outside the sandbox
+  (unix sockets, cgo): exit 0, 27 packages ok, among them
+  cmd/hostrunner, client, daemon, mountcheck, mountns, protocol,
+  selector, watch.
+- During the steps: the touched package's tests per step; step 8's
+  socket tests were written in the sandbox and run only in the final
+  run.
+- Left out: e2e (#203, needs a real devcontainer runtime), Markdown
+  lint (none configured), `bats scripts/` (no script changed). No test
+  reads the changed Markdown files (grep of `*_test.go`).
+
+## Process notes
+
+- Subagents of steps 6 and 7 wrote backups and a Go cache outside the
+  repository, in temporary directories (`/tmp/*.bak`, `/tmp/gc`,
+  `$TMPDIR/*.bak`); not deleted.
+- Many commands ran outside the sandbox and each asked the user for
+  permission; from step 8 on, subagents ran only in the sandbox.
+
+## Suggested skills for the next session
+
+`code-review`, `review-feedback`, `code-quality`, `investigation`,
+`golang-testing`, `golang-concurrency`, `golang-error-handling`,
+`golang-naming`.

@@ -323,6 +323,70 @@ func TestFilter(t *testing.T) {
 	}
 }
 
+func TestDefault(t *testing.T) {
+	tests := []struct {
+		name           string
+		idLabels       []string
+		configFile     string
+		devcontainerID string
+		want           bool
+	}{
+		{name: "no settings", want: true},
+		{name: "empty id labels", idLabels: []string{}, want: true},
+		{name: "an id label", idLabels: []string{"app=agent"}, want: false},
+		{name: "a config file", configFile: configFile, want: false},
+		{name: "a devcontainer id", devcontainerID: localFolderOnlyID, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s, err := selector.New(workspace, tt.idLabels, tt.configFile, tt.devcontainerID)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if got := s.Default(); got != tt.want {
+				t.Errorf("Default() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDevcontainerIDOf(t *testing.T) {
+	tests := []struct {
+		name     string
+		idLabels []string
+		labels   map[string]string
+		want     string
+	}{
+		{
+			name:   "both default labels without id labels",
+			labels: map[string]string{"devcontainer.local_folder": workspace, "devcontainer.config_file": configFile},
+			want:   bothDefaultLabelsID,
+		},
+		{
+			name:   "the local folder label alone",
+			labels: map[string]string{"devcontainer.local_folder": workspace},
+			want:   localFolderOnlyID,
+		},
+		{
+			name:     "only the id labels, an extra label changes nothing",
+			idLabels: []string{"zeta=1", "app=agent"},
+			labels:   map[string]string{"app": "agent", "zeta": "1", "devcontainer.local_folder": workspace, "extra": "x"},
+			want:     customIDLabelsID,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s, err := selector.New(workspace, tt.idLabels, "", "")
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if got := s.DevcontainerIDOf(tt.labels); got != tt.want {
+				t.Errorf("DevcontainerIDOf(%v) = %q, want %q", tt.labels, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestParseIDLabel(t *testing.T) {
 	tests := []struct {
 		name      string

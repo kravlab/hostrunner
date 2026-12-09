@@ -11,6 +11,7 @@ import (
 
 	"github.com/kravlab/hostrunner/internal/mountcheck"
 	"github.com/kravlab/hostrunner/internal/rules"
+	"github.com/kravlab/hostrunner/internal/selector"
 	"github.com/kravlab/hostrunner/internal/watch"
 )
 
@@ -54,6 +55,26 @@ func ro(source, dest string) watch.Mount {
 
 func container(id string, mounts ...watch.Mount) watch.Container {
 	return watch.Container{ID: id, Running: true, Mounts: mounts}
+}
+
+// named returns c with the runtime name and, when configFile is not empty,
+// the devcontainer.config_file label.
+func named(c watch.Container, name, configFile string) watch.Container {
+	c.Name = name
+	if configFile != "" {
+		c.Labels = map[string]string{selector.ConfigFileLabel: configFile}
+	}
+	return c
+}
+
+// nameCases are how a failing container is told in a message: with a name
+// and a config file label, without the label, and with no name.
+var nameCases = []struct {
+	name, containerName, configFile, want string
+}{
+	{"name and config file", "app-agent-1", "/w/.devcontainer/agent/devcontainer.json", `container c1 "app-agent-1" (config file /w/.devcontainer/agent/devcontainer.json)`},
+	{"no config file label", "app-agent-1", "", `container c1 "app-agent-1" (no config file label)`},
+	{"no name", "", "/w/.devcontainer/agent/devcontainer.json", `container c1 (config file /w/.devcontainer/agent/devcontainer.json)`},
 }
 
 // wantWritable fails the test unless err is a *WritableError equal to want
@@ -113,6 +134,25 @@ func TestCheckFailsWritableWorkspace(t *testing.T) {
 	wantWritable(t, err, mountcheck.WritableError{
 		Container: "c1", Path: tr.dc, Source: tr.ws, ContainerPath: "/workspaces/ws/.devcontainer",
 	})
+}
+
+func TestCheckWritableErrorNamesTheFailingContainer(t *testing.T) {
+	tr := newTree(t)
+	other := named(container("c0", ro(tr.ws, "/workspaces/ws")), "other-name", "/other/devcontainer.json")
+	for _, tt := range nameCases {
+		t.Run(tt.name, func(t *testing.T) {
+			bad := named(container("c1", rw(tr.ws, "/workspaces/ws")), tt.containerName, tt.configFile)
+			err := mountcheck.Read([]watch.Container{other, bad}).Check([]string{tr.dc})
+			want := tt.want + " can write " + tr.dc + ": host " + tr.ws + " is mounted writable at /workspaces/ws/.devcontainer"
+			if err == nil || err.Error() != want {
+				t.Fatalf("Check = %v, want %q", err, want)
+			}
+			got, _ := errors.AsType[*mountcheck.WritableError](err)
+			if got.Container != "c1" || got.Name != tt.containerName || got.ConfigFile != tt.configFile {
+				t.Errorf("Check = %+v, want container c1, name %q, config file %q", *got, tt.containerName, tt.configFile)
+			}
+		})
+	}
 }
 
 func TestCheckFailsWritableAncestor(t *testing.T) {
@@ -453,6 +493,26 @@ func TestCheckReportsUnreadableMounts(t *testing.T) {
 	}
 }
 
+func TestCheckUnreadableErrorNamesTheFailingContainer(t *testing.T) {
+	tr := newTree(t)
+	cause := errors.New("inspect failed")
+	other := named(container("c0", ro(tr.ws, "/workspaces/ws")), "other-name", "/other/devcontainer.json")
+	for _, tt := range nameCases {
+		t.Run(tt.name, func(t *testing.T) {
+			bad := named(watch.Container{ID: "c1", Running: true, MountsErr: cause}, tt.containerName, tt.configFile)
+			err := mountcheck.Read([]watch.Container{other, bad}).Check([]string{tr.dc})
+			want := tt.want + ": cannot tell whether it can write protected paths: inspect failed"
+			if err == nil || err.Error() != want {
+				t.Fatalf("Check = %v, want %q", err, want)
+			}
+			got, _ := errors.AsType[*mountcheck.UnreadableError](err)
+			if got.Container != "c1" || got.Name != tt.containerName || got.ConfigFile != tt.configFile {
+				t.Errorf("Check = %+v, want container c1, name %q, config file %q", *got, tt.containerName, tt.configFile)
+			}
+		})
+	}
+}
+
 func TestCheckReportsFirstFailure(t *testing.T) {
 	tr := newTree(t)
 	cause := errors.New("inspect failed")
@@ -600,6 +660,27 @@ func TestCheckFailsOnSymlinkLoop(t *testing.T) {
 		err := mountcheck.Read([]watch.Container{fineContainer, container("c2", mounts...)}).Check([]string{tr.dc})
 		wantUnresolvable(t, err, "c2", a, syscall.ELOOP)
 	})
+}
+
+func TestCheckUnresolvableErrorNamesTheFailingContainer(t *testing.T) {
+	tr := newTree(t)
+	loop := filepath.Join(tr.dc, "loop")
+	symlink(t, "loop", loop)
+	other := named(container("c0", ro(tr.ws, "/workspaces/ws")), "other-name", "/other/devcontainer.json")
+	for _, tt := range nameCases {
+		t.Run(tt.name, func(t *testing.T) {
+			bad := named(container("c1", ro(loop, "/loop")), tt.containerName, tt.configFile)
+			err := mountcheck.Read([]watch.Container{other, bad}).Check([]string{tr.dc})
+			want := tt.want + ": cannot resolve " + loop + ": " + syscall.ELOOP.Error()
+			if err == nil || err.Error() != want {
+				t.Fatalf("Check = %v, want %q", err, want)
+			}
+			got, _ := errors.AsType[*mountcheck.UnresolvableError](err)
+			if got.Container != "c1" || got.Name != tt.containerName || got.ConfigFile != tt.configFile {
+				t.Errorf("Check = %+v, want container c1, name %q, config file %q", *got, tt.containerName, tt.configFile)
+			}
+		})
+	}
 }
 
 func TestCheckFollowsAtMost40Links(t *testing.T) {

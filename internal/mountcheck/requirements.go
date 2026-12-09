@@ -11,14 +11,22 @@ import (
 )
 
 // RequirementFailure is where a mount requirement fails, what
-// NotMountedError and ReadOnlyRequirementError both carry.
+// NotMountedError and ReadOnlyRequirementError both carry. Their messages
+// name the container by ID, Name and ConfigFile (see watch.DescribeContainer).
 type RequirementFailure struct {
-	Container string // container ID
-	Path      string // the required path, relative to the workspace root
+	Container  string // container ID
+	Name       string // container name; empty when the runtime reported none
+	ConfigFile string // the container's devcontainer.config_file label; empty when it has none
+	Path       string // the required path, relative to the workspace root
 	// ContainerPath is where in the container the requirement fails: where
 	// Path would have to be a mount point (NotMountedError), or where Path
 	// (or a part of it) is writable (ReadOnlyRequirementError).
 	ContainerPath string
+}
+
+// describe names the failing container as watch.DescribeContainer does.
+func (f RequirementFailure) describe() string {
+	return watch.DescribeContainer(f.Container, f.Name, f.ConfigFile)
 }
 
 // NotMountedError means a mount of a container reaches a path of the
@@ -30,8 +38,8 @@ type NotMountedError struct {
 }
 
 func (e *NotMountedError) Error() string {
-	return fmt.Sprintf("container %s: %s is not a mount of its own: nothing is mounted at %s",
-		e.Container, e.Path, e.ContainerPath)
+	return fmt.Sprintf("%s: %s is not a mount of its own: nothing is mounted at %s",
+		e.describe(), e.Path, e.ContainerPath)
 }
 
 // ReadOnlyRequirementError means a container can write a path of the
@@ -44,8 +52,8 @@ type ReadOnlyRequirementError struct {
 }
 
 func (e *ReadOnlyRequirementError) Error() string {
-	return fmt.Sprintf("container %s: %s is not read-only: host %s is mounted writable at %s",
-		e.Container, e.Path, e.Source, e.ContainerPath)
+	return fmt.Sprintf("%s: %s is not read-only: host %s is mounted writable at %s",
+		e.describe(), e.Path, e.Source, e.ContainerPath)
 }
 
 // CheckRequirements returns nil when every container m was read from meets
@@ -103,9 +111,9 @@ func (m Mounts) CheckRequirements(workspace string, reqs []rules.MountRequiremen
 			var err error
 			switch req.Mode {
 			case rules.MountMounted:
-				err = checkMounted(c.id, c.mounts, c.points, req.hostPath, req.Path)
+				err = checkMounted(c.ref, c.mounts, c.points, req.hostPath, req.Path)
 			case rules.MountReadOnly:
-				err = checkReadOnly(c.id, c.mounts, req.hostPath, req.Path)
+				err = checkReadOnly(c.ref, c.mounts, req.hostPath, req.Path)
 			}
 			if err != nil {
 				return err
@@ -122,20 +130,21 @@ type resolvedRequirement struct {
 	hostPath string
 }
 
-// checkMounted returns a *NotMountedError for the first mount of container
-// id that reaches p, the resolved host path of the required path rel, at a
-// container path that is not one of points, or nil. A mount reaches p when
+// checkMounted returns a *NotMountedError, naming container ref, for the
+// first mount of it that reaches p, the resolved host path of the required
+// path rel, at a container path that is not one of points, or nil. A mount
+// reaches p when
 // its source is p or one of its ancestors and no deeper mount of the
 // container covers the container path it reaches p at, as for a protected
 // path in checkPath.
-func checkMounted(id string, mounts []mount, points []string, p, rel string) error {
+func checkMounted(ref containerRef, mounts []mount, points []string, p, rel string) error {
 	for i, m := range mounts {
 		c, ok := reachedAt(m, p)
 		if !ok || shadowed(mounts, i, c) {
 			continue
 		}
 		if !slices.Contains(points, c) {
-			return &NotMountedError{RequirementFailure{Container: id, Path: rel, ContainerPath: c}}
+			return &NotMountedError{ref.failure(rel, c)}
 		}
 	}
 	return nil
@@ -143,13 +152,19 @@ func checkMounted(id string, mounts []mount, points []string, p, rel string) err
 
 // checkReadOnly returns a *ReadOnlyRequirementError for the first of mounts
 // that makes p, the resolved host path of the required path rel, writable in
-// container id, or nil. It judges as Check does for a protected path.
-func checkReadOnly(id string, mounts []mount, p, rel string) error {
-	w, ok := errors.AsType[*WritableError](checkPath(id, mounts, p))
+// container ref, or nil. It judges as Check does for a protected path.
+func checkReadOnly(ref containerRef, mounts []mount, p, rel string) error {
+	w, ok := errors.AsType[*WritableError](checkPath(ref, mounts, p))
 	if !ok {
 		return nil
 	}
-	return &ReadOnlyRequirementError{RequirementFailure: RequirementFailure{Container: id, Path: rel, ContainerPath: w.ContainerPath}, Source: w.Source}
+	return &ReadOnlyRequirementError{RequirementFailure: ref.failure(rel, w.ContainerPath), Source: w.Source}
+}
+
+// failure returns the RequirementFailure of required path rel in the
+// container r, failing at container path containerPath.
+func (r containerRef) failure(rel, containerPath string) RequirementFailure {
+	return RequirementFailure{Container: r.id, Name: r.name, ConfigFile: r.configFile, Path: rel, ContainerPath: containerPath}
 }
 
 // mountPoints returns the paths in the container where something is

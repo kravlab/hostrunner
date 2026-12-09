@@ -224,7 +224,7 @@ func TestServeWatchJudgesAVolumeByItsDevice(t *testing.T) {
 		{
 			name:     "a volume that cannot be inspected",
 			wantCode: protocol.ExitRejected,
-			want:     "the daemon cannot read the container's mounts to check them",
+			want:     "the daemon cannot read the mounts of the container c to check them",
 		},
 		{
 			name:     "a volume of the runtime's storage",

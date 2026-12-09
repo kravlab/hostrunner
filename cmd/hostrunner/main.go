@@ -85,6 +85,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -105,6 +106,7 @@ import (
 	"github.com/kravlab/hostrunner/internal/instructions"
 	"github.com/kravlab/hostrunner/internal/launch"
 	"github.com/kravlab/hostrunner/internal/mountcheck"
+	"github.com/kravlab/hostrunner/internal/mountns"
 	"github.com/kravlab/hostrunner/internal/protocol"
 	"github.com/kravlab/hostrunner/internal/rules"
 	"github.com/kravlab/hostrunner/internal/rulesfile"
@@ -918,6 +920,12 @@ func isTerminal(f *os.File) bool {
 // that rule's commands. Without watch there is no container to check, and
 // no check; with MountCheck off, which only a human on the host can set,
 // none either.
+//
+// With watch, whether or not the mount check is on, the approval session
+// serving the daemon is shown the watcher's warnings about the armed
+// containers (see wireDiagnostics), and a refusal of a failed mount check
+// says when the request comes from another armed container than the
+// failing one, which it tells by the requester's mount namespace.
 func serve(ctx context.Context, cfg serveConfig, log *slog.Logger, runtimes []watch.Runtime) error {
 	policy, err := rules.Load(cfg.RulesFile)
 	if err != nil {
@@ -958,12 +966,12 @@ func serve(ctx context.Context, cfg serveConfig, log *slog.Logger, runtimes []wa
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var (
-		watcher        *watch.Watcher
-		mountOpts      []daemon.Option                      // the mount check's, see wireMountCheck
-		bindMountCheck func(*daemon.Server, *watch.Watcher) // see wireMountCheck
+		watcher   *watch.Watcher
+		watchOpts []daemon.Option                      // see wireWatch
+		bindWatch func(*daemon.Server, *watch.Watcher) // see wireWatch
 	)
 	if cfg.watch {
-		mountOpts, bindMountCheck = wireMountCheck(cfg, &wc)
+		watchOpts, bindWatch = wireWatch(cfg, &wc)
 		watcher = watch.New(runtimes, wc, log)
 	}
 	reread := func() (daemon.Policy, string, error) {
@@ -990,11 +998,11 @@ func serve(ctx context.Context, cfg serveConfig, log *slog.Logger, runtimes []wa
 	}
 	if watcher != nil {
 		opts = append(opts, daemon.WithContainerStopped(watcher.ContainerStopped))
-		opts = append(opts, mountOpts...)
+		opts = append(opts, watchOpts...)
 	}
 	srv := daemon.New(mapper, policy, log, opts...)
 	if watcher != nil {
-		bindMountCheck(srv, watcher)
+		bindWatch(srv, watcher)
 		contain.GoIn(ctx, &watching, func() {
 			defer cancel()
 			if err := watcher.Run(ctx); err != nil && ctx.Err() == nil {
@@ -1008,8 +1016,8 @@ func serve(ctx context.Context, cfg serveConfig, log *slog.Logger, runtimes []wa
 // watcherConfig returns the configuration of the watcher of a `serve
 // --watch` of cfg: its workspace, its container selector, built from the
 // settings id_label, config_file and devcontainer_id, and the settings
-// that tune it. The callbacks of the mount check are set in it afterwards
-// (see wireMountCheck). It fails when the selector's settings pick no
+// that tune it. The callbacks of the mount check and of the diagnostics
+// are set in it afterwards (see wireWatch). It fails when the selector's settings pick no
 // container.
 func watcherConfig(cfg serveConfig) (watch.Config, error) {
 	sel, err := selector.New(cfg.workspace, cfg.IDLabels, cfg.ConfigFile, cfg.DevcontainerID)
@@ -1044,17 +1052,14 @@ func wireMountCheck(cfg serveConfig, wc *watch.Config) (opts []daemon.Option, bi
 	if !cfg.MountCheck {
 		return nil, func(*daemon.Server, *watch.Watcher) {}
 	}
-	var (
-		srv     *daemon.Server
-		watcher *watch.Watcher
-	)
+	b := new(watchBinding)
 	wc.Attached = func(armedAt time.Time, armed []watch.Container) {
-		srv.MountChecked(armedAt, mountcheck.Read(armed).Check(protectedPaths(cfg)))
+		b.srv.MountChecked(armedAt, mountcheck.Read(armed).Check(protectedPaths(cfg)))
 	}
 	// Before `up` gets its reply, so before its container starts.
-	wc.Armed = func(armedAt time.Time) { srv.MountRearmed(armedAt) }
+	wc.Armed = func(armedAt time.Time) { b.srv.MountRearmed(armedAt) }
 	liveCheck := func(ctx context.Context) (daemon.MountRequirementsCheck, error) {
-		live, err := watcher.Live(ctx)
+		live, err := b.watcher.Live(ctx)
 		if errors.Is(err, watch.ErrNotAttached) {
 			return nil, daemon.ErrMountCheckPending
 		}
@@ -1069,8 +1074,111 @@ func wireMountCheck(cfg serveConfig, wc *watch.Config) (opts []daemon.Option, bi
 			return mounts.CheckRequirements(cfg.workspace, reqs)
 		}, nil
 	}
-	bind = func(s *daemon.Server, w *watch.Watcher) { srv, watcher = s, w }
-	return []daemon.Option{daemon.WithMountCheck(settings.MountCheckOffHint(), liveCheck)}, bind
+	return []daemon.Option{daemon.WithMountCheck(settings.MountCheckOffHint(), liveCheck)}, b.bind
+}
+
+// wireWatch ties the Server of a `serve --watch` of cfg to its watcher:
+// it sets in wc the callbacks, and returns the options, of the mount check
+// (see wireMountCheck) and of the diagnostics (see wireDiagnostics). The
+// caller calls bind once with the Server made with the options and the
+// watcher made with wc, before the watcher runs and the Server serves.
+func wireWatch(cfg serveConfig, wc *watch.Config) (opts []daemon.Option, bind func(*daemon.Server, *watch.Watcher)) {
+	mountOpts, bindMountCheck := wireMountCheck(cfg, wc)
+	diagnosticsOpts, bindDiagnostics := wireDiagnostics(wc)
+	bind = func(srv *daemon.Server, watcher *watch.Watcher) {
+		bindMountCheck(srv, watcher)
+		bindDiagnostics(srv, watcher)
+	}
+	return append(mountOpts, diagnosticsOpts...), bind
+}
+
+// wireDiagnostics sets up what a `serve --watch` tells about its armed
+// containers, whether or not the mount check is on: it sets in wc the
+// callback that tells the Server of each warning of the watcher, which
+// logs it itself (daemon.Server.Warned), and returns the options that have
+// the Server report the watcher's current warnings (daemon.WithWarnings)
+// and identify the armed container a request comes from
+// (daemon.WithRequester, see identifyRequester). The caller calls bind
+// once with the Server made with the options and the watcher made with
+// wc, before the watcher runs and the Server serves.
+func wireDiagnostics(wc *watch.Config) (opts []daemon.Option, bind func(*daemon.Server, *watch.Watcher)) {
+	b := new(watchBinding)
+	wc.Warned = func(_ time.Time, w watch.Warning) { b.srv.Warned(daemonWarning(w)) }
+	current := func() []daemon.Warning {
+		var warnings []daemon.Warning
+		for _, w := range b.watcher.Warnings() {
+			warnings = append(warnings, daemonWarning(w))
+		}
+		return warnings
+	}
+	identify := func(conn net.Conn) (string, error) { return identifyRequester(conn, b.watcher) }
+	return []daemon.Option{daemon.WithWarnings(current), daemon.WithRequester(identify)}, b.bind
+}
+
+// identifyRequester returns the ID of the armed container of watcher that
+// the peer of conn, a connection to the container's socket, runs in: the
+// one whose init process shares the peer's mount namespace (see
+// armedContainerOf). It fails when it cannot read the peer's pid, the
+// latest arm has not attached, or no armed container matches.
+func identifyRequester(conn net.Conn, watcher *watch.Watcher) (string, error) {
+	_, pid, err := transport.PeerCred(conn)
+	if err != nil {
+		return "", err
+	}
+	armed, err := watcher.Armed()
+	if err != nil {
+		return "", err
+	}
+	return armedContainerOf(pid, armed, mountns.Same)
+}
+
+// watchBinding holds the Server and the watcher of a `serve --watch` for
+// the callbacks and options a wire function makes before either exists
+// (see wireMountCheck and wireDiagnostics); they reach both once bind has
+// set them.
+type watchBinding struct {
+	srv     *daemon.Server
+	watcher *watch.Watcher
+}
+
+// bind sets the Server and the watcher b holds. It is called once, before
+// the watcher runs and the Server serves, so the goroutines those start
+// see both.
+func (b *watchBinding) bind(srv *daemon.Server, watcher *watch.Watcher) {
+	b.srv, b.watcher = srv, watcher
+}
+
+// daemonWarning is w, a warning of the watcher, as the daemon takes it:
+// its text, and whether it is the several-configs warning.
+func daemonWarning(w watch.Warning) daemon.Warning {
+	return daemon.Warning{Text: w.Text(), SeveralConfigs: w.Kind == watch.WarningSeveralConfigs}
+}
+
+// armedContainerOf returns the ID of the first of armed whose init process
+// (watch.Container.Pid) shares the mount namespace of process pid, as same
+// tells (mountns.Same), skipping a container without one (Pid 0). It fails
+// when none does: no container armed, none sharing it, or comparisons that
+// failed, whose errors it wraps.
+func armedContainerOf(pid int, armed []watch.Container, same func(a, b int) (bool, error)) (string, error) {
+	var errs []error
+	for _, c := range armed {
+		if c.Pid <= 0 {
+			continue
+		}
+		ok, err := same(pid, c.Pid)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("container %s: %w", c.ID, err))
+			continue
+		}
+		if ok {
+			return c.ID, nil
+		}
+	}
+	noMatch := fmt.Errorf("process %d shares the mount namespace of no armed container", pid)
+	if len(errs) == 0 {
+		return "", noMatch
+	}
+	return "", fmt.Errorf("%w: %w", noMatch, errors.Join(errs...))
 }
 
 // protectedPaths are the host paths of cfg's daemon configuration that the

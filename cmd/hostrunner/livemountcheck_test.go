@@ -401,7 +401,7 @@ func TestServeWatchRefusesRequestsWhileTheLiveMountTableCannotBeRead(t *testing.
 	rt.FailMountTable("c", true)
 	for _, argv := range [][]string{{"touch", "marker"}, {"--dry-run", "touch", "marker"}} {
 		code, stderr := runServedOutput(cfg, argv...)
-		if code != protocol.ExitRejected || !strings.Contains(stderr, "the daemon cannot read the container's mounts to check them") {
+		if code != protocol.ExitRejected || !strings.Contains(stderr, "the daemon cannot read the mounts of the container c to check them") {
 			t.Errorf("%q: got %d, %q; want %d, the mounts unreadable", argv, code, stderr, protocol.ExitRejected)
 		}
 		if strings.Contains(stderr, cfg.workspace) {
@@ -649,7 +649,7 @@ func TestServeWatchTellsTheApprovalSessionOfEachChangeOfTheLiveMountCheck(t *tes
 	rt := &watchtest.Runtime{}
 	armedContainer(t, cfg, rt, ws, dc)
 	s := startHumanSession(t, cfg)
-	writableNotice := mountCheckNotice + "container c can write "
+	writableNotice := mountCheckNotice + "container c (no config file label) can write "
 	steps := []struct {
 		name     string
 		change   func()
@@ -672,7 +672,7 @@ func TestServeWatchTellsTheApprovalSessionOfEachChangeOfTheLiveMountCheck(t *tes
 	if code, stderr := runServedOutput(cfg, "true"); code != protocol.ExitRejected {
 		t.Fatalf("got %d, %q; want %d while the table cannot be read", code, stderr, protocol.ExitRejected)
 	}
-	s.waitFor(t, mountCheckNotice+"container c: cannot tell whether")
+	s.waitFor(t, mountCheckNotice+"container c (no config file label): cannot tell whether")
 	out := s.out.String()
 	if n := strings.Count(out, writableNotice); n != 2 {
 		t.Errorf("the session was told of the writable .devcontainer %d times, want 2:\n%s", n, out)

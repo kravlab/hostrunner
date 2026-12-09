@@ -340,7 +340,8 @@ let through. Runs the rules allow are not approved runs.
 What the daemon tells an approval session of its own accord, not
 as the outcome of what the human typed: an approved run's start
 line or summary, a reread of the rules, rules or daemon settings
-changed but not allowed, a mount check that starts failing.
+changed but not allowed, a mount check that starts failing, a
+warning about the armed containers.
 _Avoid_: message, event
 
 **Approval socket**:
