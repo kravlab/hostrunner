@@ -353,6 +353,29 @@ func TestParseIDLabel(t *testing.T) {
 	}
 }
 
+func TestCheckIDLabels(t *testing.T) {
+	tests := []struct {
+		name    string
+		entries []string
+		wantErr bool
+	}{
+		{name: "a list of distinct names", entries: []string{"app=agent", "tier=web"}},
+		{name: "the same entry twice", entries: []string{"app=agent", "app=agent"}},
+		{name: "an empty list"},
+		{name: "two values for one name", entries: []string{"app=agent", "app=other"}, wantErr: true},
+		{name: "an entry without an equals sign", entries: []string{"app"}, wantErr: true},
+		{name: "an entry with an empty name", entries: []string{"=agent"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := selector.CheckIDLabels(tt.entries)
+			if gotErr := err != nil; gotErr != tt.wantErr {
+				t.Errorf("CheckIDLabels(%q) = %v, want an error: %v", tt.entries, err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestCheckDevcontainerID(t *testing.T) {
 	tests := []struct {
 		name    string

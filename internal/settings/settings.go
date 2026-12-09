@@ -23,13 +23,11 @@
 package settings
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -214,7 +212,7 @@ func (s Settings) ArmSettings() map[string]string {
 	out := make(map[string]string, len(daemonKeys))
 	for _, k := range daemonKeys {
 		v := k.get(&s)
-		if k.optional && unset(v) {
+		if k.optional && isUnset(v) {
 			continue
 		}
 		out[k.name] = k.kind.format(v)
@@ -222,9 +220,9 @@ func (s Settings) ArmSettings() map[string]string {
 	return out
 }
 
-// unset says whether v, the value of an optional key, is the one no
+// isUnset says whether v, the value of an optional key, is the one no
 // source sets: an empty string or list.
-func unset(v any) bool {
+func isUnset(v any) bool {
 	switch v := v.(type) {
 	case string:
 		return v == ""
@@ -278,40 +276,6 @@ func DaemonDefaults(workspace string) map[string]string {
 // file), each a string, a time.Duration, a bool or an int as its key's
 // kind says. A key the source does not set is absent.
 type layer map[string]any
-
-// kind is the type of a key's value.
-type kind int
-
-const (
-	kindDuration         kind = iota // a time.Duration above zero, written like 1m30s
-	kindOptionalDuration             // a time.Duration not below zero, written like 1m30s; zero is the key's own default
-	kindBool                         // a bool
-	kindPath                         // a file path, not empty; a relative one is read against the workspace
-	kindAbsPath                      // a directory path, not empty; a relative one is an error
-	kindCount                        // a non-negative int, written in decimal
-	kindChoice                       // one of the strings its key lists (values)
-	kindList                         // a []string, nil for none
-	kindString                       // a string, as given
-)
-
-// String names the kind in errors ("invalid duration") and usages.
-func (k kind) String() string {
-	switch k {
-	case kindBool:
-		return "bool"
-	case kindPath, kindAbsPath:
-		return "path"
-	case kindCount:
-		return "integer"
-	case kindChoice:
-		return "value"
-	case kindList:
-		return "list"
-	case kindString:
-		return "string"
-	}
-	return "duration"
-}
 
 // scope is the commands that take a key's flag.
 type scope int
@@ -463,7 +427,7 @@ var keys = []key{
 	},
 	{
 		name: idLabelKey, kind: kindList, scope: scopeDaemon, optional: true, arg: "name=value",
-		usage: "an id label the containers must carry, as the devcontainer tooling's --id-label; repeat for each",
+		usage: "an id label the containers must carry, as the devcontainer tooling's --id-label; repeat for each (HOSTRUNNER_ID_LABEL: a YAML list, [a=b, c=d])",
 		field: func(s *Settings) any { return &s.IDLabels },
 		valid: checkIDLabels,
 	},
@@ -698,106 +662,10 @@ func (k key) validated(v any) (any, error) {
 }
 
 // checkIDLabels checks v, the entries of id_label, as the container
-// selector does (see selector.New): each `name=value` with a name, and no
-// two values for one name.
+// selector does (see selector.CheckIDLabels): each `name=value` with a
+// name, and no two values for one name.
 func checkIDLabels(v any) error {
-	_, err := selector.New("", v.([]string), "", "")
-	return err
-}
-
-// check returns the problem with v, a value of kind k, that no setting
-// can mean whatever its source: errNotPositive for a duration at or
-// below zero, errNegative for an integer or an optional duration below
-// zero; nil otherwise.
-func (k kind) check(v any) error {
-	switch k {
-	case kindDuration:
-		if v.(time.Duration) <= 0 {
-			return errNotPositive
-		}
-	case kindOptionalDuration:
-		if v.(time.Duration) < 0 {
-			return errNegative
-		}
-	case kindCount:
-		if v.(int) < 0 {
-			return errNegative
-		}
-	}
-	return nil
-}
-
-// parse reads raw, the text a variable or a file gives, as a value of
-// kind k; the error describes the problem without naming the source.
-// values are the strings a kindChoice takes, which no other kind reads.
-// A list is a YAML flow sequence, as a settings file may write it: [a=b,
-// "c=d,e"].
-func (k kind) parse(raw string, values []string) (any, error) {
-	switch k {
-	case kindList:
-		return parseList(raw)
-	case kindString:
-		return raw, nil
-	case kindChoice:
-		if !slices.Contains(values, raw) {
-			return nil, fmt.Errorf("invalid %s %q (want %s)", k, raw, strings.Join(values, " or "))
-		}
-		return raw, nil
-	case kindPath, kindAbsPath:
-		if raw == "" {
-			return nil, errEmptyPath
-		}
-		return raw, nil
-	case kindBool:
-		b, err := strconv.ParseBool(raw)
-		if err != nil {
-			return nil, fmt.Errorf("invalid bool %q", raw)
-		}
-		return b, nil
-	case kindCount:
-		n, err := strconv.Atoi(raw)
-		if err != nil {
-			return nil, fmt.Errorf("invalid integer %q", raw)
-		}
-		return k.checked(n, raw)
-	}
-	d, err := time.ParseDuration(raw)
-	if err != nil {
-		return nil, fmt.Errorf("invalid duration %q", raw)
-	}
-	return k.checked(d, raw)
-}
-
-// checked returns v, read from raw, or the problem check finds with it,
-// naming raw: `must be positive, got 0s`.
-func (k kind) checked(v any, raw string) (any, error) {
-	if err := k.check(v); err != nil {
-		return nil, fmt.Errorf("%w, got %s", err, raw)
-	}
-	return v, nil
-}
-
-// format writes v, a value of kind k, as a settings file writes it:
-// `1m30s`, `true`, a path, `3`; a list as a JSON array of its entries,
-// sorted and without repeats, so that lists of the same entries in any
-// order write the same string: `["a=b","c=d"]`.
-func (k kind) format(v any) string {
-	switch k {
-	case kindList:
-		b, err := json.Marshal(slices.Compact(slices.Sorted(slices.Values(v.([]string)))))
-		if err != nil {
-			panic(fmt.Sprintf("settings: list %q: %v", v, err)) // strings always marshal
-		}
-		return string(b)
-	case kindDuration, kindOptionalDuration:
-		return v.(time.Duration).String()
-	case kindBool:
-		return strconv.FormatBool(v.(bool))
-	case kindCount:
-		return strconv.Itoa(v.(int))
-	default:
-		return v.(string)
-	}
+	return selector.CheckIDLabels(v.([]string))
 }
 
 // only is l with the keys in takes alone.

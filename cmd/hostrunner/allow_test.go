@@ -401,6 +401,19 @@ func TestAllowMarksTheContainerSelectorAsHavingNoDefault(t *testing.T) {
 	}
 }
 
+// A setting this build does not know is not a key of the container
+// selector, so it is printed bare, not marked (default none).
+func TestAllowDoesNotMarkAnUnknownSettingAsHavingNoDefault(t *testing.T) {
+	ws := t.TempDir()
+	e := allow.Entry{Workspace: ws, Target: allow.NewTarget("/r/rules.yaml", "d1", map[string]string{
+		"no_such_setting": "x",
+	})}
+	want := "  settings:\n    no_such_setting: x\n"
+	if got := allowMessage(ws, e); !strings.HasSuffix(got, want) {
+		t.Errorf("message:\n%s\nwant it to end with:\n%s", got, want)
+	}
+}
+
 // allow prints the container selector of the pending request it allows,
 // each key the refused up set, so the human sees which containers the
 // daemon will follow; the up with that selector then passes.

@@ -46,6 +46,13 @@ type label struct {
 	name, value string
 }
 
+// literal reports whether a container's value of the label must equal
+// l.value; false for the config file label, whose values match by real
+// path (see SameConfigFile).
+func (l label) literal() bool {
+	return l.name != ConfigFileLabel
+}
+
 // New builds the container selector of a daemon of workspace from its
 // settings: idLabels are the id_label entries (`name=value`), configFile
 // the absolute path of a devcontainer config, devcontainerID the
@@ -68,8 +75,39 @@ func New(workspace string, idLabels []string, configFile, devcontainerID string)
 		}
 	}
 	s := &Selector{devcontainerID: devcontainerID}
-	values := make(map[string]string, len(idLabels))
-	for _, entry := range idLabels {
+	ids, err := parseIDLabels(idLabels)
+	if err != nil {
+		return nil, err
+	}
+	for _, l := range ids {
+		s.required = append(s.required, l)
+		s.idLabelNames = append(s.idLabelNames, l.name)
+	}
+	if len(s.required) == 0 {
+		s.required = append(s.required, label{name: LocalFolderLabel, value: workspace})
+	}
+	if configFile != "" {
+		s.required = append(s.required, label{name: ConfigFileLabel, value: configFile})
+	}
+	return s, nil
+}
+
+// CheckIDLabels fails when New would reject the id_label entries: an
+// entry ParseIDLabel rejects, or two entries of one name with different
+// values (no container carries both). The same entry twice and an empty
+// list are accepted.
+func CheckIDLabels(entries []string) error {
+	_, err := parseIDLabels(entries)
+	return err
+}
+
+// parseIDLabels parses the id_label entries into labels, in order and
+// one per name; it fails as CheckIDLabels describes. It is the one place
+// the rule on id labels lives.
+func parseIDLabels(entries []string) ([]label, error) {
+	var labels []label
+	values := make(map[string]string, len(entries))
+	for _, entry := range entries {
 		name, value, err := ParseIDLabel(entry)
 		if err != nil {
 			return nil, err
@@ -81,16 +119,9 @@ func New(workspace string, idLabels []string, configFile, devcontainerID string)
 			continue
 		}
 		values[name] = value
-		s.required = append(s.required, label{name: name, value: value})
-		s.idLabelNames = append(s.idLabelNames, name)
+		labels = append(labels, label{name: name, value: value})
 	}
-	if len(s.required) == 0 {
-		s.required = append(s.required, label{name: LocalFolderLabel, value: workspace})
-	}
-	if configFile != "" {
-		s.required = append(s.required, label{name: ConfigFileLabel, value: configFile})
-	}
-	return s, nil
+	return labels, nil
 }
 
 // Picks reports whether the container with the given labels (name to
@@ -104,11 +135,11 @@ func (s *Selector) Picks(labels map[string]string) bool {
 		if !ok {
 			return false
 		}
-		if l.name == ConfigFileLabel {
-			if !SameConfigFile(value, l.value) {
+		if l.literal() {
+			if value != l.value {
 				return false
 			}
-		} else if value != l.value {
+		} else if !SameConfigFile(value, l.value) {
 			return false
 		}
 	}
@@ -119,13 +150,13 @@ func (s *Selector) Picks(labels map[string]string) bool {
 // at the container runtime: what follows `label=` in `--filter
 // label=...`. The listing takes this one filter only, so it is the
 // first required label, and the caller applies Picks to the containers
-// it lists. A config file label is skipped, as its value
-// matches by real path and not literally; when it is the only required
-// label, the filter is its bare name, which selects the containers
-// carrying it with any value.
+// it lists. A config file label is skipped, as its value matches by real
+// path and not literally; when it is the only required label, the
+// filter is its bare name, which selects the containers carrying it with
+// any value.
 func (s *Selector) Filter() string {
 	for _, l := range s.required {
-		if l.name != ConfigFileLabel {
+		if l.literal() {
 			return l.name + "=" + l.value
 		}
 	}

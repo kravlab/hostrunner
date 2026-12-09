@@ -216,32 +216,27 @@ func readSections(in scopes, m *yaml.Node, where string) (map[string]layer, erro
 
 // nodeValue reads n as a value of the key setting. YAML would read a bare
 // number into a time.Duration as nanoseconds and `yes` into a bool, so the
-// node's tag must match: a string for a duration, a bool for a bool, an
-// integer for an integer. A list is a YAML sequence of strings.
+// node's tag must match the one its kind wants (see kindSpec.tag): a
+// string for a duration, a bool for a bool, an integer for an integer. A
+// list is a YAML sequence of strings.
 func nodeValue(setting key, n *yaml.Node) (any, error) {
 	k := setting.kind
-	if k == kindList {
+	spec := k.spec()
+	if spec.tag == seqTag {
 		entries, err := listEntries(n)
 		if err != nil {
 			return nil, err
 		}
 		return setting.validated(entries)
 	}
-	want := "!!str" // a duration, a path, a choice or a string
-	switch k {
-	case kindBool:
-		want = "!!bool"
-	case kindCount:
-		want = "!!int"
-	}
 	switch {
 	case n.Kind != yaml.ScalarNode:
 		return nil, fmt.Errorf("invalid %s: not a single value (line %d)", k, n.Line)
-	case n.Tag == want:
+	case n.Tag == spec.tag:
 		return setting.parse(n.Value)
 	case n.Tag == "!!null":
 		return nil, fmt.Errorf("invalid %s: no value (line %d)", k, n.Line)
-	case (k == kindDuration || k == kindOptionalDuration) && (n.Tag == "!!int" || n.Tag == "!!float"):
+	case spec.needsUnit && (n.Tag == "!!int" || n.Tag == "!!float"):
 		return nil, fmt.Errorf("invalid duration %s: give a unit, e.g. 90s", n.Value)
 	case n.Tag == "!!str":
 		return nil, fmt.Errorf("invalid %s %q", k, n.Value)

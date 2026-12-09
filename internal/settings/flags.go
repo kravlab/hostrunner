@@ -109,30 +109,56 @@ func (f *Flags) register(fs *flag.FlagSet, flagged []key, in ...scope) {
 	}
 	defaults := flagDefaults()
 	for _, k := range flagged {
-		switch k.kind {
-		case kindPath, kindAbsPath:
-			f.paths[k.name] = fs.String(k.flagName(), "", k.usage)
-			if k.flagName() == rulesFileFlag {
-				fs.String(configFlag, "", "synonym of --"+rulesFileFlag)
-			}
-		case kindDuration, kindOptionalDuration:
-			f.durations[k.name] = fs.Duration(k.flagName(), k.get(&defaults).(time.Duration), k.usage)
-		case kindBool:
-			f.bools[k.name] = fs.Bool(k.flagName(), false, k.usage)
-			f.negated[k.name] = fs.Bool("no-"+k.flagName(), false, "do not "+k.usage)
-		case kindCount:
-			n := decimal(k.get(&defaults).(int))
-			fs.Var(&n, k.flagName(), k.usage)
-			f.ints[k.name] = (*int)(&n)
-		case kindChoice:
-			f.choices[k.name] = fs.String(k.flagName(), k.get(&defaults).(string), k.usage)
-		case kindList:
-			f.lists[k.name] = &list{}
-			fs.Var(f.lists[k.name], k.flagName(), k.usage)
-		case kindString:
-			f.texts[k.name] = fs.String(k.flagName(), "", k.usage)
-		}
+		k.kind.spec().register(f, fs, k, &defaults)
 	}
+}
+
+// registerPath adds to fs the flag of the path key k; --rules-file also
+// has the synonym --config.
+func (f *Flags) registerPath(fs *flag.FlagSet, k key, _ *Settings) {
+	f.paths[k.name] = fs.String(k.flagName(), "", k.usage)
+	if k.flagName() == rulesFileFlag {
+		fs.String(configFlag, "", "synonym of --"+rulesFileFlag)
+	}
+}
+
+// registerDuration adds to fs the flag of the duration key k, with its
+// default shown from defaults.
+func (f *Flags) registerDuration(fs *flag.FlagSet, k key, defaults *Settings) {
+	f.durations[k.name] = fs.Duration(k.flagName(), k.get(defaults).(time.Duration), k.usage)
+}
+
+// registerBool adds to fs the flag of the bool key k and the flag negating
+// it.
+func (f *Flags) registerBool(fs *flag.FlagSet, k key, _ *Settings) {
+	f.bools[k.name] = fs.Bool(k.flagName(), false, k.usage)
+	f.negated[k.name] = fs.Bool("no-"+k.flagName(), false, "do not "+k.usage)
+}
+
+// registerCount adds to fs the flag of the integer key k, with its
+// default shown from defaults.
+func (f *Flags) registerCount(fs *flag.FlagSet, k key, defaults *Settings) {
+	n := decimal(k.get(defaults).(int))
+	fs.Var(&n, k.flagName(), k.usage)
+	f.ints[k.name] = (*int)(&n)
+}
+
+// registerChoice adds to fs the flag of the choice key k, with its default
+// shown from defaults.
+func (f *Flags) registerChoice(fs *flag.FlagSet, k key, defaults *Settings) {
+	f.choices[k.name] = fs.String(k.flagName(), k.get(defaults).(string), k.usage)
+}
+
+// registerList adds to fs the flag of the list key k, each use of which
+// adds one entry.
+func (f *Flags) registerList(fs *flag.FlagSet, k key, _ *Settings) {
+	f.lists[k.name] = &list{}
+	fs.Var(f.lists[k.name], k.flagName(), k.usage)
+}
+
+// registerString adds to fs the flag of the string key k.
+func (f *Flags) registerString(fs *flag.FlagSet, k key, _ *Settings) {
+	f.texts[k.name] = fs.String(k.flagName(), "", k.usage)
 }
 
 // decimal is the value of an integer flag, written in decimal as a

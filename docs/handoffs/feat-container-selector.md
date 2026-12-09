@@ -158,3 +158,55 @@ Left out:
 
 `code-review`, `review-feedback`, `code-quality`, `investigation`,
 `golang-testing`, `golang-error-handling`, `golang-naming`.
+
+## Review (code-review, Standards and Spec axes)
+
+Fixed point `2094ea3`, reviewed commit `721ac0c`. Fix decision: "Fix
+all confirmed findings".
+
+Confirmed and fixed:
+- S1/P1: no spec under `docs/specs/`, two stale ones. Added
+  `docs/specs/container-selector.md`; updated
+  `docs/specs/watch-armed-container.md` and
+  `docs/specs/devcontainer-integration.md`.
+- S3: the `Filter` doc comment rewrapped.
+- S4: `id_label` entries parsed in several places, `checkIDLabels` built
+  a throwaway selector. Added `selector.CheckIDLabels`, shared with
+  `New`; settings call it (test `TestCheckIDLabels`).
+- S5: the repeated switches on a setting's kind became one table,
+  `kindSpecs` in `internal/settings/kind.go` (name, check, parse,
+  format, YAML tag, flag registration). `key.get`/`key.set` keep their
+  switches on the field type.
+- S7: the config file label special case lives in `label.literal()`,
+  used by `Picks` and `Filter`.
+- S8a: `unset` renamed `isUnset`.
+- P2: the format of `HOSTRUNNER_ID_LABEL` (a YAML flow sequence)
+  documented in the README table, the paragraph on value kinds, and the
+  `--id-label` usage.
+- P3: the README says an `id_label` entry must be a YAML string.
+- P4: `stop.containerRuns` no longer applies `Picks`, which changed
+  nothing over the default label filter.
+- P5: following links in `config_file` for the allow recorded as a
+  decision in the new spec (code unchanged).
+- P6: `(default none)` marks only the keys of the container selector
+  (`settings.OmittedWhenUnset`); test
+  `TestAllowDoesNotMarkAnUnknownSettingAsHavingNoDefault`.
+
+Rejected as erroneous, not fixed:
+- S2: `Filter()` against the glossary's _Avoid_ "filter": the _Avoid_
+  line is about naming the container selector; `Filter()` returns the
+  runtime's `--filter label=` argument, which #200 itself calls the
+  label filter.
+- S6: speculative generality of the new `key` fields and `kindString`:
+  each serves a requirement of #200/#201.
+- S8b: `OmittedWhenUnset` says what its doc comment says.
+
+Checks of the fixes:
+- `gofmt -l` (selector, settings, stop, cmd/hostrunner): clean;
+  `go vet` on those packages and `go build ./...`: ok.
+- `go test -count=1` of every package depending on `selector`,
+  `settings` or `stop` (cmd/hostrunner, allow, client, daemon,
+  hostterm, launch, mountcheck, selector, settings, stop, watch,
+  watchtest): all ok, run outside the sandbox for the unix sockets.
+- Left out: e2e (needs a real devcontainer runtime; unchanged scope),
+  Markdown lint (none configured), `bats scripts/` (no script changed).

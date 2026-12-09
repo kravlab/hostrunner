@@ -386,6 +386,9 @@ is set:
   `devcontainer.local_folder` label, as `--id-label` replaces the
   default id labels in the devcontainer tooling. Two values for one
   name, or an entry with no `=` or an empty name, are an error.
+  Each entry must be a YAML string, so one that YAML would read
+  otherwise (it contains `: `, or starts with `@`, `[`, `{`, `*`, `&` or
+  `!`) must be quoted; such an entry is refused.
 - `config_file` adds the label `devcontainer.config_file=<path>`, the
   path of the config a container was made from. A relative path is read
   against the workspace from every source, the flag included. The label
@@ -608,7 +611,7 @@ Besides its rules, a daemon has settings:
 | `ask_timeout` | `HOSTRUNNER_ASK_TIMEOUT` | `--ask-timeout` | `10m` | how long an `--ask` request waits for an answer when hostrun sets no limit |
 | `request_timeout` | `HOSTRUNNER_REQUEST_TIMEOUT` | `--request-timeout` | `10s` | how long a new connection may take to send its request |
 | `mount_check` | `HOSTRUNNER_MOUNT_CHECK` | `--mount-check`, `--no-mount-check` | `true` | whether it checks that its container cannot write its configuration (see [Mount check](#mount-check)); not in the workspace settings file |
-| `id_label` | `HOSTRUNNER_ID_LABEL` | `--id-label <name=value>`, repeatable | none | a label its containers must carry, as the devcontainer tooling's `--id-label`; replaces the default `devcontainer.local_folder` label (see [Container selector](#container-selector)); a list in a settings file and a variable |
+| `id_label` | `HOSTRUNNER_ID_LABEL` | `--id-label <name=value>`, repeatable | none | a label its containers must carry, as the devcontainer tooling's `--id-label`; replaces the default `devcontainer.local_folder` label (see [Container selector](#container-selector)); a list: a YAML sequence of strings in a settings file, a YAML flow sequence in the variable (`[example.app=agent, "a=b,c"]`) |
 | `config_file` | `HOSTRUNNER_CONFIG_FILE` | `--config-file` | none | the devcontainer config whose containers it follows: the label `devcontainer.config_file=<path>` its containers must carry; a relative path is read against the workspace (see [Container selector](#container-selector)) |
 | `devcontainer_id` | `HOSTRUNNER_DEVCONTAINER_ID` | `--devcontainer-id` | none | the devcontainer id (`${devcontainerId}`) its containers must have (see [Container selector](#container-selector)) |
 | `ready_timeout` | `HOSTRUNNER_READY_TIMEOUT` | `--ready-timeout` (`up` only) | `10s` | how long `up` waits for the daemon it starts to listen; with `process: shared`, for the whole add to the shared process; a shared process `up` starts waits for its first daemon for what remains of it |
@@ -699,7 +702,13 @@ A duration is written with a unit (`90s`, `1m30s`, `2h`) and must be
 above zero; a bool is `true` or `false` (`1`, `0` and the like in a
 variable); an integer is written in decimal (`3`), unquoted in a
 settings file, and must not be negative: a fraction (`2.5`) or a quoted
-number (`"3"`) is refused. An unknown key or an invalid value fails
+number (`"3"`) is refused. A list (`id_label`) is a YAML sequence of
+strings in a settings file and a YAML flow sequence in a variable
+(`HOSTRUNNER_ID_LABEL='[example.app=agent, "a=b,c"]'`: quote an entry
+that holds a comma, or that YAML would not read as a string); an empty
+variable is unset, and a value that is not a sequence of strings, a
+comment alone included, is refused. A flag is repeated for each entry. An
+unknown key or an invalid value fails
 `hostrunner up`, and with it `devcontainer up`, naming the source and the key
 (`settings file /home/u/.config/hostrunner/settings.yaml: grase: unknown
 key`, `settings file /home/u/.config/hostrunner/settings.yaml:

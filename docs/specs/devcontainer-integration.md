@@ -86,7 +86,9 @@ Synchronous, fast, idempotent (it runs on every `devcontainer up`):
 
 - Runtimes: every one of `docker` and `podman` found in `PATH`; no config.
 - Every 2 s it asks each runtime (10 s timeout per query) for running
-  containers labelled `devcontainer.local_folder=<workspace>`. A cancelled
+  containers the container selector picks (by default, those labelled
+  `devcontainer.local_folder=<workspace>`; see
+  [container-selector.md](container-selector.md)). A cancelled
   query ends within 2 s more (the runtime's process group is killed and its
   output is read no longer); a query whose runtime exits but leaves its
   output open fails 2 s after the exit. (Since
@@ -120,8 +122,8 @@ Without `--watch`, `serve` behaves as today (runs until signalled).
 - `internal/daemon` — `WithArmHandler` option; version checked for both
   opening frames.
 - `internal/watch` — `Watcher` (`Run`, `Arm`) over a `Runtime` interface
-  (`Containers(ctx, workspace) ([]Container, error)`), plus the CLI-backed
-  runtime (`<rt> ps -aq --filter label=…`, then `<rt> inspect`); see
+  (`Containers(ctx, filter) ([]Container, error)`), plus the CLI-backed
+  runtime (`<rt> ps -aq --filter label=<filter>`, then `<rt> inspect`); see
   [watch-armed-container.md](watch-armed-container.md).
 - `internal/launch` — `up`'s steps: runtime dir, lock, arm, client install
   with the static-binary check, detached spawn, readiness via arm.
