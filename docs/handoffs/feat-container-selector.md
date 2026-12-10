@@ -413,3 +413,121 @@ Checks of the fixes:
 - Left out: e2e (needs a real devcontainer runtime), Markdown lint (none
   configured), `bats scripts/` (no script changed), the other packages
   (no changed input).
+
+# Implementation of #203: restart keeps the container selector; e2e
+
+- Branch: `feat/container-selector`.
+- Fixed point: `53499c4` (fix(daemon): apply #202 review fixes).
+- Spec: #200 (Container selector), `docs/specs/container-selector.md`.
+  Ticket: #203 (Restart keeps the container selector; e2e with two
+  devcontainer configs). Status: done; it closes through `Closes #203`
+  when the branch merges into `main`. #201, #202 and #203 are all the
+  sub-issues of #200.
+- Plan: `docs/plans/container-selector-restart.md` (steps 1-7 done).
+
+## What was built
+
+- `internal/settings`: `RegisterRestart` registers `--id-label`,
+  `--config-file`, `--devcontainer-id` (`restartKeys`,
+  `devcontainerIDKey`); `Flags.ResolveRestart(getenv, workspace,
+  running)`: `Resolve` with the selector keys taken from the running
+  daemon's `DaemonInfo.Settings` (a source named `the running daemon`,
+  above the variables, below the flags; the selector keys of the files
+  and variables dropped after they are read: `resolve`'s `running`
+  argument, `reportedLayer`, `layer.withoutOptional`).
+- `internal/stop`: `Restart.Settings(workspace, running)`; `ending`
+  passes `info.Settings`, so the allow check sees the resulting selector.
+- `cmd/hostrunner`: `parseStop` resolves restart with `ResolveRestart`.
+- `e2e`: `TestDevcontainerTwoConfigs` (no selector; `--config-file`;
+  `--devcontainer-id ${devcontainerId}`), `env.config` and
+  `configFlags()` for `--config`, `newTwoConfigsWorkspace`,
+  `withSelectorFlags`, `containerName`, `expectRunning`.
+- Docs: README (Container selector end to end with restart, Settings
+  table and the restart exception, Stop and restart);
+  `docs/specs/container-selector.md` (`## Restart`, `## End-to-end
+  test`, seam 6 in `## Tests`, `## Out of scope` removed).
+
+## Decisions (asked and answered during the session)
+
+- Branch: continue in `feat/container-selector`.
+- A selector key the running daemon does not report (unset, or a daemon
+  that reports no settings) stays unset: files and variables do not set
+  the selector on restart, only restart's flags do.
+- The three flags are allowed with `--all`.
+- An invalid selector value in a settings file or variable still fails
+  the restart, though restart does not use it.
+- Test seams: `settings.Flags`, `stop.Run` with a `Restart`, the e2e
+  test; plus `parseStop` for the wiring.
+- The full test suite ran once at the end (the repository's
+  `/implement` rule, chosen over change-scoped tests).
+
+## Deviations and decisions on the way
+
+- e2e order: the agent's container is brought up first and the everyday
+  one after the arm. A container already running at the arm is armed
+  only as a fallback a grace after the arm when none started after it
+  (`docs/specs/watch-armed-container.md`, Watcher), so an everyday
+  container started first is not followed and the no-selector case
+  showed nothing. Recorded in the spec's `## End-to-end test`.
+- The spec's rationales for the three decisions were first written by a
+  subagent in its own words; replaced by the reasons given when the
+  questions were asked.
+
+## Risks and what the reviewer should check
+
+- `resolve` gained a `running *sourced` argument; with nil, `Resolve`
+  and `ResolveAsGiven` must behave as before.
+- `reportedLayer` parses the reported `id_label` (a JSON array) as a YAML
+  flow sequence (`key.parse`); an entry with characters YAML treats
+  specially inside a JSON string must round-trip.
+- Restart of a daemon that reports a selector while the settings files
+  set another: the restart keeps the daemon's silently (no message
+  names the ignored file value).
+- The `restarted` line (`changes`) does not name selector changes (not
+  asked for).
+- e2e `settle` (6 s) before asserting success in the selector cases;
+  the no-selector case waits for the daemon log to name the everyday
+  container.
+- README and spec wording against the code.
+
+## Checks
+
+Changed against the fixed point: `internal/settings/{flags,settings,
+restart_test}.go`, `internal/stop/{stop,restart_test}.go`,
+`cmd/hostrunner/{main,main_test}.go`, `e2e/devcontainer_test.go`,
+`README.md`, `docs/specs/container-selector.md`, the plan and this file.
+
+- `gofmt -l cmd internal e2e`: clean. `go build ./...`, `go vet ./...`,
+  `go vet -tags e2e ./...`: ok.
+- During the steps: the tests of `internal/settings`, `internal/stop`
+  and the restart/parseStop tests of `cmd/hostrunner`; every new test
+  RED then GREEN (RED by a temporary mutation where the behaviour
+  existed already).
+- `go test -race -count=1 ./...` once at the end, outside the sandbox
+  (unix sockets): exit 0, 27 packages ok.
+- e2e `go test -tags e2e -count=1 -run TestDevcontainerTwoConfigs
+  ./e2e/` on docker, outside the sandbox: PASS (89.5 s; no selector,
+  config file, devcontainer id); podman skipped (opt-in). No container
+  of the test left.
+- Left out: the other e2e tests (`mise run e2e`; their inputs changed
+  only through the new `env.config`, empty for them, which leaves their
+  `up`/`exec` arguments as before); Markdown lint (none configured); `bats scripts/` (no
+  script changed).
+
+## Process notes
+
+- Go's default build cache is read-only in the sandbox: `GOCACHE` in
+  the session's temporary directory.
+- One test run used `GOFLAGS=-mod=mod` needlessly (go.mod and go.sum
+  unchanged), and one `go run … -h` ran outside the plan (failed on the
+  cache, changed nothing).
+- Subagents ran the `internal/stop` socket tests and the e2e test
+  outside the sandbox, as the briefs allowed; one also ran vet, gofmt
+  and build there.
+- A PreToolUse hook denied the step 5 launch on a stale view of step 3;
+  relaunched after stating its state.
+
+## Suggested skills for the next session
+
+`code-review`, `review-feedback`, `code-quality`, `investigation`,
+`golang-testing`, `golang-cli`, `golang-error-handling`.

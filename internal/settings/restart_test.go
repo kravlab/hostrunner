@@ -1,10 +1,12 @@
 package settings_test
 
 import (
+	"errors"
 	"flag"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,17 +15,19 @@ import (
 
 // restart takes the flags of stop, the paths of the new daemon's
 // settings files, --workspace-settings and --rules-file with --config,
-// and the new daemon's --mount-check, --no-mount-check and --process.
+// the new daemon's --mount-check, --no-mount-check and --process, and the
+// flags of its container selector, --id-label, --config-file and
+// --devcontainer-id.
 func TestRegisterRestartAddsTheFlagsOfStopAndTheDaemonsPaths(t *testing.T) {
 	var f settings.Flags
 	fs := flag.NewFlagSet("restart", flag.ContinueOnError)
 	f.RegisterRestart(fs)
 	var got []string
 	fs.VisitAll(func(fl *flag.Flag) { got = append(got, fl.Name) })
-	if want := []string{"config", "mount-check", "no-mount-check", "process", "rules-file", "runtime-root", "settings", "stop-timeout", "workspace-settings"}; !slices.Equal(got, want) {
+	if want := []string{"config", "config-file", "devcontainer-id", "id-label", "mount-check", "no-mount-check", "process", "rules-file", "runtime-root", "settings", "stop-timeout", "workspace-settings"}; !slices.Equal(got, want) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
-	if got, want := settings.RestartUsage(), "[--settings <path>] [--workspace-settings <path>] [--rules-file <path>] [--mount-check | --no-mount-check] [--process <own|shared>] [--runtime-root <path>] [--stop-timeout <duration>]"; got != want {
+	if got, want := settings.RestartUsage(), "[--settings <path>] [--workspace-settings <path>] [--rules-file <path>] [--mount-check | --no-mount-check] [--process <own|shared>] [--id-label <name=value>]... [--config-file <path>] [--devcontainer-id <id>] [--runtime-root <path>] [--stop-timeout <duration>]"; got != want {
 		t.Fatalf("RestartUsage: got %q, want %q", got, want)
 	}
 }
@@ -78,5 +82,124 @@ func TestRestartProcessFlagChoosesTheNewDaemonsProcess(t *testing.T) {
 	got, err := parseWith(t, (*settings.Flags).RegisterRestart, "--settings", file, "--process", "shared").Resolve(env(nil), noWorkspace)
 	if err != nil || got.Process != settings.ProcessShared {
 		t.Fatalf("got process %q, %v; want %q", got.Process, err, settings.ProcessShared)
+	}
+}
+
+// restart's new daemon keeps the container selector of the running
+// daemon, as it reports it; every other setting resolves as Resolve
+// resolves it.
+func TestResolveRestartKeepsTheRunningDaemonsSelector(t *testing.T) {
+	host := writeFile(t, "grace: 2m\n")
+	f := parseWith(t, (*settings.Flags).RegisterRestart, "--settings", host)
+	running := map[string]string{
+		"id_label":        `["a=b","c=d"]`,
+		"config_file":     "/w/devcontainer.json",
+		"devcontainer_id": devcontainerID,
+	}
+	got, err := f.ResolveRestart(env(nil), noWorkspace, running)
+	want := defaults
+	want.Grace = 2 * time.Minute
+	want.IDLabels, want.ConfigFile, want.DevcontainerID = []string{"a=b", "c=d"}, "/w/devcontainer.json", devcontainerID
+	if err != nil || !reflect.DeepEqual(got.Settings, want) {
+		t.Fatalf("got %+v, %v; want %+v", got.Settings, err, want)
+	}
+}
+
+// A selector key the running daemon lacks stays unset in the new daemon,
+// even when the host settings file, its section for the workspace, the
+// workspace settings file or a variable sets it; so it does when the
+// running daemon reports no settings at all (an older daemon).
+func TestResolveRestartLeavesUnsetASelectorKeyTheRunningDaemonLacks(t *testing.T) {
+	ws := t.TempDir()
+	host := writeFile(t, "devcontainer_id: "+devcontainerID+"\n"+section(ws, "id_label: [a=b]"))
+	wsFile := writeFile(t, "config_file: /w/devcontainer.json\n")
+	vars := map[string]string{
+		"HOSTRUNNER_ID_LABEL":        "[c=d]",
+		"HOSTRUNNER_CONFIG_FILE":     "/v/devcontainer.json",
+		"HOSTRUNNER_DEVCONTAINER_ID": strings.Repeat("v", 52),
+	}
+	tests := []struct {
+		name    string
+		running map[string]string
+	}{
+		{"no settings reported", nil},
+		{"no selector reported", map[string]string{"grace": "1m0s"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := parseWith(t, (*settings.Flags).RegisterRestart, "--settings", host, "--workspace-settings", wsFile)
+			got, err := f.ResolveRestart(env(vars), ws, tt.running)
+			if err != nil || got.IDLabels != nil || got.ConfigFile != "" || got.DevcontainerID != "" {
+				t.Fatalf("got %q, %q, %q, %v; want no selector", got.IDLabels, got.ConfigFile, got.DevcontainerID, err)
+			}
+		})
+	}
+}
+
+// Each selector flag of restart replaces the value of its key alone; the
+// other keys stay those of the running daemon.
+func TestResolveRestartSelectorFlagReplacesOnlyItsKey(t *testing.T) {
+	running := map[string]string{
+		"id_label":        `["a=b"]`,
+		"config_file":     "/w/devcontainer.json",
+		"devcontainer_id": devcontainerID,
+	}
+	otherID := strings.Repeat("v", 52)
+	tests := []struct {
+		name       string
+		flags      []string
+		wantLabels []string
+		wantConfig string
+		wantID     string
+	}{
+		{"--id-label", []string{"--id-label", "x=y", "--id-label", "z=1"}, []string{"x=y", "z=1"}, "/w/devcontainer.json", devcontainerID},
+		{"--config-file", []string{"--config-file", "/other/devcontainer.json"}, []string{"a=b"}, "/other/devcontainer.json", devcontainerID},
+		{"--devcontainer-id", []string{"--devcontainer-id", otherID}, []string{"a=b"}, "/w/devcontainer.json", otherID},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := parseWith(t, (*settings.Flags).RegisterRestart, tt.flags...)
+			got, err := f.ResolveRestart(env(nil), noWorkspace, running)
+			if err != nil || !slices.Equal(got.IDLabels, tt.wantLabels) || got.ConfigFile != tt.wantConfig || got.DevcontainerID != tt.wantID {
+				t.Fatalf("got %q, %q, %q, %v; want %q, %q, %q", got.IDLabels, got.ConfigFile, got.DevcontainerID, err, tt.wantLabels, tt.wantConfig, tt.wantID)
+			}
+		})
+	}
+}
+
+// A value the running daemon reports that its key refuses is an error
+// naming the running daemon as its source, as for a variable or a file.
+func TestResolveRestartRefusesAnInvalidValueOfTheRunningDaemon(t *testing.T) {
+	tests := []struct {
+		name    string
+		running map[string]string
+		want    string
+	}{
+		{"devcontainer id", map[string]string{"devcontainer_id": "abc"}, `the running daemon: devcontainer_id: devcontainer id "abc": 3 characters, want 52`},
+		{"id label", map[string]string{"id_label": `["ab"]`}, `the running daemon: id_label: id label "ab": no '=' between name and value`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := parseWith(t, (*settings.Flags).RegisterRestart).ResolveRestart(env(nil), noWorkspace, tt.running)
+			if err == nil || err.Error() != tt.want {
+				t.Fatalf("got %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+// --config-file naming another devcontainer config than the running
+// daemon's id_label entry devcontainer.config_file=... is an error naming
+// both sources; it is no *FlagError, as the id label is not a flag.
+func TestResolveRestartRefusesAConfigFileOtherThanTheRunningDaemonsIDLabel(t *testing.T) {
+	running := map[string]string{"id_label": `["devcontainer.config_file=/b/devcontainer.json"]`}
+	f := parseWith(t, (*settings.Flags).RegisterRestart, "--config-file", "/a/devcontainer.json")
+	_, err := f.ResolveRestart(env(nil), noWorkspace, running)
+	want := `--config-file and the running daemon: id_label: config file "/a/devcontainer.json" and id label "devcontainer.config_file=/b/devcontainer.json" name different devcontainer configs`
+	if err == nil || err.Error() != want {
+		t.Fatalf("got %v, want %q", err, want)
+	}
+	if _, isFlag := errors.AsType[*settings.FlagError](err); isFlag {
+		t.Fatalf("got %v, a flag error; the id label is not a flag", err)
 	}
 }

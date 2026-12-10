@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -2319,7 +2320,7 @@ func TestParseRestartResolvesTheNewDaemonsSettings(t *testing.T) {
 	if got.StopTimeout != time.Minute {
 		t.Errorf("stop timeout %v, want 1m", got.StopTimeout)
 	}
-	s, err := got.Restart.Settings(ws)
+	s, err := got.Restart.Settings(ws, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2336,6 +2337,27 @@ func TestParseRestartResolvesTheNewDaemonsSettings(t *testing.T) {
 		if c.got != c.want {
 			t.Errorf("%s: got %v, want %v", c.name, c.got, c.want)
 		}
+	}
+}
+
+// restart keeps the container selector the running daemon reports, over
+// the settings files and variables, unless its own flag of a selector
+// key, which --all allows, replaces that key.
+func TestParseRestartKeepsTheRunningDaemonsSelector(t *testing.T) {
+	ws := t.TempDir()
+	const id = "0123456789abcdefghijklmnopqrstuv0123456789abcdefghij"
+	vars := map[string]string{"XDG_RUNTIME_DIR": "/run/user/1000", "HOSTRUNNER_CONFIG_FILE": "/v/devcontainer.json"}
+	got, err := parseStop("restart", []string{"--all", "--devcontainer-id", id}, "/bin/hostrunner", withDataHome(envOf(vars)), io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	running := map[string]string{"id_label": `["app=web"]`, "devcontainer_id": strings.Repeat("v", 52)}
+	s, err := got.Restart.Settings(ws, running)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(s.IDLabels, []string{"app=web"}) || s.ConfigFile != "" || s.DevcontainerID != id {
+		t.Fatalf("got id labels %q, config file %q, devcontainer id %q; want [app=web], none, %s", s.IDLabels, s.ConfigFile, s.DevcontainerID, id)
 	}
 }
 
@@ -2379,7 +2401,7 @@ func TestParseRestartFindsAnInvalidDaemonSettingForTheNewDaemon(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v; want the setting found only for the new daemon", err)
 	}
-	if _, err := got.Restart.Settings(t.TempDir()); err == nil || !strings.Contains(err.Error(), "settings file "+bad+`: grace: invalid duration "soon"`) {
+	if _, err := got.Restart.Settings(t.TempDir(), nil); err == nil || !strings.Contains(err.Error(), "settings file "+bad+`: grace: invalid duration "soon"`) {
 		t.Fatalf("got %v, want the invalid setting named with its source", err)
 	}
 }

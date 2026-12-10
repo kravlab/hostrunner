@@ -450,7 +450,9 @@ func parseAnswer(kill, wait bool, usage string) (stop.Answer, error) {
 // `hostrunner up` puts their runtime directories) unless a setting says;
 // the settings are resolved with getenv reading the environment, those
 // of a new daemon as up resolves them, for the old daemon's workspace,
-// when restart starts it. restart checks them in the allow store
+// when restart starts it, but the container selector, the old daemon's
+// unless restart's flags replace it (see settings.Flags.ResolveRestart).
+// restart checks them in the allow store
 // allow.Open opens, as up does.
 func parseStop(name string, args []string, exe string, getenv func(string) string, output io.Writer) (stop.Config, error) {
 	usage := stopUsage
@@ -520,8 +522,8 @@ func parseStop(name string, args []string, exe string, getenv func(string) strin
 			return stop.Config{}, err
 		}
 		b := daemonBinaries(exe)
-		cfg.Restart = &stop.Restart{Daemon: b.Daemon, Client: b.Client, Allows: allows, Settings: func(workspace string) (settings.Resolved, error) {
-			return sf.Resolve(getenv, workspace)
+		cfg.Restart = &stop.Restart{Daemon: b.Daemon, Client: b.Client, Allows: allows, Settings: func(workspace string, running map[string]string) (settings.Resolved, error) {
+			return sf.ResolveRestart(getenv, workspace, running)
 		}, WorkspaceSettings: func(workspace string) (string, error) {
 			return sf.WorkspaceFile(getenv, workspace)
 		}}

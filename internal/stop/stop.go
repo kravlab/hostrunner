@@ -94,8 +94,9 @@ type Config struct {
 // Restart describes how `hostrunner restart` starts the new daemon of a
 // runtime directory, as `hostrunner up` does, for the workspace and
 // container workspace the old one served, with the settings Settings
-// resolves for that workspace now. Its settings and rules file are
-// validated before the old daemon stops: an error in either leaves it
+// resolves for that workspace now, its container selector the old
+// daemon's unless restart's flags replace it. Its settings and rules file
+// are validated before the old daemon stops: an error in either leaves it
 // running. The restart names what they change of the old daemon's rules
 // file and rereading. A daemon that saw its armed container stop, and so
 // is about to exit, is only stopped, its settings and rules unchecked,
@@ -107,8 +108,11 @@ type Restart struct {
 	Client string // hostrun binary to install into the runtime directory
 	// Settings resolves the new daemon's settings, those of up, for the
 	// host workspace workspace (ready_timeout bounding the wait for its
-	// socket); an error names the source.
-	Settings func(workspace string) (settings.Resolved, error)
+	// socket), with the container selector the running daemon reports
+	// (running, its protocol.DaemonInfo.Settings, nil from an older
+	// daemon) unless restart's own flags replace it; an error names the
+	// source.
+	Settings func(workspace string, running map[string]string) (settings.Resolved, error)
 	// WorkspaceSettings names the workspace settings file Settings read
 	// for the host workspace workspace, an absolute path (see
 	// settings.Flags.WorkspaceFile). The new daemon is given it, as up
@@ -360,7 +364,9 @@ func (t *term) stopDaemon(ctx context.Context, cfg Config, socket string) error 
 // container runs, is an error, and so are rules or settings not allowed
 // (a *launch.NotAllowedError, see launch.PrepareAllowed). A restart
 // warns when the new settings leave an older default rules file unread
-// (see warnIgnoredRules).
+// (see warnIgnoredRules). The new daemon keeps the container selector
+// info reports unless restart's flags replace it (see Restart.Settings),
+// and the allow check sees the selector it gets.
 func (t *term) ending(ctx context.Context, cfg Config, dir string, info *protocol.DaemonInfo) (ending, error) {
 	if cfg.up != nil {
 		return ending{kind: startNew, up: cfg.up}, nil
@@ -384,7 +390,7 @@ func (t *term) ending(ctx context.Context, cfg Config, dir string, info *protoco
 	if stopped {
 		return ending{kind: notRunning}, nil
 	}
-	s, err := r.Settings(info.Workspace)
+	s, err := r.Settings(info.Workspace, info.Settings)
 	if err != nil {
 		return ending{}, fmt.Errorf("%s: %w; the daemon keeps running", name, err)
 	}

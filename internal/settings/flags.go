@@ -214,7 +214,31 @@ func (f *Flags) Resolve(getenv func(string) string, workspace string) (Resolved,
 	if err != nil {
 		return Resolved{}, err
 	}
-	return resolve(in, flags, f.file, f.workspaceFile, workspace, getenv)
+	return resolve(in, flags, f.file, f.workspaceFile, workspace, getenv, nil)
+}
+
+// ResolveRestart returns the settings of the new daemon hostrunner restart
+// starts for the host workspace workspace. It is Resolve, except for the
+// keys of the container selector (id_label, config_file, devcontainer_id):
+// their values come from running, the settings the running daemon reports
+// (see Settings.AllowedSettings), not from the settings files or the
+// variables, so a selector key running lacks, or a nil running, leaves the
+// key unset, even when a file or a variable sets it. A flag of a selector
+// key replaces that key's value alone. The running daemon's values are
+// read and checked as a variable's, an error naming it as the source (`the
+// running daemon: id_label: ...`). Every other key resolves as Resolve
+// resolves it.
+func (f *Flags) ResolveRestart(getenv func(string) string, workspace string, running map[string]string) (Resolved, error) {
+	in := f.scopes.workspaceSettable()
+	flags, err := f.given(in)
+	if err != nil {
+		return Resolved{}, err
+	}
+	reported, err := reportedLayer(in, running)
+	if err != nil {
+		return Resolved{}, err
+	}
+	return resolve(in, flags, f.file, f.workspaceFile, workspace, getenv, &reported)
 }
 
 // ResolveAsGiven is Resolve, except that when the flags set every key
@@ -231,7 +255,7 @@ func (f *Flags) ResolveAsGiven(getenv func(string) string, workspace string) (Se
 	}
 	for _, k := range keysOf(scopeDaemon) {
 		if _, given := flags[k.name]; !given && !k.optional {
-			r, err := resolve(in, flags, f.file, f.workspaceFile, workspace, getenv)
+			r, err := resolve(in, flags, f.file, f.workspaceFile, workspace, getenv, nil)
 			return r.Settings, err
 		}
 	}

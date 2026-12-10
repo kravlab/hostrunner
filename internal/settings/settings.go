@@ -143,6 +143,10 @@ const idLabelKey = "id_label"
 // with id_label (see checkConfigFile).
 const ConfigFileKey = "config_file"
 
+// devcontainerIDKey is the name of the key devcontainer_id, which restart
+// also takes a flag for, as it does id_label and config_file.
+const devcontainerIDKey = "devcontainer_id"
+
 // processKey is the name of the key process, which restart also takes a
 // flag for: it starts the new daemon in the process kind it names.
 const processKey = "process"
@@ -437,7 +441,7 @@ var keys = []key{
 		field: func(s *Settings) any { return &s.ConfigFile },
 	},
 	{
-		name: "devcontainer_id", kind: kindString, scope: scopeDaemon, optional: true, arg: "id",
+		name: devcontainerIDKey, kind: kindString, scope: scopeDaemon, optional: true, arg: "id",
 		usage: "the devcontainer id, ${devcontainerId}, the containers must have",
 		field: func(s *Settings) any { return &s.DevcontainerID },
 		valid: func(v any) error { return selector.CheckDevcontainerID(v.(string)) },
@@ -503,9 +507,11 @@ func (in scopes) workspaceSettable() scopes {
 var restartScopes = []scope{scopeRuntimeRoot, scopeStop, scopeDaemon, scopeUp}
 
 // restartKeys are the keys restart has flags for: the rules file, the
-// mount check and the process of the new daemon, and the keys of stop.
+// mount check, the process and the container selector of the new daemon,
+// and the keys of stop.
 func restartKeys() []key {
-	return append([]key{mustLookup(RulesFileKey), mustLookup(mountCheckKey), mustLookup(processKey)}, keysOf(scopeRuntimeRoot, scopeStop)...)
+	return append([]key{mustLookup(RulesFileKey), mustLookup(mountCheckKey), mustLookup(processKey),
+		mustLookup(idLabelKey), mustLookup(ConfigFileKey), mustLookup(devcontainerIDKey)}, keysOf(scopeRuntimeRoot, scopeStop)...)
 }
 
 // MountCheckOffHint is how a human on the host turns the mount check off,
@@ -679,6 +685,18 @@ func (l layer) only(in scopes) layer {
 	return out
 }
 
+// withoutOptional is l without the optional keys, those of the container
+// selector.
+func (l layer) withoutOptional() layer {
+	out := layer{}
+	for name, v := range l {
+		if k, _ := lookup(name); !k.optional {
+			out[name] = v
+		}
+	}
+	return out
+}
+
 // apply sets the fields of s that l sets.
 func apply(s *Settings, l layer) {
 	for _, k := range keys {
@@ -698,8 +716,9 @@ func apply(s *Settings, l layer) {
 // which stack reads against the workspace too. The default rules
 // file is chosen (see rulesfile.Choose) only when no source sets
 // rules_file, whatever path it names; the older file it leaves unread is
-// IgnoredRules of the result.
-func resolve(in scopes, flags layer, hostNamed, workspaceNamed, workspace string, getenv func(string) string) (Resolved, error) {
+// IgnoredRules of the result. running, when not nil, is a layer above the
+// variables and below the flags.
+func resolve(in scopes, flags layer, hostNamed, workspaceNamed, workspace string, getenv func(string) string, running *sourced) (Resolved, error) {
 	common, section, err := readHostFile(in, hostNamed, workspace, getenv)
 	if err != nil {
 		return Resolved{}, err
@@ -713,7 +732,14 @@ func resolve(in scopes, flags layer, hostNamed, workspaceNamed, workspace string
 		return Resolved{}, err
 	}
 	s := defaults(workspace)
-	if err := stack(&s, workspace, getenv, flags, common, section, wsFile, sourced{vars, key.variable}); err != nil {
+	sources := []sourced{common, section, wsFile, {vars, key.variable}}
+	if running != nil {
+		for i := range sources {
+			sources[i].layer = sources[i].layer.withoutOptional()
+		}
+		sources = append(sources, *running)
+	}
+	if err := stack(&s, workspace, getenv, flags, sources...); err != nil {
 		return Resolved{}, err
 	}
 	r := Resolved{Settings: s}
@@ -721,6 +747,27 @@ func resolve(in scopes, flags layer, hostNamed, workspaceNamed, workspace string
 		r.RulesFile, r.IgnoredRules = rulesfile.Choose(filepath.Join(workspace, rulesfile.Dir))
 	}
 	return r, nil
+}
+
+// reportedLayer reads the keys of the container selector among those of in
+// from reported, the settings a running daemon reports, as the text a
+// variable gives; a key reported lacks is unset. An invalid value is an
+// error naming the running daemon as its source: `the running daemon:
+// devcontainer_id: ...`.
+func reportedLayer(in scopes, reported map[string]string) (sourced, error) {
+	src := sourced{layer{}, func(k key) string { return "the running daemon: " + k.name }}
+	for _, k := range keysOf(in...) {
+		raw, ok := reported[k.name]
+		if !k.optional || !ok {
+			continue
+		}
+		v, err := k.parse(raw)
+		if err != nil {
+			return sourced{}, fmt.Errorf("%s: %w", src.name(k), err)
+		}
+		src.layer[k.name] = v
+	}
+	return src, nil
 }
 
 // sets says whether any of layers sets the key named name.

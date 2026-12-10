@@ -5,7 +5,9 @@ Spec: [#200](https://github.com/kravlab/hostrunner/issues/200)
 [#201](https://github.com/kravlab/hostrunner/issues/201) (`id_label`,
 `config_file` and `devcontainer_id` pick the daemon's containers),
 [#202](https://github.com/kravlab/hostrunner/issues/202) (warnings and
-mount-check refusals name the container).
+mount-check refusals name the container),
+[#203](https://github.com/kravlab/hostrunner/issues/203) (restart keeps
+the container selector; e2e with two configs).
 Decision record: [ADR 0013](../adr/0013-container-selector.md).
 Changes the watcher of [watch-armed-container.md](watch-armed-container.md);
 vocabulary in [CONTEXT.md](../../CONTEXT.md) (container selector, id label,
@@ -236,6 +238,75 @@ Decisions:
   one refusal for all of them and carry no requester, so none says
   "another".
 
+## Restart
+
+Ticket #203. `hostrunner restart` starts the new daemon with the settings
+it resolves as `up` does, except that the container selector is the
+running daemon's: its values come from what the daemon reports
+(`DaemonInfo.Settings`, `stop.Restart.Settings` called with it), not from
+the settings files or the variables (`settings.Flags.ResolveRestart`;
+the running daemon is a source above the variables and below the flags,
+and the selector keys of every other source are dropped, `resolve`,
+`reportedLayer`).
+
+- `--id-label` (repeatable), `--config-file` and `--devcontainer-id` are
+  restart's flags (`restartKeys`). Each replaces only the key it names;
+  the other keys stay the running daemon's.
+- A selector key the running daemon does not report stays unset, whatever
+  the settings files and the variables say: they do not set the selector
+  on restart, only restart's flags do. This covers a daemon of an older
+  hostrunner, which reports no settings. Decision: the selector is always
+  the running daemon's, as #203 and ADR 0013 say, a missing key being
+  unset as `OmittedWhenUnset` has it.
+- The flags are allowed with `--all`: each replaces its key for every
+  daemon restarted; a relative `--config-file` is read against each
+  daemon's workspace. Decision: allowed rather than refused, though a
+  `--devcontainer-id` names one config, so the daemons of other configs
+  pick nothing and warn so (see [Diagnostics](#diagnostics)).
+- An invalid selector value in a settings file or a variable still fails
+  the restart, though restart does not use it: every source is read, as
+  for `up`. Decision: as `Resolve` reads every source even when flags set
+  every key; the same value fails the next `up` anyway, so the error
+  shows at once.
+- The values the running daemon reports are read and checked as a
+  variable's, with the source name `the running daemon`
+  (`the running daemon: devcontainer_id: …`). A selector that can pick
+  nothing, such as a `--config-file` and the daemon's `id_label` that name
+  different configs, fails the restart before anything stops, naming its
+  sources (`--config-file and the running daemon: id_label: config file
+  … and id label … name different devcontainer configs; the daemon keeps
+  running`).
+- The allow check sees the resulting selector: a changed selector needs a
+  `hostrunner allow`, as on `up`, and without it the daemon keeps
+  running (see [Arm, allow and step aside](#arm-allow-and-step-aside)).
+
+## End-to-end test
+
+`TestDevcontainerTwoConfigs` (`e2e/devcontainer_test.go`, Docker; podman
+opt-in with `HOSTRUNNER_E2E_PODMAN=1`) brings up one workspace with two
+configs: the everyday config `.devcontainer/devcontainer.json`, without
+hostrunner and with the default read-write workspace mount, and the agent
+config `.devcontainer/agent/devcontainer.json`, the example's `hostrunner
+up`, with the selector flags added by the case. Three cases, run per
+runtime:
+
+- No selector: `hostrun pwd` exits 126 with `another container ("<name>")`
+  naming the everyday container, and the daemon log names it. That the
+  refusal says "another" confirms that `SO_PEERCRED` gives the daemon the
+  client's PID in the host's PID namespace.
+- `--config-file .devcontainer/agent/devcontainer.json`, and separately
+  `--devcontainer-id ${devcontainerId}`: `hostrun pwd` succeeds while the
+  everyday container runs, and the daemon log never names it.
+
+Deviation: the agent's container is brought up first and the everyday one
+after the daemon's arm. The watcher arms a container that started after
+the arm, and a container that already runs is armed only when no such
+container is found a grace after the arm (see
+[watch-armed-container.md](watch-armed-container.md), Watcher); an
+everyday container running before the arm would not be armed, so the case
+without a selector would show nothing. One that starts after the arm joins
+the armed containers, as a recreated Compose container does.
+
 ## Tests
 
 Seams:
@@ -269,9 +340,11 @@ Seams:
    `watcherConfig` (the watcher's selector from the serve config);
    `allowMessage` (`(default none)`, no mark on an unknown key) and
    `allow.CanonicalSettings` (links of `config_file` followed).
-
-## Out of scope
-
-- `hostrunner restart` keeping the running daemon's selector, and the e2e
-  test with two configs:
-  [#203](https://github.com/kravlab/hostrunner/issues/203).
+6. Restart: `settings.Flags.ResolveRestart` and `RegisterRestart` (the
+   daemon's selector kept, a key it lacks unset whatever a file or a
+   variable sets, each flag replacing only its key, an invalid reported
+   value naming `the running daemon`, `RestartUsage`); `stop.Run` with a
+   `Restart` (selector kept, each flag replaces its key, an invalid
+   selector leaves the daemon running, the allow check sees the
+   selector); `parseStop` in `cmd/hostrunner` (the running daemon's
+   selector reaches the resolution); the e2e test above.

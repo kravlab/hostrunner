@@ -540,6 +540,28 @@ or by labels of your own, which the config puts on its container with
 ]
 ```
 
+The everyday config needs no `hostrunner up` at all: only the agent's
+config arms a daemon, and its selector keeps that daemon to the agent's
+container, so the everyday container, even one that can write
+`.devcontainer/` and that starts after the daemon's arm, is neither
+followed nor mount-checked. Without the selector the daemon follows it
+too, and every command is refused with
+`another container ("<name>")` naming it (see Diagnostics above). To
+change the selector of a running daemon without rebuilding the
+container, restart it from a host terminal with the new value:
+
+```sh
+hostrunner restart --config-file .devcontainer/agent/devcontainer.json
+hostrunner restart --devcontainer-id <52 characters>
+```
+
+`restart` keeps the selector the running daemon has unless one of its
+flags `--id-label`, `--config-file` or `--devcontainer-id` replaces it
+(see [Stop and restart](#stop-and-restart)). A selector the daemon has
+not got stays unset on restart, whatever a settings file or a variable
+says: give it as a flag, or set it for the next `up`. Either way the
+new selector needs a `hostrunner allow`, as on `up`.
+
 ### Allow
 
 `hostrunner up` starts a daemon only for rules and settings a human on
@@ -683,9 +705,9 @@ Besides its rules, a daemon has settings:
 | `ask_timeout` | `HOSTRUNNER_ASK_TIMEOUT` | `--ask-timeout` | `10m` | how long an `--ask` request waits for an answer when hostrun sets no limit |
 | `request_timeout` | `HOSTRUNNER_REQUEST_TIMEOUT` | `--request-timeout` | `10s` | how long a new connection may take to send its request |
 | `mount_check` | `HOSTRUNNER_MOUNT_CHECK` | `--mount-check`, `--no-mount-check` | `true` | whether it checks that its container cannot write its configuration (see [Mount check](#mount-check)); not in the workspace settings file |
-| `id_label` | `HOSTRUNNER_ID_LABEL` | `--id-label <name=value>`, repeatable | none | a label its containers must carry, as the devcontainer tooling's `--id-label`; replaces the default `devcontainer.local_folder` label (see [Container selector](#container-selector)); a list: a YAML sequence of strings in a settings file, a YAML flow sequence in the variable (`[example.app=agent, "a=b,c"]`) |
-| `config_file` | `HOSTRUNNER_CONFIG_FILE` | `--config-file` | none | the devcontainer config whose containers it follows: the label `devcontainer.config_file=<path>` its containers must carry; a relative path is read against the workspace (see [Container selector](#container-selector)) |
-| `devcontainer_id` | `HOSTRUNNER_DEVCONTAINER_ID` | `--devcontainer-id` | none | the devcontainer id (`${devcontainerId}`) its containers must have (see [Container selector](#container-selector)) |
+| `id_label` | `HOSTRUNNER_ID_LABEL` | `--id-label <name=value>`, repeatable (also `restart`) | none | a label its containers must carry, as the devcontainer tooling's `--id-label`; replaces the default `devcontainer.local_folder` label (see [Container selector](#container-selector)); a list: a YAML sequence of strings in a settings file, a YAML flow sequence in the variable (`[example.app=agent, "a=b,c"]`) |
+| `config_file` | `HOSTRUNNER_CONFIG_FILE` | `--config-file` (also `restart`) | none | the devcontainer config whose containers it follows: the label `devcontainer.config_file=<path>` its containers must carry; a relative path is read against the workspace (see [Container selector](#container-selector)) |
+| `devcontainer_id` | `HOSTRUNNER_DEVCONTAINER_ID` | `--devcontainer-id` (also `restart`) | none | the devcontainer id (`${devcontainerId}`) its containers must have (see [Container selector](#container-selector)) |
 | `ready_timeout` | `HOSTRUNNER_READY_TIMEOUT` | `--ready-timeout` (`up` only) | `10s` | how long `up` waits for the daemon it starts to listen; with `process: shared`, for the whole add to the shared process; a shared process `up` starts waits for its first daemon for what remains of it |
 | `process` | `HOSTRUNNER_PROCESS` | `--process` | `shared` | whether `up` adds the daemon to the shared process of its build (`shared`, see [Shared process](#shared-process)) or starts it in a process of its own (`own`); in the arm, outside the allow |
 
@@ -797,7 +819,11 @@ others steps aside for a new one, as for changed rules; it compares only
 the settings the arm carries.
 `hostrunner restart` applies a settings edit at once: it resolves the
 new daemon's settings the same way, for the workspace of the daemon it
-replaces (see [Stop and restart](#stop-and-restart)). `--reread` and
+replaces (see [Stop and restart](#stop-and-restart)), except for the
+container selector keys (`id_label`, `config_file`, `devcontainer_id`):
+it keeps the running daemon's and takes no value of them from a settings
+file or a variable, so give them as restart's flags, or the next `up`
+applies them. `--reread` and
 `--no-reread` exclude each other, as do `--mount-check` and
 `--no-mount-check`.
 
@@ -1034,7 +1060,8 @@ the variables of the terminal it runs in and its own flags
 (`--workspace-settings`, and `--rules-file` or `--config`, both read
 against the current directory and refused with `--all`, as they name one
 workspace's files, `--mount-check` or `--no-mount-check`, and
-`--process`; the other daemon settings have no flag here). It
+`--process`, and the container selector flags below; the other daemon
+settings have no flag here). It
 checks them and reads and checks the rules file before stopping anything
 (an invalid setting or invalid rules leave the daemon running, the error
 naming the source, and so do rules or settings not allowed, see
@@ -1051,6 +1078,26 @@ about to exit, is only stopped (`hostrunner: stopped <dir>; its
 container is not running`), its settings and rules unchecked: the next
 `hostrunner up` starts a new one. Stop, restart and `up` take the
 runtime directory's lock, so they run one after the other.
+
+The new daemon keeps the container selector (`id_label`, `config_file`,
+`devcontainer_id`, see [Container selector](#container-selector)) the
+running daemon reports, unless restart's own `--id-label` (repeatable),
+`--config-file` or `--devcontainer-id` is given; each flag replaces only
+the key it names (`--config-file` leaves the daemon's `id_label` and
+`devcontainer_id` as they are). A key the running daemon does not
+report, because it is unset or the daemon is of an older hostrunner that
+reports no settings, stays unset: on restart the settings files and the
+`HOSTRUNNER_*` variables do not set the selector, only restart's flags
+do. An invalid selector value in a settings file or a variable still
+fails the restart, as every source is read as for `up`, though restart
+does not use it. The three flags are allowed with `--all`: each replaces
+its key for every daemon restarted, and a relative `--config-file` is
+read against each daemon's workspace. The allow check sees the resulting
+selector, so a changed selector needs a `hostrunner allow`, as on `up`.
+A selector that can pick nothing leaves the daemon running, the error
+naming its source (`--config-file and the running daemon: id_label:
+config file … and id label … name different devcontainer configs; the
+daemon keeps running`).
 
 `hostrunner up --restart [--kill | --wait]` replaces a running daemon at
 a container start: in `initializeCommand` (no terminal), a daemon
