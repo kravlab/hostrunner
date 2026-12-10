@@ -419,7 +419,8 @@ steps aside for a new one on the next `up`, as for changed rules.
 The daemon warns of two situations in which its selector is probably not
 what was meant. Each warning is raised once per arm (`hostrunner up`),
 written to `daemon.log` and shown to the approval session as a notice,
-also at its start for a warning that already holds.
+also at its start for a warning that already holds; a session is shown
+each warning once.
 
 - Several configs: no selector setting is set and the armed containers
   belong to more than one devcontainer config (their
@@ -455,8 +456,10 @@ the container "app-1" can write /workspace/.devcontainer, so it could change the
 ```
 
 A refusal for a failure of a mount requirement of a rule names the
-container the same way, before the container path and the rule. When the
-request is identified as coming from another armed container than the
+container the same way, before the container path and the rule, also
+when a mount cannot be read or resolved. A failure that names no
+container says "the container", never "another". When the request is
+identified as coming from another armed container than the
 failing one, the container is worded `another container ("app-2")`
 instead of `the container "app-2"`, so a client knows the failure is not
 its own container's. The daemon identifies the client from the
@@ -465,8 +468,12 @@ the client's mount namespace is the client's (the
 `/proc/<pid>/ns/mnt` links are compared first and, when the daemon cannot
 read them, as for a root-owned container process, the mount ID of the
 root mount in `/proc/<pid>/mountinfo`). When it cannot tell, or no armed
-container matches, the request is not identified and the refusal does not
-say "another". A dry run gets the same message as a run.
+container matches the containers as last inspected, the daemon
+re-inspects those whose init process is gone, reading no mount table,
+and compares again (a recorded pid reused by another live process counts
+as alive); when none matches then, the request is not identified and
+the refusal does not say "another". A dry run gets the same message as a
+run.
 
 While the several-configs warning holds, a refusal of a failed mount
 check says so, before the way to turn the check off:

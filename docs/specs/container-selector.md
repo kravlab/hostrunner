@@ -155,7 +155,12 @@ file) of what it refuses:
 
 Ticket #202. Two warnings of the watcher (`internal/watch/warning.go`),
 each raised once per arm, logged in `daemon.log` and shown to the approval
-session as a notice (also at its hello, from `DaemonInfo.Warnings`):
+session as a notice (also at its hello, from `DaemonInfo.Warnings`). A
+warning is identified by its arm and kind (`Warning.sameAs`), whatever
+its text; each session records the warnings it was told of (hello, start
+of serving, `Server.Warned`) under `warnMu`, so it is told of each
+warning of an arm exactly once, and a warning of a later arm with the
+same text is told again (`internal/daemon/warning.go`):
 
 - Several configs: no selector setting is set and the armed containers
   belong to more than one devcontainer config. Config files are compared
@@ -179,7 +184,8 @@ none, with `(no config file label)` for no config file label.
 
 The refusals of a failed mount check, both stages, name the failing
 container (`the container "<name>"`, by its ID when it has no name; exit
-code 126), never its config file, as the message holds no host path. The
+code 126; `the container` when the failure names none), never its config
+file, as the message holds no host path. The
 log, the approval session's notice and `DaemonInfo.MountCheckFailed` carry
 the error's text, which names ID, name and config file
 (`internal/mountcheck`).
@@ -190,6 +196,19 @@ the error's text, which names ID, name and config file
   and a comparison of its mount namespace with that of each armed
   container's init process (`cmd/hostrunner` `identifyRequester` and
   `armedContainerOf`, `internal/mountns`).
+- An unreadable or unresolvable mount of a container in the requirements
+  stage names it too: `the daemon cannot check the mounts of the
+  container "<name>" that rule "<rule>" requires: the command is
+  refused`, worded `another container (…)` like the others; without a
+  container, `… of the container that rule "<rule>" requires …`
+  (`failureKey`, `mountRequirementUncheckableMessageForm`).
+- When no armed container matches the client as last inspected, the
+  daemon re-inspects the armed containers whose init process is gone
+  (recorded running without a pid, or its pid no longer exists), reading
+  no mount table, and compares again (`identifyPeer`,
+  `Watcher.ArmedWithCurrentProcesses`, `Runtime.ProcessExists`). Known
+  limit: a recorded pid reused by another live process counts as alive,
+  so that container is not re-inspected.
 - While the several-configs warning holds, the refusals of a failed mount
   check carry, before the way to turn the check off:
   `; another devcontainer config's container is armed: --config-file or
@@ -210,6 +229,9 @@ Decisions:
 - The several-configs line is added to the refusals of a failed mount
   check only, not to other refusals.
 - Config files are compared as the same file, as `config_file` is.
+- A restarted container is found by a light re-inspection of the armed
+  containers whose process is gone, not by `Watcher.Live`, which would
+  read every mount table.
 - The refusals for asks a failing check withdraws (`mountCheckFailed`) are
   one refusal for all of them and carry no requester, so none says
   "another".

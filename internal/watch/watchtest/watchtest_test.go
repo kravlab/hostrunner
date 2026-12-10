@@ -328,6 +328,38 @@ func TestMountTableOfAProcessThatDoesNotRunIsGone(t *testing.T) {
 	}
 }
 
+// ProcessExists is true for the pid of a running container only: the old
+// pid of a restarted container, the pid of a stopped or removed one, and pid
+// 0 are processes that are gone, as MountTable finds them.
+func TestProcessExistsOnlyForTheCurrentPidOfARunningContainer(t *testing.T) {
+	r := &watchtest.Runtime{}
+	r.Start("restarted")
+	r.Start("stopped")
+	r.Start("removed")
+	r.Start("running")
+	first := containers(t, r)
+	r.Stop("restarted")
+	r.Start("restarted")
+	r.Stop("stopped")
+	r.Remove("removed")
+	now := containers(t, r)
+	for name, tt := range map[string]struct {
+		pid  int
+		want bool
+	}{
+		"old pid after a restart": {first[0].Pid, false},
+		"new pid after a restart": {now[0].Pid, true},
+		"stopped":                 {first[1].Pid, false},
+		"removed":                 {first[2].Pid, false},
+		"running":                 {first[3].Pid, true},
+		"pid 0":                   {0, false},
+	} {
+		if got := r.ProcessExists(tt.pid); got != tt.want {
+			t.Errorf("%s: ProcessExists(%d) = %v; want %v", name, tt.pid, got, tt.want)
+		}
+	}
+}
+
 // Without a SetMountTable, the live table has one point per mount SetMounts
 // set, as a container just made has; SetMountTable then replaces it.
 func TestMountTableDefaultsToTheMounts(t *testing.T) {

@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -122,6 +126,55 @@ func TestFrameTypesKeepTheirWireValues(t *testing.T) {
 			t.Errorf("frame %v has value %d, want %d", typ, byte(typ), want)
 		}
 	}
+}
+
+// lastFrameType bounds the frame types ReadFrame accepts and is set by
+// hand, so a frame declared after it would be refused without a word.
+func TestLastFrameTypeIsTheLastFrameDeclared(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "protocol.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse protocol.go: %v", err)
+	}
+	var lastDeclared, lastNamed string
+	for _, decl := range file.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.CONST {
+			continue
+		}
+		if !startsFrameTypeGroup(gen) {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			vs := spec.(*ast.ValueSpec)
+			for i, name := range vs.Names {
+				switch {
+				case name.Name == "lastFrameType":
+					if id, ok := vs.Values[i].(*ast.Ident); ok {
+						lastNamed = id.Name
+					}
+				case strings.HasPrefix(name.Name, "Frame"):
+					lastDeclared = name.Name
+				}
+			}
+		}
+	}
+	if lastNamed == "" || lastDeclared == "" {
+		t.Fatalf("found lastFrameType = %q and last frame %q in protocol.go", lastNamed, lastDeclared)
+	}
+	if lastNamed != lastDeclared {
+		t.Errorf("lastFrameType is %s, but the last frame declared is %s: set lastFrameType to the new last frame", lastNamed, lastDeclared)
+	}
+}
+
+// startsFrameTypeGroup reports whether the first constant of the group
+// is declared with the type FrameType, as FrameRequest is.
+func startsFrameTypeGroup(gen *ast.GenDecl) bool {
+	vs, ok := gen.Specs[0].(*ast.ValueSpec)
+	if !ok {
+		return false
+	}
+	id, ok := vs.Type.(*ast.Ident)
+	return ok && id.Name == "FrameType"
 }
 
 func TestDaemonInfoOfOlderDaemonDoesNotStop(t *testing.T) {

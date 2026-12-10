@@ -346,7 +346,7 @@ func TestAnUncheckableMountRequirementRefusesTheRulesCommand(t *testing.T) {
 
 	r := s.mount.requestRefusal(context.Background(), nil, echoRule)
 
-	const want = `the daemon cannot check the mounts rule "echo" requires: the command is refused; a human on the host can turn the mount check off: turn it off`
+	const want = `the daemon cannot check the mounts of the container that rule "echo" requires: the command is refused; a human on the host can turn the mount check off: turn it off`
 	if r == nil || r.code != protocol.ExitRejected || r.message != want {
 		t.Fatalf("got %+v, want code %d, %q", r, protocol.ExitRejected, want)
 	}

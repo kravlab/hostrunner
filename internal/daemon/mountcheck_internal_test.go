@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"slices"
@@ -102,6 +103,34 @@ func TestFailureKeyNamesTheStageOfItsFailure(t *testing.T) {
 			}
 			if key.rule != tt.rule {
 				t.Fatalf("got rule %q, want %q", key.rule, tt.rule)
+			}
+		})
+	}
+}
+
+// TestAFailureNamingNoContainerIsWordedForNoContainer checks that the
+// refusal of a failed protected-path check whose error names no container
+// says "the container", and never "another container", whether or not the
+// request is identified as an armed container's: there is no container to
+// compare it with.
+func TestAFailureNamingNoContainerIsWordedForNoContainer(t *testing.T) {
+	const want = "the daemon cannot check the mounts of the container: every command is refused"
+	identified := requester(func() (string, bool) { return "beef", true })
+	tests := []struct {
+		name string
+		who  requester
+	}{
+		{"unidentified", nil},
+		{"identified", identified},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := &mountState{}
+
+			r := m.failureRefusal(errors.New("boom"), stageProtected, "", tt.who)
+
+			if got := strings.TrimSuffix(r.message, fmt.Sprintf(mountOffForm, m.offHint)); got != want {
+				t.Fatalf("got message %q, want %q before the way to turn the check off", r.message, want)
 			}
 		})
 	}
@@ -399,6 +428,9 @@ func namedFailures() []namedFailure {
 	unresolvable := &mountcheck.UnresolvableError{Container: "c0ffee", Name: "app-1", ConfigFile: configLabel, Path: "/host/app/link", Err: errors.New("too many levels of symbolic links")}
 	notMounted := &mountcheck.NotMountedError{RequirementFailure: requirement(".git")}
 	notReadOnly := &mountcheck.ReadOnlyRequirementError{RequirementFailure: requirement(".git/config"), Source: "/host/app/.git/config"}
+	const requirementUncheckableThe = `the daemon cannot check the mounts of the container "app-1" that rule "echo" requires: the command is refused`
+	const requirementUncheckableAnother = `the daemon cannot check the mounts of another container ("app-1") that rule "echo" requires: the command is refused`
+	const requirementUncheckableNone = `the daemon cannot check the mounts of the container that rule "echo" requires: the command is refused`
 	return []namedFailure{
 		{
 			"writable", writable, protected(writable),
@@ -430,13 +462,25 @@ func namedFailures() []namedFailure {
 			`the container "app-1" can write /workspaces/app/.git/config, which rule "echo" requires to be read-only: the command is refused until it is mounted read-only` + off,
 			`another container ("app-1") can write /workspaces/app/.git/config, which rule "echo" requires to be read-only: the command is refused until it is mounted read-only` + off,
 		},
+		{
+			"requirement unreadable", unreadable, failingRequirements(unreadable),
+			requirementUncheckableThe + off, requirementUncheckableAnother + off,
+		},
+		{
+			"requirement uncheckable", unresolvable, failingRequirements(unresolvable),
+			requirementUncheckableThe + off, requirementUncheckableAnother + off,
+		},
+		{
+			"requirement uncheckable naming no container", unresolvableRequirement, failingRequirements(unresolvableRequirement),
+			requirementUncheckableNone + off, requirementUncheckableNone + off,
+		},
 	}
 }
 
 // identifiedAs is the option that identifies every request as coming from
 // the armed container id (see WithRequester).
 func identifiedAs(id string) Option {
-	return WithRequester(func(net.Conn) (string, error) { return id, nil })
+	return WithRequester(func(context.Context, net.Conn) (string, error) { return id, nil })
 }
 
 // requestOf is a request of frame type ft for echo, which the echo rule of
@@ -473,7 +517,7 @@ func TestAMountCheckRefusalNamesTheFailingContainer(t *testing.T) {
 		another bool
 	}{
 		{"not identified", nil, false},
-		{"identification failing", []Option{WithRequester(func(net.Conn) (string, error) { return "", errors.New("no peer") })}, false},
+		{"identification failing", []Option{WithRequester(func(context.Context, net.Conn) (string, error) { return "", errors.New("no peer") })}, false},
 		{"the failing container", []Option{identifiedAs("c0ffee")}, false},
 		{"another armed container", []Option{identifiedAs("beef")}, true},
 	}
@@ -500,6 +544,68 @@ func TestAMountCheckRefusalNamesTheFailingContainer(t *testing.T) {
 	}
 }
 
+// recheckedMountState returns a mountState whose latest check, made now,
+// ended with failure (nil: passed), and a request, id 1, waiting for an
+// approval as one just enqueued.
+func recheckedMountState(failure error) (m *mountState, r *approvalRequest) {
+	a := &approvals{waiting: map[uint64]*approvalRequest{}, telling: map[uint64]protocol.EndReason{}, going: map[uint64]*approvedRun{}}
+	m = &mountState{log: slog.New(slog.DiscardHandler), approvals: a, offHint: "turn it off"}
+	m.checked(time.Now(), failure)
+	r = &approvalRequest{session: &sessionConn{}, done: make(chan outcome, 1)}
+	a.waiting[1] = r
+	return m, r
+}
+
+// TestRecheckRefusesAnAskForTheFailedCheckWordedForItsRequester checks that
+// recheck ends a request just enqueued, when the latest mount check failed,
+// with the refusal of a request from its requester: naming the failing
+// container as "the container" for a request not identified as another
+// armed container's, and as another container for one that is, with exit
+// code 126, and that it ends it as waiting no more.
+func TestRecheckRefusesAnAskForTheFailedCheckWordedForItsRequester(t *testing.T) {
+	f := namedFailures()[0]
+	tests := []struct {
+		name string
+		who  requester
+		want string
+	}{
+		{"the failing container", func() (string, bool) { return "c0ffee", true }, f.the},
+		{"another armed container", func() (string, bool) { return "beef", true }, f.another},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m, r := recheckedMountState(f.failure)
+
+			o, rechecked := m.recheck(1, r, tt.who)
+
+			if !rechecked || o.ended != endedMountCheck || o.refused == nil {
+				t.Fatalf("got %+v, %v; want the request ended for the mount check with a refusal", o, rechecked)
+			}
+			if o.refused.code != protocol.ExitRejected || o.refused.message != tt.want {
+				t.Fatalf("refused with %d, %q; want %d, %q", o.refused.code, o.refused.message, protocol.ExitRejected, tt.want)
+			}
+			if _, waiting := m.approvals.waiting[1]; waiting {
+				t.Fatal("the request still waits")
+			}
+		})
+	}
+}
+
+// TestRecheckLeavesAnAskWhenTheCheckPassed checks that recheck ends nothing
+// and returns false when the latest mount check passed.
+func TestRecheckLeavesAnAskWhenTheCheckPassed(t *testing.T) {
+	m, r := recheckedMountState(nil)
+
+	o, rechecked := m.recheck(1, r, func() (string, bool) { return "beef", true })
+
+	if rechecked || o.refused != nil {
+		t.Fatalf("got %+v, %v; want the request left", o, rechecked)
+	}
+	if _, waiting := m.approvals.waiting[1]; !waiting {
+		t.Fatal("the request no longer waits")
+	}
+}
+
 // A request is identified only when a refusal of a failed mount check
 // names the failing container, and then once: not for a pending check,
 // not for a failure that names no container, not for a request that
@@ -520,7 +626,7 @@ func TestARequestIsIdentifiedOnlyForARefusalNamingAContainer(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var calls atomic.Int32
-			s, peer := mountCheckServer(t, tt.check, WithRequester(func(net.Conn) (string, error) {
+			s, peer := mountCheckServer(t, tt.check, WithRequester(func(context.Context, net.Conn) (string, error) {
 				calls.Add(1)
 				return "beef", nil
 			}))
@@ -535,6 +641,25 @@ func TestARequestIsIdentifiedOnlyForARefusalNamingAContainer(t *testing.T) {
 				t.Fatalf("the request was identified %d times, want %d", got, tt.wantCalls)
 			}
 		})
+	}
+}
+
+// A request is identified under the context of the request, which ends
+// with it, not under one that never ends.
+func TestARequestIsIdentifiedUnderItsContext(t *testing.T) {
+	ctxs := make(chan context.Context, 1)
+	s, peer := mountCheckServer(t, namedFailures()[0].check, WithRequester(func(ctx context.Context, _ net.Conn) (string, error) {
+		ctxs <- ctx
+		return "beef", nil
+	}))
+	collectFrames(peer)
+	<-served(t, s, protocol.FrameRequest, echoRequest("echo"))
+
+	ctx := <-ctxs
+	select {
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the context identification got did not end with the request")
 	}
 }
 
@@ -575,22 +700,17 @@ func TestAFailedMountCheckRefusalTellsOfSeveralConfigs(t *testing.T) {
 		off  = "; a human on the host can turn the mount check off: turn it off"
 		note = "; another devcontainer config's container is armed: --config-file or --devcontainer-id on hostrunner up selects one config"
 	)
-	uncheckable := namedFailure{
-		name:    "requirement uncheckable",
-		failure: unresolvableRequirement,
-		check:   failingRequirements(unresolvableRequirement),
-		the:     `the daemon cannot check the mounts rule "echo" requires: the command is refused` + off,
-	}
 	warnings := []struct {
 		name     string
 		warnings []Warning
 		told     bool
 	}{
-		{"several configs", []Warning{{Text: "the container selector picks none of the workspace's containers"}, severalConfigs}, true},
+		{"several configs", []Warning{pickingNothing, severalConfigs}, true},
 		{"no warning", nil, false},
-		{"another warning only", []Warning{{Text: "the container selector picks none of the workspace's containers"}}, false},
+		{"another warning only", []Warning{pickingNothing}, false},
+		{"unknown kind only", []Warning{{Text: "a warning of no known kind"}}, false},
 	}
-	for _, f := range append(namedFailures(), uncheckable) {
+	for _, f := range namedFailures() {
 		for _, w := range warnings {
 			t.Run(f.name+"/"+w.name, func(t *testing.T) {
 				s, peer := mountCheckServer(t, f.check, warningsOf(w.warnings...))

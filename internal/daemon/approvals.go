@@ -136,10 +136,23 @@ type sessionConn struct {
 	// (protocol.DaemonInfo.MountCheckFailed), which serveSession does not
 	// send it again; only its handleSession uses it.
 	helloMountFailures uint64
-	// helloWarnings are the texts of the warnings that held as its
-	// DaemonInfo was sent (protocol.DaemonInfo.Warnings), which
-	// serveSession does not send it again; only its handleSession uses it.
-	helloWarnings []string
+	// told are the warnings it was told of: those its DaemonInfo carried
+	// (protocol.DaemonInfo.Warnings), those serveSession sent as it started
+	// serving and those Warned sent it. None of them is told again (see
+	// Warning.sameAs). It is guarded by Server.warnMu; see noteTold and
+	// wasTold.
+	told []Warning
+}
+
+// noteTold records that c was told of w. The caller holds Server.warnMu.
+func (c *sessionConn) noteTold(w Warning) {
+	c.told = append(c.told, w)
+}
+
+// wasTold reports whether c was told of w, or of a warning of the same arm
+// and kind. The caller holds Server.warnMu.
+func (c *sessionConn) wasTold(w Warning) bool {
+	return slices.ContainsFunc(c.told, w.sameAs)
 }
 
 // approvalRequest is a request waiting for its outcome, which arrives once
@@ -661,14 +674,13 @@ func (s *Server) handleSession(ctx context.Context, conn net.Conn) {
 	host, container := s.mapper.Roots()
 	mountFailed, mountFailures := s.mount.failure()
 	c.helloMountFailures = mountFailures
-	c.helloWarnings = s.currentWarnings()
 	_ = out.writeJSON(protocol.FrameDaemonInfo, protocol.DaemonInfo{
 		Version: protocol.ApprovalVersion, Workspace: host, ContainerWorkspace: container,
 		RulesFile: s.approvals.rulesFile, RulesDigest: s.rulesDigest(), Served: s.approvals.served(),
 		Stops: true, ContainerStopped: s.containerStopped != nil && s.containerStopped(),
 		Rereads: s.rereadsByItself(), NoReread: !s.rereadsByItself(), BuildVersion: s.buildVersion,
 		Runs: true, Settings: s.settings, MountCheckFailed: mountFailed, Process: s.process,
-		Warnings: c.helloWarnings,
+		Warnings: s.helloWarnings(c),
 	})
 	defer func() {
 		// The daemon stopping closes the connection too: its requests end
@@ -887,10 +899,11 @@ func (s *Server) serveSession(c *sessionConn, takeOver bool) string {
 			}
 		}
 		if c.readsWarnings.Load() {
-			for _, text := range warnings {
-				if err := send(protocol.FrameDaemonWarning, protocol.DaemonWarning{Text: text}); err != nil {
+			for _, w := range warnings {
+				if err := send(protocol.FrameDaemonWarning, protocol.DaemonWarning{Text: w.Text}); err != nil {
 					return err
 				}
+				c.noteTold(w)
 			}
 		}
 		for _, m := range h.earlier {

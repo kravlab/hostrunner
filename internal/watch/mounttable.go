@@ -55,6 +55,19 @@ func (c CLI) MountTable(ctx context.Context, pid int) ([]MountPoint, error) {
 	return table, nil
 }
 
+// ProcessExists reports whether the process pid exists on the host, by a
+// stat of /proc/<pid> that reads no mount table; the process may belong to
+// another user. A pid that is no process ID (0 or less) names none. A
+// failure other than the process not existing does not say it is gone, as
+// for MountTable, so the process is reported to exist.
+func (CLI) ProcessExists(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	_, err := os.Stat(fmt.Sprintf("/proc/%d", pid))
+	return !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ESRCH)
+}
+
 // parseMountInfo reads the text of a /proc/<pid>/mountinfo (see proc(5)),
 // one mount per line, in the order given.
 func parseMountInfo(text string) ([]MountPoint, error) {

@@ -131,7 +131,7 @@ func TestMountCheckOtherFailuresRefuseCommands(t *testing.T) {
 	const refused = ": every command is refused; a human on the host can turn the mount check off: " + mountCheckOffHint + "\n"
 	for failure, text := range map[error]string{
 		&mountcheck.UnresolvableError{Container: "c0ffee", Path: "/srv/missing", Err: os.ErrNotExist}: "hostrun: the daemon cannot check the mounts of the container c0ffee" + refused,
-		errors.New("the runtime failed"): "hostrun: the daemon cannot check the container's mounts" + refused,
+		errors.New("the runtime failed"): "hostrun: the daemon cannot check the mounts of the container" + refused,
 	} {
 		var log lockedBuffer
 		h := startMountCheckingDaemon(t, &log)

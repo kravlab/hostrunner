@@ -130,3 +130,28 @@ func TestCLIMountTableWithACancelledContextFails(t *testing.T) {
 		t.Fatalf("got %v, %v; want an error wrapping context.Canceled, not ErrProcessGone", got, err)
 	}
 }
+
+// ProcessExists tells the process that runs from the one that has exited and
+// reads no mount table; a process ID that is no process is no process.
+func TestCLIProcessExists(t *testing.T) {
+	exited := exec.Command("true")
+	if err := exited.Run(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name string
+		pid  int
+		want bool
+	}{
+		{"this process", os.Getpid(), true},
+		{"a process that has exited", exited.Process.Pid, false},
+		{"pid 0", 0, false},
+		{"a negative pid", -1, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := (watch.CLI{}).ProcessExists(tt.pid); got != tt.want {
+				t.Fatalf("ProcessExists(%d) = %v; want %v", tt.pid, got, tt.want)
+			}
+		})
+	}
+}

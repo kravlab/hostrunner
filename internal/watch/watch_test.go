@@ -35,6 +35,8 @@ func (hangingRuntime) MountTable(ctx context.Context, _ int) ([]watch.MountPoint
 	return nil, ctx.Err()
 }
 
+func (hangingRuntime) ProcessExists(int) bool { return false }
+
 var testConfig = watch.Config{
 	Workspace:      "/home/u/app",
 	PollInterval:   5 * time.Millisecond,
@@ -1466,6 +1468,8 @@ func (r *sharedRuntime) MountTable(context.Context, int) ([]watch.MountPoint, er
 	return nil, nil
 }
 
+func (r *sharedRuntime) ProcessExists(int) bool { return false }
+
 func (r *sharedRuntime) set(running bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1650,10 +1654,17 @@ func TestLiveAfterARearmIsNotAttachedUntilTheNextAttach(t *testing.T) {
 	}
 }
 
-// countingRuntime is a watchtest.Runtime that counts its Containers calls.
+// countingRuntime is a watchtest.Runtime that counts its Containers calls
+// and its MountTable calls.
 type countingRuntime struct {
 	*watchtest.Runtime
-	calls atomic.Int32
+	calls  atomic.Int32
+	tables atomic.Int32
+}
+
+func (r *countingRuntime) MountTable(ctx context.Context, pid int) ([]watch.MountPoint, error) {
+	r.tables.Add(1)
+	return r.Runtime.MountTable(ctx, pid)
 }
 
 func (r *countingRuntime) Containers(ctx context.Context, workspace string) ([]watch.Container, error) {
@@ -2266,4 +2277,146 @@ func TestLiveIsSafeForConcurrentUseWithRun(t *testing.T) {
 		t.Fatalf("the watcher ended (%v) while its armed container ran", err)
 	default:
 	}
+}
+
+// Before the latest arm has attached there are no armed containers to
+// report, as for Armed.
+func TestArmedWithCurrentProcessesBeforeTheAttachIsNotAttached(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rt := &watchtest.Runtime{}
+	w, _ := startWatcher(ctx, nil, rt)
+	time.Sleep(3 * testConfig.PollInterval) // polls find no armed container
+	if got, err := w.ArmedWithCurrentProcesses(ctx); !errors.Is(err, watch.ErrNotAttached) {
+		t.Fatalf("ArmedWithCurrentProcesses before the attach got %+v, %v; want %v", got, err, watch.ErrNotAttached)
+	}
+}
+
+// attachedToCounting runs a watcher, over a countingRuntime, whose polls are
+// too far apart to refresh anything while the test runs, attaches it to the
+// running containers ids and returns it with what Armed reports then.
+func attachedToCounting(t *testing.T, ids ...string) (context.Context, *watch.Watcher, *countingRuntime, []watch.Container) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	cfg := raceConfig()
+	cfg.PollInterval = 10 * time.Second
+	rt := &countingRuntime{Runtime: &watchtest.Runtime{}}
+	w, _ := startWatcherWith(ctx, cfg, nil, rt)
+	time.Sleep(cfg.PollInterval / 10)
+	for _, id := range ids {
+		rt.Start(id)
+	}
+	time.Sleep(cfg.PollInterval) // the poll at 10 s attaches
+	attached, err := w.Armed()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ctx, w, rt, attached
+}
+
+// After a restart, which the recorded data does not know, the armed
+// container is reported with its new process, from one inspection of the
+// runtime and no read of a mount table.
+func TestArmedWithCurrentProcessesAfterARestartReportsTheNewProcess(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, w, rt, attached := attachedToCounting(t, "c")
+		rt.Stop("c") // docker restart
+		rt.Start("c")
+		inspections, reads := rt.calls.Load(), rt.tables.Load()
+		got, err := w.ArmedWithCurrentProcesses(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].Pid == attached[0].Pid || !got[0].Runs() {
+			t.Fatalf("got %+v; want c with a new process, not pid %d", got, attached[0].Pid)
+		}
+		if n := rt.calls.Load() - inspections; n != 1 {
+			t.Fatalf("inspected %d times; want once", n)
+		}
+		if n := rt.tables.Load() - reads; n != 0 {
+			t.Fatalf("read %d mount tables; want none", n)
+		}
+	})
+}
+
+// A container whose process exists keeps its recorded data and costs no
+// query, while the one whose process is gone is taken as the runtime reports
+// it now: only the second is inspected again.
+func TestArmedWithCurrentProcessesInspectsOnlyTheContainersWhoseProcessIsGone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, w, rt, attached := attachedToCounting(t, "alive", "restarted")
+		rt.SetName("alive", "renamed") // only an inspection of alive sees it
+		rt.Stop("restarted")
+		rt.Start("restarted")
+		before := rt.calls.Load()
+		got, err := w.ArmedWithCurrentProcesses(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(ids(got), []string{"alive", "restarted"}) {
+			t.Fatalf("got %v; want alive and restarted", ids(got))
+		}
+		if got[0].Name != attached[0].Name || got[0].Pid != attached[0].Pid {
+			t.Fatalf("alive got %+v; want it as recorded, %+v", got[0], attached[0])
+		}
+		if got[1].Pid == attached[1].Pid || !got[1].Runs() {
+			t.Fatalf("restarted got %+v; want a new process, not pid %d", got[1], attached[1].Pid)
+		}
+		if n := rt.calls.Load() - before; n != 1 {
+			t.Fatalf("inspected %d times; want once, for restarted", n)
+		}
+	})
+}
+
+// With every recorded process alive no runtime is queried, no mount table is
+// read, and the recorded containers come back.
+func TestArmedWithCurrentProcessesQueriesNothingWhileEveryProcessExists(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, w, rt, attached := attachedToCounting(t, "a", "b")
+		inspections, reads := rt.calls.Load(), rt.tables.Load()
+		got, err := w.ArmedWithCurrentProcesses(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.EqualFunc(got, attached, func(x, y watch.Container) bool { return x.ID == y.ID && x.Pid == y.Pid }) {
+			t.Fatalf("got %+v; want the recorded %+v", got, attached)
+		}
+		if n, m := rt.calls.Load()-inspections, rt.tables.Load()-reads; n != 0 || m != 0 {
+			t.Fatalf("made %d inspections and %d mount table reads; want none", n, m)
+		}
+	})
+}
+
+// A container recorded running without a process (restarting) is inspected
+// again: it has a process by now.
+func TestArmedWithCurrentProcessesInspectsAContainerRecordedWithoutAProcess(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, w, rt := startRestartingC(t)
+		if recorded, err := w.Armed(); err != nil || len(recorded) != 1 || recorded[0].Pid != 0 || !recorded[0].Running {
+			t.Fatalf("Armed got %+v, %v; want c running without a process", recorded, err)
+		}
+		rt.Start("c")
+		got, err := w.ArmedWithCurrentProcesses(ctx)
+		if err != nil || len(got) != 1 || !got[0].Runs() {
+			t.Fatalf("got %+v, %v; want c with a process", got, err)
+		}
+	})
+}
+
+// A container no runtime reports any more keeps its recorded data, and
+// without an answer from any runtime the error says why.
+func TestArmedWithCurrentProcessesWhenTheRuntimeReportsNoContainerOrFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, w, rt, attached := attachedToCounting(t, "c")
+		rt.Remove("c")
+		got, err := w.ArmedWithCurrentProcesses(ctx)
+		if err != nil || len(got) != 1 || got[0].Pid != attached[0].Pid {
+			t.Fatalf("with c removed got %+v, %v; want c as recorded, %+v", got, err, attached[0])
+		}
+		rt.Fail(true)
+		if got, err := w.ArmedWithCurrentProcesses(ctx); err == nil {
+			t.Fatalf("with no runtime answering got %+v, nil; want an error", got)
+		}
+	})
 }

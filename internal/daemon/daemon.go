@@ -61,23 +61,23 @@ type Server struct {
 	log              *slog.Logger
 	requestTimeout   time.Duration
 	askTimeout       time.Duration
-	onArm            func(a protocol.Arm, digest string) (stepAside bool) // nil: arming changes nothing
-	rereadFile       func() (Policy, string, error)                       // nil: the rules are never reread
-	approvals        *approvals                                           // nil: no approval socket, so nothing is approved
-	containerStopped func() bool                                          // nil: the armed container is not known to have stopped
-	rereadEvery      time.Duration                                        // 0: the rules file is not watched; see WithRereadEvery
-	allowed          func(allow.Scope) (bool, error)                      // nil: every content of the rules file is allowed; see WithAllowed
-	allowRequest     func(digest string) error                            // nil: no allow request is recorded; see WithAllowRequest
-	allowRecorder    func(writtenOver allow.Scope, digest string) error   // nil: no allow is recorded; see WithAllowRecorder
-	buildVersion     string                                               // "": unknown; see WithBuildVersion
-	settings         map[string]string                                    // nil: none reported; see WithSettings
-	process          string                                               // "": none reported; see WithProcess
-	warnings         func() []Warning                                     // nil: no warning holds; see WithWarnings
-	identify         func(conn net.Conn) (string, error)                  // nil: no request is identified; see WithRequester
-	mount            mountChecker                                         // the mount check: noMountCheck unless WithMountCheck; see MountChecked
-	mountOffHint     *string                                              // nil: the mount check is off; see WithMountCheck
-	mountLiveCheck   MountCheck                                           // the mount check made before every request; see WithMountCheck
-	environment      *Environment                                         // what commands and secret sources run with; never nil, see WithEnvironment
+	onArm            func(a protocol.Arm, digest string) (stepAside bool)     // nil: arming changes nothing
+	rereadFile       func() (Policy, string, error)                           // nil: the rules are never reread
+	approvals        *approvals                                               // nil: no approval socket, so nothing is approved
+	containerStopped func() bool                                              // nil: the armed container is not known to have stopped
+	rereadEvery      time.Duration                                            // 0: the rules file is not watched; see WithRereadEvery
+	allowed          func(allow.Scope) (bool, error)                          // nil: every content of the rules file is allowed; see WithAllowed
+	allowRequest     func(digest string) error                                // nil: no allow request is recorded; see WithAllowRequest
+	allowRecorder    func(writtenOver allow.Scope, digest string) error       // nil: no allow is recorded; see WithAllowRecorder
+	buildVersion     string                                                   // "": unknown; see WithBuildVersion
+	settings         map[string]string                                        // nil: none reported; see WithSettings
+	process          string                                                   // "": none reported; see WithProcess
+	warnings         func() []Warning                                         // nil: no warning holds; see WithWarnings
+	identify         func(ctx context.Context, conn net.Conn) (string, error) // nil: no request is identified; see WithRequester
+	mount            mountChecker                                             // the mount check: noMountCheck unless WithMountCheck; see MountChecked
+	mountOffHint     *string                                                  // nil: the mount check is off; see WithMountCheck
+	mountLiveCheck   MountCheck                                               // the mount check made before every request; see WithMountCheck
+	environment      *Environment                                             // what commands and secret sources run with; never nil, see WithEnvironment
 
 	// The order of the locks: a goroutine takes one only while it holds
 	// none listed after it, so they never wait for each other in a cycle.
@@ -112,8 +112,10 @@ type Server struct {
 	armMu          sync.Mutex                         // guards armNotAllowed
 	armNotAllowed  *protocol.ArmNotAllowed            // the change the last arm reported not allowed; nil for none; see pendingChanges
 	// warnMu is held while the session serving is told of a warning (see
-	// Warned) and while a session starts serving (see serveSession), so a
-	// session is never left without a warning of the latest arm.
+	// Warned), while a session says Hello (see helloWarnings) and while a
+	// session starts serving (see serveSession), so a session is never
+	// left without a warning of the latest arm, and never told of one
+	// twice. It guards each sessionConn.told.
 	warnMu sync.Mutex
 }
 
@@ -378,7 +380,7 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 	out := &frameWriter{conn: conn}
 	// The cause tells an approved run cancelled for its client from one
 	// cancelled for the daemon stopping (see cancelReason).
-	x := exchange{daemon: daemon, cancel: func() { cancel(errClientGone) }, conn: conn, out: out, reads: &reads, requester: s.requesterOf(conn)}
+	x := exchange{daemon: daemon, cancel: func() { cancel(errClientGone) }, conn: conn, out: out, reads: &reads, requester: s.requesterOf(ctx, conn)}
 	// logArgs mark in the log every refusal of this connection's request,
 	// once its kind is known (a dry run).
 	var logArgs []any

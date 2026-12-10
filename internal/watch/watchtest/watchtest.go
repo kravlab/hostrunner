@@ -135,6 +135,16 @@ func (r *Runtime) MountTable(_ context.Context, pid int) ([]watch.MountPoint, er
 	return table, nil
 }
 
+// ProcessExists reports whether pid is the pid of a running container: any
+// other pid, as the old one of a restarted container, one of a stopped or
+// removed container, or 0, is a process that is gone, as MountTable finds
+// it. It reads no table.
+func (r *Runtime) ProcessExists(pid int) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.ContainsFunc(r.containers, func(c watch.Container) bool { return c.Runs() && c.Pid == pid })
+}
+
 // SetMountTable sets the live mount table of the init process of the
 // container id, which MountTable reports. It is kept across Start and Stop;
 // for an id that does not exist yet it is remembered and applies once it

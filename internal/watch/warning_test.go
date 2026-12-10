@@ -165,6 +165,34 @@ func TestTwoConfigsWithoutSelectorAreWarnedOfOnce(t *testing.T) {
 	}})
 }
 
+// A warning carries the time of the arm it was given for, both as
+// Config.Warned gets it and as Warnings returns it.
+func TestWarningCarriesTheArmTimeItWasWarnedFor(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rt := &watchtest.Runtime{}
+	rt.SetLabels("own", configLabels("/home/u/app", appConfig))
+	rt.SetLabels("other", configLabels("/home/u/app", otherConfig))
+	w, _, rec, _ := startWarnWatcher(ctx, testConfig, rt)
+	rt.Start("own")
+	rt.Start("other")
+	eventually(t, func() bool { return len(rec.snapshot()) > 0 }, "Config.Warned was not called")
+
+	rec.mu.Lock()
+	armedAt, warned := rec.armedAt[0], rec.warnings[0]
+	rec.mu.Unlock()
+	if armedAt.IsZero() {
+		t.Fatal("Config.Warned got a zero arm time")
+	}
+	if !warned.ArmedAt.Equal(armedAt) {
+		t.Fatalf("Config.Warned warning ArmedAt = %v; want the arm time %v", warned.ArmedAt, armedAt)
+	}
+	got := w.Warnings()
+	if len(got) != 1 || !got[0].ArmedAt.Equal(armedAt) {
+		t.Fatalf("Warnings = %+v; want one with ArmedAt %v", got, armedAt)
+	}
+}
+
 // A container without the devcontainer.config_file label belongs to a
 // config other than a labelled container's.
 func TestUnlabelledAndLabelledConfigsAreWarnedOf(t *testing.T) {

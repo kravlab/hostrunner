@@ -1111,25 +1111,54 @@ func wireDiagnostics(wc *watch.Config) (opts []daemon.Option, bind func(*daemon.
 		}
 		return warnings
 	}
-	identify := func(conn net.Conn) (string, error) { return identifyRequester(conn, b.watcher) }
+	identify := func(ctx context.Context, conn net.Conn) (string, error) {
+		return identifyRequester(ctx, conn, b.watcher)
+	}
 	return []daemon.Option{daemon.WithWarnings(current), daemon.WithRequester(identify)}, b.bind
 }
 
 // identifyRequester returns the ID of the armed container of watcher that
 // the peer of conn, a connection to the container's socket, runs in: the
 // one whose init process shares the peer's mount namespace (see
-// armedContainerOf). It fails when it cannot read the peer's pid, the
-// latest arm has not attached, or no armed container matches.
-func identifyRequester(conn net.Conn, watcher *watch.Watcher) (string, error) {
+// identifyPeer), looked for under ctx, the request's. It fails when it
+// cannot read the peer's pid, the latest arm has not attached, or no armed
+// container matches.
+func identifyRequester(ctx context.Context, conn net.Conn, watcher *watch.Watcher) (string, error) {
 	_, pid, err := transport.PeerCred(conn)
 	if err != nil {
 		return "", err
 	}
-	armed, err := watcher.Armed()
+	return identifyPeer(ctx, pid, watcher.Armed, watcher.ArmedWithCurrentProcesses, mountns.Same)
+}
+
+// identifyPeer returns the ID of the armed container whose init process
+// shares the mount namespace of process pid (see armedContainerOf), as
+// armed, the containers as last recorded, tell, else as current tells: a
+// container restarted since the last inspection has a new init process the
+// recorded one does not name, and current inspects such a container again,
+// reading no mount table (see watch.Watcher.ArmedWithCurrentProcesses). It
+// calls current only when armed has no match, once, under ctx, and returns
+// the error of armed, or of current wrapped, at once, such as
+// watch.ErrNotAttached before the latest arm has attached.
+func identifyPeer(
+	ctx context.Context,
+	pid int,
+	armed func() ([]watch.Container, error),
+	current func(context.Context) ([]watch.Container, error),
+	same func(a, b int) (bool, error),
+) (string, error) {
+	recorded, err := armed()
 	if err != nil {
 		return "", err
 	}
-	return armedContainerOf(pid, armed, mountns.Same)
+	if id, err := armedContainerOf(pid, recorded, same); err == nil {
+		return id, nil
+	}
+	inspected, err := current(ctx)
+	if err != nil {
+		return "", fmt.Errorf("inspecting the armed containers again: %w", err)
+	}
+	return armedContainerOf(pid, inspected, same)
 }
 
 // watchBinding holds the Server and the watcher of a `serve --watch` for
@@ -1149,9 +1178,22 @@ func (b *watchBinding) bind(srv *daemon.Server, watcher *watch.Watcher) {
 }
 
 // daemonWarning is w, a warning of the watcher, as the daemon takes it:
-// its text, and whether it is the several-configs warning.
+// its text, its kind and the time of the arm it is for.
 func daemonWarning(w watch.Warning) daemon.Warning {
-	return daemon.Warning{Text: w.Text(), SeveralConfigs: w.Kind == watch.WarningSeveralConfigs}
+	return daemon.Warning{Text: w.Text(), Kind: daemonWarningKind(w.Kind), ArmedAt: w.ArmedAt}
+}
+
+// daemonWarningKind is kind, a kind of warning of the watcher, as the
+// daemon takes it; a kind the daemon does not know is daemon.WarningUnknown.
+func daemonWarningKind(kind watch.WarningKind) daemon.WarningKind {
+	switch kind {
+	case watch.WarningSeveralConfigs:
+		return daemon.WarningSeveralConfigs
+	case watch.WarningPicksNothing:
+		return daemon.WarningPicksNothing
+	default:
+		return daemon.WarningUnknown
+	}
 }
 
 // armedContainerOf returns the ID of the first of armed whose init process

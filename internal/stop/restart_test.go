@@ -333,6 +333,8 @@ func (r fakeRuntime) MountTable(context.Context, int) ([]watch.MountPoint, error
 	return nil, nil
 }
 
+func (r fakeRuntime) ProcessExists(int) bool { return false }
+
 const validRules = "rules:\n  - command: echo\n    args: any\n"
 
 // rereading makes a current daemon one that rereads its rules file by

@@ -53,7 +53,7 @@ func startWarningDaemon(t *testing.T, held *heldWarnings) harness {
 func TestWarningIsSentAsASessionStartsServing(t *testing.T) {
 	var held heldWarnings
 	h := startWarningDaemon(t, &held)
-	warning := daemon.Warning{Text: severalConfigsText, SeveralConfigs: true}
+	warning := daemon.Warning{Text: severalConfigsText, Kind: daemon.WarningSeveralConfigs}
 	conn := helloThenServe(t, h, func() {
 		held.set(warning)
 		h.srv.Warned(warning)
@@ -75,7 +75,7 @@ func TestWarningIsSentAsASessionStartsServing(t *testing.T) {
 func TestWarningIsNotSentTwiceOrToAnOlderSession(t *testing.T) {
 	var held heldWarnings
 	h := startWarningDaemon(t, &held)
-	warning := daemon.Warning{Text: severalConfigsText, SeveralConfigs: true}
+	warning := daemon.Warning{Text: severalConfigsText, Kind: daemon.WarningSeveralConfigs}
 	older := helloThenServe(t, h, func() { held.set(warning) }, protocol.Serve{Notices: true, Runs: true})
 	assertNoFrameBeforeStandingList(t, older)
 	told := helloThenServe(t, h, func() {}, protocol.Serve{TakeOver: true, Warnings: true})
@@ -108,7 +108,7 @@ func TestSessionReadsTheDaemonsWarnings(t *testing.T) {
 	var held heldWarnings
 	h := startWarningDaemon(t, &held)
 	s := h.startSession(t)
-	warning := daemon.Warning{Text: picksNothingText}
+	warning := daemon.Warning{Text: picksNothingText, Kind: daemon.WarningPicksNothing}
 	held.set(warning)
 	h.srv.Warned(warning)
 	s.waitFor(t, picksNothingText+"\n")
@@ -118,7 +118,7 @@ func TestSessionReadsTheDaemonsWarnings(t *testing.T) {
 // then, as its hello carried them, before it waits for requests.
 func TestWarningsThatHoldAreShownAsTheSessionStarts(t *testing.T) {
 	var held heldWarnings
-	held.set(daemon.Warning{Text: severalConfigsText, SeveralConfigs: true}, daemon.Warning{Text: picksNothingText})
+	held.set(daemon.Warning{Text: severalConfigsText, Kind: daemon.WarningSeveralConfigs}, daemon.Warning{Text: picksNothingText, Kind: daemon.WarningPicksNothing})
 	h := startWarningDaemon(t, &held)
 	s := h.startSession(t)
 	if out, want := s.out.String(), severalConfigsText+"\n"+picksNothingText+"\nwaiting for requests"; !strings.Contains(out, want) {

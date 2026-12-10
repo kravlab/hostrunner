@@ -21,19 +21,20 @@ import (
 // container paths only, and the failing container by its name or ID,
 // never by its config file. Those of a failed check end with mountOffForm.
 // A form that names the failing container takes it first, as
-// mountFailureKey.subject words it.
+// mountFailureKey.subject words it, "the container" when the failure
+// names none.
 const (
 	mountPendingMessage         = "the mount check has not run yet: the daemon has not attached to the container; retry"
 	mountUnreadableMessageForm  = "the daemon cannot read the mounts of %s to check them: every command is refused"
-	mountUncheckableMessage     = "the daemon cannot check the container's mounts: every command is refused"
 	mountUncheckableMessageForm = "the daemon cannot check the mounts of %s: every command is refused"
 	mountWritableMessageForm    = "%s can write %s, so it could change the daemon's configuration: every command is refused until it is mounted read-only"
 	// Of a failed mount requirement: the container, the container path,
 	// then the rule.
 	mountNotMountedMessageForm  = "%s does not have %s as a mount point of its own, which rule %q requires: the command is refused until it is mounted"
 	mountNotReadOnlyMessageForm = "%s can write %s, which rule %q requires to be read-only: the command is refused until it is mounted read-only"
-	// Of any other failure of the requirements stage: the rule.
-	mountRequirementUncheckableMessageForm = "the daemon cannot check the mounts rule %q requires: the command is refused"
+	// Of any other failure of the requirements stage: the container, then
+	// the rule.
+	mountRequirementUncheckableMessageForm = "the daemon cannot check the mounts of %s that rule %q requires: the command is refused"
 )
 
 // mountOffForm ends the refusals of a failed mount check with how a human
@@ -45,7 +46,7 @@ const mountOffForm = "; a human on the host can turn the mount check off: %s"
 // mountSeveralConfigsNote comes right before mountOffForm in the refusals
 // of a failed mount check while the warning that the armed containers
 // belong to more than one devcontainer config holds
-// (Warning.SeveralConfigs): the failing container may be one the daemon
+// (WarningSeveralConfigs): the failing container may be one the daemon
 // should not serve, and `hostrunner up` can select one config.
 const mountSeveralConfigsNote = "; another devcontainer config's container is armed: --config-file or --devcontainer-id on hostrunner up selects one config"
 
@@ -236,15 +237,16 @@ const (
 	mountNotReadOnly mountFailureKind = "not read-only" // a container can write a path required read-only (mountcheck.ReadOnlyRequirementError)
 	mountUncheckable mountFailureKind = "uncheckable"   // any other failure of the protected-path stage
 	// mountRequirementUncheckable is any other failure of the requirements
-	// stage (see MountCheck), e.g. a *mountcheck.UnresolvableError for a
-	// required path.
+	// stage (see MountCheck): a container's mounts that cannot be read or
+	// resolved, which names the container, or e.g. a
+	// *mountcheck.UnresolvableError for a required path, which names none.
 	mountRequirementUncheckable mountFailureKind = "requirement uncheckable"
 )
 
 // mountFailureMessages build the message of the refusal of each kind of
 // failed mount check from its key and subject, which words the failing
-// container (see mountFailureKey.subject); a message that names no
-// container does not call subject (see failureRefusal).
+// container (see mountFailureKey.subject); a message that may name none,
+// as mountUncheckable, takes "the container" from it.
 var mountFailureMessages = map[mountFailureKind]func(key mountFailureKey, subject func() string) string{
 	mountWritable: func(key mountFailureKey, subject func() string) string {
 		return fmt.Sprintf(mountWritableMessageForm, subject(), key.containerPath)
@@ -252,10 +254,7 @@ var mountFailureMessages = map[mountFailureKind]func(key mountFailureKey, subjec
 	mountUnreadable: func(_ mountFailureKey, subject func() string) string {
 		return fmt.Sprintf(mountUnreadableMessageForm, subject())
 	},
-	mountUncheckable: func(key mountFailureKey, subject func() string) string {
-		if key.container == "" {
-			return mountUncheckableMessage
-		}
+	mountUncheckable: func(_ mountFailureKey, subject func() string) string {
 		return fmt.Sprintf(mountUncheckableMessageForm, subject())
 	},
 	mountNotMounted: func(key mountFailureKey, subject func() string) string {
@@ -264,8 +263,8 @@ var mountFailureMessages = map[mountFailureKind]func(key mountFailureKey, subjec
 	mountNotReadOnly: func(key mountFailureKey, subject func() string) string {
 		return fmt.Sprintf(mountNotReadOnlyMessageForm, subject(), key.containerPath, key.rule)
 	},
-	mountRequirementUncheckable: func(key mountFailureKey, _ func() string) string {
-		return fmt.Sprintf(mountRequirementUncheckableMessageForm, key.rule)
+	mountRequirementUncheckable: func(key mountFailureKey, subject func() string) string {
+		return fmt.Sprintf(mountRequirementUncheckableMessageForm, subject(), key.rule)
 	},
 }
 
@@ -296,9 +295,14 @@ type mountFailureKey struct {
 // subject words the failing container of k as a refusal to a request from
 // who names it (see mountFailureMessages): "another container (…)" when
 // who is identified as a different armed container, "the container …"
-// otherwise, by its name, quoted, or by its ID when it has none. It
-// identifies who (see requester.container).
+// otherwise, by its name, quoted, or by its ID when it has none. For a key
+// that names no container it is "the container", whatever who identifies:
+// there is no container to compare it with. It identifies who (see
+// requester.container) only for a key that names one.
 func (k mountFailureKey) subject(who requester) string {
+	if k.container == "" {
+		return "the container"
+	}
 	ref := k.container
 	if k.name != "" {
 		ref = strconv.Quote(k.name)
@@ -342,6 +346,14 @@ func failureKey(failure error, stage mountStage, rule string) mountFailureKey {
 				containerPath: r.ContainerPath,
 				rule:          rule,
 			}
+		}
+		// A container's unreadable mounts or unresolvable mount source names
+		// the container; a required path that cannot be resolved names none.
+		if u, ok := errors.AsType[*mountcheck.UnreadableError](failure); ok {
+			return mountFailureKey{stage: stageRequirements, kind: mountRequirementUncheckable, container: u.Container, name: u.Name, rule: rule}
+		}
+		if u, ok := errors.AsType[*mountcheck.UnresolvableError](failure); ok {
+			return mountFailureKey{stage: stageRequirements, kind: mountRequirementUncheckable, container: u.Container, name: u.Name, rule: rule}
 		}
 		return mountFailureKey{stage: stageRequirements, kind: mountRequirementUncheckable, rule: rule}
 	}
@@ -430,11 +442,13 @@ func WithMountCheck(offHint string, check MountCheck) Option {
 // request to the container's socket, comes from, or an error when it
 // cannot tell, a peer that is no armed container's included. The daemon
 // calls it only when it words such a refusal, at most once per request,
-// from the request's goroutine; it takes an error, or an empty ID, for a
+// from the request's goroutine, with ctx, the request's context, which
+// ends with the request and with the daemon; identify may query the
+// container runtime under it. It takes an error, or an empty ID, for a
 // request not identified, worded as from the failing container. Whether a
 // request is refused never depends on it. Without it, no request is
 // identified.
-func WithRequester(identify func(conn net.Conn) (containerID string, err error)) Option {
+func WithRequester(identify func(ctx context.Context, conn net.Conn) (containerID string, err error)) Option {
 	return func(s *Server) { s.identify = identify }
 }
 
@@ -453,16 +467,16 @@ func (r requester) container() (containerID string, ok bool) {
 	return r()
 }
 
-// requesterOf returns the requester of a request on conn: nil without
-// WithRequester, otherwise one that calls its identify function on its
-// first call only, and remembers the answer.
-func (s *Server) requesterOf(conn net.Conn) requester {
+// requesterOf returns the requester of a request on conn, whose context is
+// ctx: nil without WithRequester, otherwise one that calls its identify
+// function with ctx on its first call only, and remembers the answer.
+func (s *Server) requesterOf(ctx context.Context, conn net.Conn) requester {
 	if s.identify == nil {
 		return nil
 	}
 	identify := s.identify
 	return sync.OnceValues(func() (string, bool) {
-		id, err := identify(conn)
+		id, err := identify(ctx, conn)
 		return id, err == nil && id != ""
 	})
 }
@@ -707,7 +721,7 @@ func (m *mountState) severalConfigs() bool {
 	if m.warnings == nil {
 		return false
 	}
-	return slices.ContainsFunc(m.warnings(), func(w Warning) bool { return w.SeveralConfigs })
+	return slices.ContainsFunc(m.warnings(), func(w Warning) bool { return w.Kind == WarningSeveralConfigs })
 }
 
 // recheck ends request id, r, just enqueued from who, for the failed

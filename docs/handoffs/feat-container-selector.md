@@ -338,3 +338,78 @@ Checks of the fixes:
 `code-review`, `review-feedback`, `code-quality`, `investigation`,
 `golang-testing`, `golang-concurrency`, `golang-error-handling`,
 `golang-naming`.
+
+## Review of #202 (code-review, Standards and Spec axes)
+
+Fixed point `b1a8186`, reviewed commit `dc11826`. Fix decision: "Fix
+all confirmed findings". Plan: `docs/plans/container-selector-review-fixes.md`.
+
+Confirmed and fixed:
+- S2: `lastFrameType` is kept by hand. Guard test
+  `TestLastFrameTypeIsTheLastFrameDeclared` parses `protocol.go` and
+  checks that it is the last `Frame*` constant declared.
+- S3 and P5b: `daemon.Warning` carried `SeveralConfigs bool`, and a
+  warning could reach a session twice in the race between its hello and
+  the start of its serving. A warning now carries a `WarningKind` (zero
+  value unknown) and the `ArmedAt` of its arm (set by the watcher); it
+  is identified by arm and kind, not by its text. Each session records
+  the warnings it was told of under `warnMu` (hello, start of serving,
+  `Warned`), so no warning reaches a session twice, while the same text
+  of a later arm still does. Fixed in the daemon, not by dropping
+  repeated texts in the client as first proposed.
+- S5: one uncheckable message form; a failure without a container is
+  worded "the container", never "another".
+- P3: in the requirements stage an `UnreadableError` or
+  `UnresolvableError` of a container names it, "another container (…)"
+  included.
+- P6: a restarted container was not identified until the next poll.
+  `identifyRequester` gets the request's context, compares with
+  `Watcher.Armed` first and, without a match, with
+  `Watcher.ArmedWithCurrentProcesses`, which re-inspects only the armed
+  containers whose init process is gone (recorded running without a pid,
+  or `Runtime.ProcessExists` false) and reads no mount table. On the
+  user's answers: a light re-inspection, not `Watcher.Live` (which reads
+  every mount table); the liveness check as `ProcessExists` on
+  `watch.Runtime`.
+- P7: tests of `identifyRequester` over a real unix socket (the test
+  process as an armed container; before the attach; a process that does
+  not exist) and of `mountState.recheck` with a requester (`the
+  container` / `another container` wording, a passed check).
+- P1, P2, P4: the three decisions of `docs/specs/container-selector.md`
+  (`## Diagnostics`) recorded in a comment on #202.
+
+Rejected as erroneous, not fixed:
+- S1: the handoff and plan files are required by the workflow, not
+  speculative generality.
+- S4: `tell` takes three arguments, each predicate reads its own field.
+- S6: `ctx, who, rrs` travel together only into `requestRefusal`.
+- S7, S8: no defect named; `DevcontainerIDOf` has an outside caller.
+- P5a: a new frame for the warning notice follows the protocol's one
+  frame per notice, as `Serve.MountCheck` does.
+
+Risks and what to check:
+- A recorded pid reused by another live process counts as alive, so
+  that container is not re-inspected and the request may not be
+  identified (no "another"); recorded in the spec.
+- `ProcessExists` widens `watch.Runtime`: every runtime implements it.
+
+Found on the way: `TestRereadKeepsTheOldRulesOfAnEditNotAllowed`
+(`internal/client`) is flaky, as `writeRules` truncates before it
+writes; filed as #204, not fixed here.
+
+Process notes: a subagent was first briefed for P6 with a design wider
+than the user's answer (a re-inspection of all armed containers); it
+was stopped on the user's confirmation and its stub replaced. The
+`ProcessExists` interface choice was made by a subagent and accepted by
+the user afterwards. RED of three tests added by a subagent was shown
+afterwards by a temporary mutation.
+
+Checks of the fixes:
+- `gofmt -l cmd internal`: clean; `go vet -tags e2e` and `go test
+  -count=1` of cmd/hostrunner, client, daemon, launch, mountcheck,
+  protocol, stop, watch, watchtest (the changed packages and those whose
+  tests import daemon, watch or watchtest): ok, outside the sandbox for
+  the unix sockets; `go build ./...`: ok.
+- Left out: e2e (needs a real devcontainer runtime), Markdown lint (none
+  configured), `bats scripts/` (no script changed), the other packages
+  (no changed input).

@@ -51,9 +51,13 @@ type WarnedContainer struct {
 }
 
 // Warning is something about an arm's containers the watcher warns of,
-// once per arm (see Config.Warned and Watcher.Warnings).
+// once per arm (see Config.Warned and Watcher.Warnings). ArmedAt is the
+// time of the arm it is for, which the watcher sets as it records the
+// warning: with Kind it identifies the warning, since no kind is warned of
+// twice in an arm.
 type Warning struct {
 	Kind       WarningKind
+	ArmedAt    time.Time
 	Containers []WarnedContainer
 }
 
@@ -79,8 +83,9 @@ func (w Warning) Text() string {
 	}
 }
 
-// Warnings returns copies of the warnings of the latest arm, in the order
-// they came; nil from an arm until its first warning. A warning for an arm
+// Warnings returns copies of the warnings of the latest arm, each with the
+// ArmedAt of that arm, in the order they came; nil from an arm until its
+// first warning. A warning for an arm
 // before the latest, from a poll in flight during an arm, is not among
 // them. It is safe for concurrent use with Run.
 func (w *Watcher) Warnings() []Warning {
@@ -173,9 +178,11 @@ func severalConfigs(armed []tracked) bool {
 	return false
 }
 
-// warn logs warning, of the arm at armedAt, records it for Warnings unless
-// a later arm came meanwhile, and calls Config.Warned with it.
+// warn logs warning, of the arm at armedAt, which it sets as warning's
+// ArmedAt, records it for Warnings unless a later arm came meanwhile, and
+// calls Config.Warned with it.
 func (w *Watcher) warn(armedAt time.Time, warning Warning) {
+	warning.ArmedAt = armedAt
 	w.log.Warn(warning.Text(), "workspace", w.cfg.Workspace)
 	w.addWarning(armedAt, warning)
 	// Outside w.mu: the callback must not hold up Arm, Live or Warnings.

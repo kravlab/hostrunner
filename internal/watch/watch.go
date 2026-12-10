@@ -39,8 +39,8 @@ var (
 	ErrRuntimeUnavailable = errors.New("no container runtime answered within the startup timeout")
 )
 
-// ErrNotAttached is why Live and Armed have no armed containers: the watcher
-// has not attached since the last arm.
+// ErrNotAttached is why Live, Armed and ArmedWithCurrentProcesses have no
+// armed containers: the watcher has not attached since the last arm.
 var ErrNotAttached = errors.New("not attached to the armed container since the last arm")
 
 // Container is what a runtime reports about one container it lists.
@@ -141,6 +141,10 @@ type Runtime interface {
 	// the same point. The error wraps ErrProcessGone when the process does
 	// not exist (any more).
 	MountTable(ctx context.Context, pid int) ([]MountPoint, error)
+	// ProcessExists reports whether the process pid exists on the host,
+	// without reading its mount table: false only for a process that is
+	// gone, as ErrProcessGone says of MountTable.
+	ProcessExists(pid int) bool
 }
 
 // Config tunes a Watcher.
@@ -186,9 +190,9 @@ type Config struct {
 	// or a join leaves armed containers of more than one devcontainer
 	// config; the WarningPicksNothing when it is not, Grace has passed
 	// since the arm while waiting, it picks none of the containers a poll
-	// reported and the workspace has containers. Run calls it after
-	// logging the warning, outside the watcher's lock; as for Attached, a
-	// call may come after a later arm.
+	// reported and the workspace has containers. w.ArmedAt is armedAt. Run
+	// calls it after logging the warning, outside the watcher's lock; as
+	// for Attached, a call may come after a later arm.
 	Warned func(armedAt time.Time, w Warning)
 }
 
@@ -470,6 +474,53 @@ func (w *Watcher) Armed() ([]Container, error) {
 		return nil, ErrNotAttached
 	}
 	return containersOf(copyTracked(w.latest.armed)), nil
+}
+
+// ArmedWithCurrentProcesses returns copies of the armed containers of the
+// latest attach, as Armed does, but those whose process is gone are taken
+// as their runtime reports them now, so that a caller can tell a container
+// that restarted since its last inspection by its new init process. A
+// container's process is gone if it is recorded Running without a process ID
+// (restarting) or its recorded process no longer exists (see
+// Runtime.ProcessExists); one that is recorded as not running, or whose
+// process exists, keeps its recorded data and costs no query. If none is
+// gone, no runtime is queried; else every runtime is inspected once, within
+// QueryTimeout each, and a container no runtime reports any more keeps its
+// recorded data too. If none answers, it returns why. It never reads a mount
+// table and records nothing: Armed and Live see the fresh data once Run's
+// next poll takes it. Before the latest arm has attached it returns
+// ErrNotAttached. It holds no lock across a query and is safe for
+// concurrent use with Run, Live and Armed.
+func (w *Watcher) ArmedWithCurrentProcesses(ctx context.Context) ([]Container, error) {
+	w.mu.Lock()
+	latest := w.latest
+	var armed []tracked
+	if latest != nil {
+		armed = copyTracked(latest.armed)
+	}
+	w.mu.Unlock()
+	if latest == nil {
+		return nil, ErrNotAttached
+	}
+	var gone []int
+	for i, t := range armed {
+		if t.Running && (t.Pid <= 0 || !t.rt.ProcessExists(t.Pid)) {
+			gone = append(gone, i)
+		}
+	}
+	if len(gone) == 0 {
+		return containersOf(armed), nil
+	}
+	inspected := merge(time.Now(), w.pollRuntimes(ctx))
+	if !inspected.answered {
+		return nil, inspected.err
+	}
+	for _, i := range gone {
+		if j := inspected.index(armed[i].ID); j >= 0 {
+			armed[i] = inspected.tracked(j)
+		}
+	}
+	return containersOf(armed), nil
 }
 
 // takePoll makes the reports in inspected, a poll for the arm at armedAt
