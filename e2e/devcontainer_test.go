@@ -933,7 +933,7 @@ func testWritableMount(t *testing.T, e env) {
 	e.allowAfterRefusedUp(t)
 	container := e.up(t)
 
-	want := "the container can write " + e.containerPath(".devcontainer") + ","
+	want := `the container "` + e.containerName(t, container) + `" can write ` + e.containerPath(".devcontainer") + ","
 	// --ask is refused by the same mount gate, before the daemon looks for an
 	// approval session.
 	for _, args := range [][]string{{"pwd"}, {"--dry-run", "pwd"}, {"--ask", "pwd"}} {
@@ -1003,9 +1003,9 @@ func testGitMounts(t *testing.T, e env) {
 func testWithoutGitMounts(t *testing.T, e env) {
 	t.Cleanup(func() { e.cleanUp(t) })
 	e.allowAfterRefusedUp(t)
-	e.up(t)
+	container := e.up(t)
 
-	want := "the container does not have " + e.containerPath(".git") + " as a mount point of its own"
+	want := `the container "` + e.containerName(t, container) + `" does not have ` + e.containerPath(".git") + " as a mount point of its own"
 	e.expectMountRefused(t, want, "git", "status")
 	e.expectHostrunWorks(t)
 }
