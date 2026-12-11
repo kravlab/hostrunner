@@ -25,7 +25,7 @@ import (
 // hangingRuntime never answers until its context ends.
 type hangingRuntime struct{}
 
-func (hangingRuntime) Containers(ctx context.Context, _ string) ([]watch.Container, error) {
+func (hangingRuntime) Containers(ctx context.Context, _ selector.LabelFilter) ([]watch.Container, error) {
 	<-ctx.Done()
 	return nil, ctx.Err()
 }
@@ -36,6 +36,10 @@ func (hangingRuntime) MountTable(ctx context.Context, _ int) ([]watch.MountPoint
 }
 
 func (hangingRuntime) ProcessExists(int) bool { return false }
+
+// appFilter is the label filter of the containers of the workspace
+// /home/u/app.
+var appFilter = selector.LabelFilter{Name: selector.LocalFolderLabel, Value: "/home/u/app"}
 
 var testConfig = watch.Config{
 	Workspace:      "/home/u/app",
@@ -629,7 +633,7 @@ exit $status
 
 func TestCLIRuntimeListsWorkspaceContainersInEveryState(t *testing.T) {
 	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "")}
-	got, err := rt.Containers(context.Background(), "devcontainer.local_folder=/home/u/app")
+	got, err := rt.Containers(context.Background(), appFilter)
 	want := []watch.Container{
 		{ID: "a", Running: true, StartedAt: time.Date(2026, 10, 9, 10, 0, 0, 123456789, time.UTC)},
 		{ID: "b", Running: false, StartedAt: time.Date(2026, 10, 9, 10, 0, 5, 500000000, time.UTC)},
@@ -640,10 +644,13 @@ func TestCLIRuntimeListsWorkspaceContainersInEveryState(t *testing.T) {
 }
 
 // The listing takes the container selector's filter as its one label
-// filter, a bare label name as well as `name=value`.
+// filter, one with any value as well as one with a value.
 func TestCLIRuntimeListsWithTheOneLabelFilterGiven(t *testing.T) {
-	for _, filter := range []string{"devcontainer.local_folder=/home/u/my app", "devcontainer.config_file"} {
-		t.Run(filter, func(t *testing.T) {
+	for _, filter := range []selector.LabelFilter{
+		{Name: selector.LocalFolderLabel, Value: "/home/u/my app"},
+		{Name: selector.ConfigFileLabel, AnyValue: true},
+	} {
+		t.Run(filter.String(), func(t *testing.T) {
 			dir := t.TempDir()
 			path, argsFile := filepath.Join(dir, "fakert"), filepath.Join(dir, "args")
 			script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + argsFile + "'\n"
@@ -658,7 +665,7 @@ func TestCLIRuntimeListsWithTheOneLabelFilterGiven(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := strings.Split(strings.TrimSuffix(string(recorded), "\n"), "\n")
-			want := []string{"ps", "-aq", "--filter", "label=" + filter}
+			want := []string{"ps", "-aq", "--filter", "label=" + filter.String()}
 			if !slices.Equal(got, want) {
 				t.Fatalf("listed with %q; want %q", got, want)
 			}
@@ -668,7 +675,7 @@ func TestCLIRuntimeListsWithTheOneLabelFilterGiven(t *testing.T) {
 
 func TestCLIRuntimeReportsTheInitProcessOfEachContainer(t *testing.T) {
 	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "")}
-	got, err := rt.Containers(context.Background(), "devcontainer.local_folder=/home/u/app")
+	got, err := rt.Containers(context.Background(), appFilter)
 	if err != nil || len(got) != 2 {
 		t.Fatalf("got %v, %v; want two containers, nil", got, err)
 	}
@@ -680,7 +687,7 @@ func TestCLIRuntimeReportsTheInitProcessOfEachContainer(t *testing.T) {
 // Labels hold any string, spaces and '=' included.
 func TestCLIRuntimeReportsLabels(t *testing.T) {
 	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "")}
-	got, err := rt.Containers(context.Background(), "devcontainer.local_folder=/home/u/app")
+	got, err := rt.Containers(context.Background(), appFilter)
 	if err != nil || len(got) != 2 {
 		t.Fatalf("got %v, %v; want two containers, nil", got, err)
 	}
@@ -698,7 +705,7 @@ func TestCLIRuntimeReportsLabels(t *testing.T) {
 // without the slash.
 func TestCLIRuntimeReportsNames(t *testing.T) {
 	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "")}
-	got, err := rt.Containers(context.Background(), "devcontainer.local_folder=/home/u/app")
+	got, err := rt.Containers(context.Background(), appFilter)
 	if err != nil || len(got) != 2 {
 		t.Fatalf("got %v, %v; want two containers, nil", got, err)
 	}
@@ -720,7 +727,7 @@ esac
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	got, err := (watch.CLI{Binary: path}).Containers(context.Background(), "devcontainer.config_file")
+	got, err := (watch.CLI{Binary: path}).Containers(context.Background(), selector.LabelFilter{Name: selector.ConfigFileLabel, AnyValue: true})
 	if err != nil || len(got) != 1 || got[0].ID != "a" || len(got[0].Labels) != 0 {
 		t.Fatalf("got %+v, %v; want a without labels, nil", got, err)
 	}
@@ -728,7 +735,7 @@ esac
 
 func TestCLIRuntimeReportsMounts(t *testing.T) {
 	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "")}
-	got, err := rt.Containers(context.Background(), "devcontainer.local_folder=/home/u/app")
+	got, err := rt.Containers(context.Background(), appFilter)
 	if err != nil || len(got) != 2 {
 		t.Fatalf("got %v, %v; want two containers, nil", got, err)
 	}
@@ -749,7 +756,7 @@ func TestCLIRuntimeReportsMounts(t *testing.T) {
 
 func TestCLIRuntimeReportsUnparsableMountsPerContainer(t *testing.T) {
 	rt := watch.CLI{Binary: fakeCLIMounts(t, "/home/u/app", "", mountsOfA, `"not a list"`)}
-	got, err := rt.Containers(context.Background(), "devcontainer.local_folder=/home/u/app")
+	got, err := rt.Containers(context.Background(), appFilter)
 	if err != nil || len(got) != 2 {
 		t.Fatalf("got %v, %v; want two containers, nil", got, err)
 	}
@@ -776,7 +783,7 @@ esac
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	got, err := (watch.CLI{Binary: path}).Containers(context.Background(), "devcontainer.local_folder=/home/u/app")
+	got, err := (watch.CLI{Binary: path}).Containers(context.Background(), appFilter)
 	if err != nil || len(got) != 1 || got[0].MountsErr == nil || !got[0].Running {
 		t.Fatalf("got %+v, %v; want container a with a MountsErr, nil", got, err)
 	}
@@ -793,14 +800,14 @@ esac
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := (watch.CLI{Binary: path}).Containers(context.Background(), "devcontainer.local_folder=/home/u/app"); err == nil {
+	if got, err := (watch.CLI{Binary: path}).Containers(context.Background(), appFilter); err == nil {
 		t.Fatalf("got %v, nil; want an error for the unparsable pid", got)
 	}
 }
 
 func TestCLIRuntimeSkipsInspectionWithoutContainers(t *testing.T) {
 	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "")}
-	got, err := rt.Containers(context.Background(), "devcontainer.local_folder=/home/u/other")
+	got, err := rt.Containers(context.Background(), selector.LabelFilter{Name: selector.LocalFolderLabel, Value: "/home/u/other"})
 	if err != nil || len(got) != 0 {
 		t.Fatalf("other workspace: got %v, %v; want none, nil", got, err)
 	}
@@ -808,7 +815,7 @@ func TestCLIRuntimeSkipsInspectionWithoutContainers(t *testing.T) {
 
 func TestCLIRuntimeTreatsContainerGoneBeforeInspectionAsAbsent(t *testing.T) {
 	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "Error: No such container: b")}
-	got, err := rt.Containers(context.Background(), "devcontainer.local_folder=/home/u/app")
+	got, err := rt.Containers(context.Background(), appFilter)
 	onlyA := len(got) == 1 && got[0].ID == "a"
 	if err != nil || !onlyA {
 		t.Fatalf("got %v, %v; want only a, nil", got, err)
@@ -817,7 +824,7 @@ func TestCLIRuntimeTreatsContainerGoneBeforeInspectionAsAbsent(t *testing.T) {
 
 func TestCLIRuntimeReportsOtherInspectionFailure(t *testing.T) {
 	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "Error: open /var/lib/containers/x: no such file or directory")}
-	if got, err := rt.Containers(context.Background(), "devcontainer.local_folder=/home/u/app"); err == nil {
+	if got, err := rt.Containers(context.Background(), appFilter); err == nil {
 		t.Fatalf("got %v, nil; want the runtime's error", got)
 	}
 }
@@ -832,7 +839,7 @@ func TestCLIRuntimeReportsAVolumeItCannotInspect(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			rt := watch.CLI{Binary: fakeCLIVolumes(t, "/home/u/app", "", mountsOfA, noMounts, tt.volume)}
-			got, err := rt.Containers(context.Background(), "devcontainer.local_folder=/home/u/app")
+			got, err := rt.Containers(context.Background(), appFilter)
 			if err != nil || len(got) != 2 || got[0].MountsErr != nil || len(got[0].Mounts) != 4 {
 				t.Fatalf("got %+v, %v; want a with its four mounts, nil", got, err)
 			}
@@ -852,7 +859,7 @@ func TestCLIRuntimeReportsAVolumeItCannotInspect(t *testing.T) {
 func TestCLIRuntimeReportsAVolumeMountWithoutAName(t *testing.T) {
 	mounts := `[{"Type":"volume","Source":"/var/lib/example/volumes/x/_data","Destination":"/x","RW":true}]`
 	rt := watch.CLI{Binary: fakeCLIVolumes(t, "/home/u/app", "", mounts, noMounts, `echo unexpected >&2; exit 2`)}
-	got, err := rt.Containers(context.Background(), "devcontainer.local_folder=/home/u/app")
+	got, err := rt.Containers(context.Background(), appFilter)
 	if err != nil || len(got) != 2 || len(got[0].Mounts) != 1 {
 		t.Fatalf("got %+v, %v; want a with its mount, nil", got, err)
 	}
@@ -881,7 +888,7 @@ func TestCLIRuntimeReportsFailingBinary(t *testing.T) {
 	if err := os.WriteFile(path, []byte("#!/bin/sh\necho 'daemon down' >&2\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := (watch.CLI{Binary: path}).Containers(context.Background(), "devcontainer.local_folder=/home/u/app"); err == nil {
+	if _, err := (watch.CLI{Binary: path}).Containers(context.Background(), appFilter); err == nil {
 		t.Fatal("expected an error from a failing runtime binary")
 	}
 }
@@ -897,7 +904,7 @@ type containersResult struct {
 func queryContainers(ctx context.Context, binary string) <-chan containersResult {
 	result := make(chan containersResult, 1)
 	go func() {
-		containers, err := (watch.CLI{Binary: binary}).Containers(ctx, "devcontainer.local_folder=/home/u/app")
+		containers, err := (watch.CLI{Binary: binary}).Containers(ctx, appFilter)
 		result <- containersResult{containers, err}
 	}()
 	return result
@@ -1458,7 +1465,7 @@ type sharedRuntime struct {
 	c  watch.Container
 }
 
-func (r *sharedRuntime) Containers(context.Context, string) ([]watch.Container, error) {
+func (r *sharedRuntime) Containers(context.Context, selector.LabelFilter) ([]watch.Container, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return []watch.Container{r.c}, nil
@@ -1667,9 +1674,9 @@ func (r *countingRuntime) MountTable(ctx context.Context, pid int) ([]watch.Moun
 	return r.Runtime.MountTable(ctx, pid)
 }
 
-func (r *countingRuntime) Containers(ctx context.Context, workspace string) ([]watch.Container, error) {
+func (r *countingRuntime) Containers(ctx context.Context, filter selector.LabelFilter) ([]watch.Container, error) {
 	r.calls.Add(1)
-	return r.Runtime.Containers(ctx, workspace)
+	return r.Runtime.Containers(ctx, filter)
 }
 
 // A restart gives the armed container a new process: Live finds the old
@@ -2160,13 +2167,13 @@ func (r *lateRuntime) Late() (entered <-chan struct{}, release func()) {
 	return h.entered, sync.OnceFunc(func() { close(h.released) })
 }
 
-func (r *lateRuntime) Containers(ctx context.Context, workspace string) ([]watch.Container, error) {
+func (r *lateRuntime) Containers(ctx context.Context, filter selector.LabelFilter) ([]watch.Container, error) {
 	r.calls.Add(1)
 	r.mu.Lock()
 	h := r.late
 	r.late = nil
 	r.mu.Unlock()
-	found, err := r.Runtime.Containers(ctx, workspace)
+	found, err := r.Runtime.Containers(ctx, filter)
 	if h != nil {
 		close(h.entered)
 		<-h.released

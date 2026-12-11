@@ -30,6 +30,7 @@ import (
 	"github.com/kravlab/hostrunner/internal/launch"
 	"github.com/kravlab/hostrunner/internal/protocol"
 	"github.com/kravlab/hostrunner/internal/rules"
+	"github.com/kravlab/hostrunner/internal/selector"
 	"github.com/kravlab/hostrunner/internal/settings"
 	"github.com/kravlab/hostrunner/internal/settings/settingstest"
 	"github.com/kravlab/hostrunner/internal/stop"
@@ -194,7 +195,7 @@ func TestWatcherConfigTakesTheWatchSettingsOfTheServeConfig(t *testing.T) {
 		got, want any
 	}{
 		{"Workspace", got.Workspace, "/w"},
-		{"Selector's filter", got.Selector.Filter(), "devcontainer.local_folder=/w"},
+		{"Selector's filter", got.Selector.Filter(), selector.LabelFilter{Name: selector.LocalFolderLabel, Value: "/w"}},
 		{"PollInterval", got.PollInterval, 2 * time.Second},
 		{"StoppedInspectionMaxAge", got.StoppedInspectionMaxAge, 7 * time.Second},
 		{"QueryTimeout", got.QueryTimeout, queryTimeout},
@@ -218,8 +219,8 @@ func TestWatcherConfigTakesTheContainerSelectorOfTheServeConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f := got.Selector.Filter(); f != "app=agent" {
-		t.Errorf("with an id label: filter %q, want %q", f, "app=agent")
+	if f, want := got.Selector.Filter(), (selector.LabelFilter{Name: "app", Value: "agent"}); f != want {
+		t.Errorf("with an id label: filter %+v, want %+v", f, want)
 	}
 
 	cfg = serveConfig{Settings: settings.Settings{ConfigFile: "/w/.devcontainer/a/devcontainer.json"}}

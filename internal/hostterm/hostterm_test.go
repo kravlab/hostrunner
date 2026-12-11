@@ -256,3 +256,22 @@ func TestWarnIgnoredRules(t *testing.T) {
 		})
 	}
 }
+
+// The warning names the ignored entry, shows an unsafe one quoted, and
+// says how the selector is changed.
+func TestWarnIgnoredSelector(t *testing.T) {
+	const tail = " is ignored: restart keeps the running daemon's container selector; restart's --id-label, --config-file or --devcontainer-id changes it\n"
+	for _, tt := range []struct{ name, entry, want string }{
+		{"a variable", "HOSTRUNNER_CONFIG_FILE", "hostrunner: warning: HOSTRUNNER_CONFIG_FILE" + tail},
+		{"a settings file key", "settings file /w/s.yaml: devcontainer_id", "hostrunner: warning: settings file /w/s.yaml: devcontainer_id" + tail},
+		{"an entry with an escape", "settings file /w/a\x1b[2J: id_label", `hostrunner: warning: "settings file /w/a\x1b[2J: id_label"` + tail},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			hostterm.WarnIgnoredSelector(&buf, tt.entry)
+			if buf.String() != tt.want {
+				t.Errorf("got %q, want %q", buf.String(), tt.want)
+			}
+		})
+	}
+}

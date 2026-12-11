@@ -116,7 +116,8 @@ Refused when the settings are resolved, by `up` and by the daemon when
 it loads them; the error names the source (flag, variable, settings
 file) of what it refuses:
 
-- an `id_label` entry with no `=` or with an empty name;
+- an `id_label` entry with no `=`, with an empty name, or that is not
+  valid UTF-8;
 - two values for one `id_label` name;
 - an `id_label` entry or `devcontainer_id` that is not a YAML string;
 - `devcontainer_id` that is not 52 characters of `0-9a-v`;
@@ -261,6 +262,11 @@ and the selector keys of every other source are dropped, `resolve`,
   hostrunner, which reports no settings. Decision: the selector is always
   the running daemon's, as #203 and ADR 0013 say, a missing key being
   unset as `OmittedWhenUnset` has it.
+- Restart warns of each selector value it ignores, once per run per
+  value (`settings.Resolved.IgnoredSelector`, `hostterm.WarnIgnoredSelector`):
+  `hostrunner: warning: <value> is ignored: restart keeps the running
+  daemon's container selector; restart's --id-label, --config-file or
+  --devcontainer-id changes it`. A key a restart flag sets is not listed.
 - The flags are allowed with `--all`: each replaces its key for every
   daemon restarted; a relative `--config-file` is read against each
   daemon's workspace. Decision: allowed rather than refused, though a

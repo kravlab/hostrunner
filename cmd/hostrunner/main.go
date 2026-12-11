@@ -106,7 +106,6 @@ import (
 	"github.com/kravlab/hostrunner/internal/instructions"
 	"github.com/kravlab/hostrunner/internal/launch"
 	"github.com/kravlab/hostrunner/internal/mountcheck"
-	"github.com/kravlab/hostrunner/internal/mountns"
 	"github.com/kravlab/hostrunner/internal/protocol"
 	"github.com/kravlab/hostrunner/internal/rules"
 	"github.com/kravlab/hostrunner/internal/rulesfile"
@@ -152,6 +151,8 @@ const (
 	updateTimeout = 5 * time.Minute  // `update`'s version lookup and downloads
 )
 
+// main runs hostrunner with the command-line arguments, prints an error to
+// stderr, and exits with the code the error selects.
 func main() {
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintf(os.Stderr, "hostrunner: %v\n", err)
@@ -165,8 +166,10 @@ type exitError struct {
 	err  error
 }
 
+// Error returns the message of the wrapped error.
 func (e *exitError) Error() string { return e.err.Error() }
 
+// Unwrap returns the wrapped error.
 func (e *exitError) Unwrap() error { return e.err }
 
 // exitCode is the code hostrunner exits with after run returned err: 0 for
@@ -1119,50 +1122,6 @@ func wireDiagnostics(wc *watch.Config) (opts []daemon.Option, bind func(*daemon.
 	return []daemon.Option{daemon.WithWarnings(current), daemon.WithRequester(identify)}, b.bind
 }
 
-// identifyRequester returns the ID of the armed container of watcher that
-// the peer of conn, a connection to the container's socket, runs in: the
-// one whose init process shares the peer's mount namespace (see
-// identifyPeer), looked for under ctx, the request's. It fails when it
-// cannot read the peer's pid, the latest arm has not attached, or no armed
-// container matches.
-func identifyRequester(ctx context.Context, conn net.Conn, watcher *watch.Watcher) (string, error) {
-	_, pid, err := transport.PeerCred(conn)
-	if err != nil {
-		return "", err
-	}
-	return identifyPeer(ctx, pid, watcher.Armed, watcher.ArmedWithCurrentProcesses, mountns.Same)
-}
-
-// identifyPeer returns the ID of the armed container whose init process
-// shares the mount namespace of process pid (see armedContainerOf), as
-// armed, the containers as last recorded, tell, else as current tells: a
-// container restarted since the last inspection has a new init process the
-// recorded one does not name, and current inspects such a container again,
-// reading no mount table (see watch.Watcher.ArmedWithCurrentProcesses). It
-// calls current only when armed has no match, once, under ctx, and returns
-// the error of armed, or of current wrapped, at once, such as
-// watch.ErrNotAttached before the latest arm has attached.
-func identifyPeer(
-	ctx context.Context,
-	pid int,
-	armed func() ([]watch.Container, error),
-	current func(context.Context) ([]watch.Container, error),
-	same func(a, b int) (bool, error),
-) (string, error) {
-	recorded, err := armed()
-	if err != nil {
-		return "", err
-	}
-	if id, err := armedContainerOf(pid, recorded, same); err == nil {
-		return id, nil
-	}
-	inspected, err := current(ctx)
-	if err != nil {
-		return "", fmt.Errorf("inspecting the armed containers again: %w", err)
-	}
-	return armedContainerOf(pid, inspected, same)
-}
-
 // watchBinding holds the Server and the watcher of a `serve --watch` for
 // the callbacks and options a wire function makes before either exists
 // (see wireMountCheck and wireDiagnostics); they reach both once bind has
@@ -1180,49 +1139,10 @@ func (b *watchBinding) bind(srv *daemon.Server, watcher *watch.Watcher) {
 }
 
 // daemonWarning is w, a warning of the watcher, as the daemon takes it:
-// its text, its kind and the time of the arm it is for.
+// its text, its kind (the watcher's, as the daemon uses it too) and the
+// time of the arm it is for.
 func daemonWarning(w watch.Warning) daemon.Warning {
-	return daemon.Warning{Text: w.Text(), Kind: daemonWarningKind(w.Kind), ArmedAt: w.ArmedAt}
-}
-
-// daemonWarningKind is kind, a kind of warning of the watcher, as the
-// daemon takes it; a kind the daemon does not know is daemon.WarningUnknown.
-func daemonWarningKind(kind watch.WarningKind) daemon.WarningKind {
-	switch kind {
-	case watch.WarningSeveralConfigs:
-		return daemon.WarningSeveralConfigs
-	case watch.WarningPicksNothing:
-		return daemon.WarningPicksNothing
-	default:
-		return daemon.WarningUnknown
-	}
-}
-
-// armedContainerOf returns the ID of the first of armed whose init process
-// (watch.Container.Pid) shares the mount namespace of process pid, as same
-// tells (mountns.Same), skipping a container without one (Pid 0). It fails
-// when none does: no container armed, none sharing it, or comparisons that
-// failed, whose errors it wraps.
-func armedContainerOf(pid int, armed []watch.Container, same func(a, b int) (bool, error)) (string, error) {
-	var errs []error
-	for _, c := range armed {
-		if c.Pid <= 0 {
-			continue
-		}
-		ok, err := same(pid, c.Pid)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("container %s: %w", c.ID, err))
-			continue
-		}
-		if ok {
-			return c.ID, nil
-		}
-	}
-	noMatch := fmt.Errorf("process %d shares the mount namespace of no armed container", pid)
-	if len(errs) == 0 {
-		return "", noMatch
-	}
-	return "", fmt.Errorf("%w: %w", noMatch, errors.Join(errs...))
+	return daemon.Warning{Text: w.Text(), Kind: w.Kind, ArmedAt: w.ArmedAt}
 }
 
 // protectedPaths are the host paths of cfg's daemon configuration that the

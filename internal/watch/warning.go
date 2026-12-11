@@ -28,11 +28,13 @@ func DescribeContainer(id, name, configFile string) string {
 // WarningKind tells what a Warning is about.
 type WarningKind int
 
-// The kinds of Warning.
+// The kinds of Warning. WarningUnknown, the zero value, is that of a
+// Warning whose kind was never set: it is about nothing the daemon acts on.
 const (
+	WarningUnknown WarningKind = iota
 	// WarningSeveralConfigs: no container selector setting is set and the
 	// armed containers belong to more than one devcontainer config.
-	WarningSeveralConfigs WarningKind = iota
+	WarningSeveralConfigs
 	// WarningPicksNothing: a container selector setting is set, Grace has
 	// passed since the arm, the selector picks none of the containers the
 	// runtimes report, and the workspace has containers
@@ -151,7 +153,7 @@ func (w *Watcher) workspaceContainers(ctx context.Context) []Container {
 	var found []Container
 	for _, rt := range w.runtimes {
 		qctx, cancel := context.WithTimeout(ctx, w.cfg.QueryTimeout)
-		listed, err := rt.Containers(qctx, selector.LocalFolderLabel+"="+w.cfg.Workspace)
+		listed, err := rt.Containers(qctx, selector.LabelFilter{Name: selector.LocalFolderLabel, Value: w.cfg.Workspace})
 		cancel()
 		if err == nil {
 			found = append(found, listed...)

@@ -123,6 +123,13 @@ type Resolved struct {
 	// IgnoredRules is the older rules file left unread because the default
 	// RulesFile exists beside it, else empty.
 	IgnoredRules string
+	// IgnoredSelector names each value of a container selector key
+	// (id_label, config_file, devcontainer_id) that restart ignored, one
+	// entry per source and key, in source order, as the validation errors
+	// name that value (`HOSTRUNNER_CONFIG_FILE`, `settings file <path>:
+	// devcontainer_id`); a key a restart flag sets is not listed. Empty
+	// unless the resolving was ResolveRestart.
+	IgnoredSelector []string
 }
 
 // RulesFileKey is the name of the key rules_file, which resolve treats
@@ -697,6 +704,21 @@ func (l layer) withoutSelector() layer {
 	return out
 }
 
+// ignoredSelector names each value of a key of the container selector that
+// sources set and restart drops (see layer.withoutSelector), as its source
+// names it, in the order of sources; a key flags set is not dropped.
+func ignoredSelector(flags layer, sources []sourced) []string {
+	var out []string
+	for _, src := range sources {
+		for _, k := range keys {
+			if _, set := src.layer[k.name]; set && k.selector && !sets(k.name, flags) {
+				out = append(out, src.name(k))
+			}
+		}
+	}
+	return out
+}
+
 // apply sets the fields of s that l sets.
 func apply(s *Settings, l layer) {
 	for _, k := range keys {
@@ -733,7 +755,9 @@ func resolve(in scopes, flags layer, hostNamed, workspaceNamed, workspace string
 	}
 	s := defaults(workspace)
 	sources := []sourced{common, section, wsFile, {vars, key.variable}}
+	var ignored []string
 	if running != nil {
+		ignored = ignoredSelector(flags, sources)
 		for i := range sources {
 			sources[i].layer = sources[i].layer.withoutSelector()
 		}
@@ -742,7 +766,7 @@ func resolve(in scopes, flags layer, hostNamed, workspaceNamed, workspace string
 	if err := stack(&s, workspace, getenv, flags, sources...); err != nil {
 		return Resolved{}, err
 	}
-	r := Resolved{Settings: s}
+	r := Resolved{Settings: s, IgnoredSelector: ignored}
 	if !sets(RulesFileKey, flags, common.layer, section.layer, wsFile.layer, vars) {
 		r.RulesFile, r.IgnoredRules = rulesfile.Choose(filepath.Join(workspace, rulesfile.Dir))
 	}

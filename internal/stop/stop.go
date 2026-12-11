@@ -364,7 +364,8 @@ func (t *term) stopDaemon(ctx context.Context, cfg Config, socket string) error 
 // container runs, is an error, and so are rules or settings not allowed
 // (a *launch.NotAllowedError, see launch.PrepareAllowed). A restart
 // warns when the new settings leave an older default rules file unread
-// (see warnIgnoredRules). The new daemon keeps the container selector
+// (see warnIgnoredRules), and of each container selector value it
+// ignores (see warnIgnoredSelector). The new daemon keeps the container selector
 // info reports unless restart's flags replace it (see Restart.Settings),
 // and the allow check sees the selector it gets.
 func (t *term) ending(ctx context.Context, cfg Config, dir string, info *protocol.DaemonInfo) (ending, error) {
@@ -399,6 +400,7 @@ func (t *term) ending(ctx context.Context, cfg Config, dir string, info *protoco
 		return ending{}, fmt.Errorf("%s: %w; the daemon keeps running", name, err)
 	}
 	t.warnIgnoredRules(s)
+	t.warnIgnoredSelector(s)
 	p, err := launch.PrepareAllowed(launch.Config{
 		Dir:                dir,
 		Workspace:          info.Workspace,
@@ -427,6 +429,23 @@ func (t *term) warnIgnoredRules(s settings.Resolved) {
 	}
 	t.warned[s.IgnoredRules] = true
 	hostterm.WarnIgnoredRules(t.out, s.IgnoredRules, s.RulesFile)
+}
+
+// warnIgnoredSelector warns of each container selector value the settings s
+// say restart ignored (see settings.Resolved.IgnoredSelector), unless this
+// run has warned of that entry already: several daemons can share a
+// settings file or the variables.
+func (t *term) warnIgnoredSelector(s settings.Resolved) {
+	for _, entry := range s.IgnoredSelector {
+		if t.warned[entry] {
+			continue
+		}
+		if t.warned == nil {
+			t.warned = map[string]bool{}
+		}
+		t.warned[entry] = true
+		hostterm.WarnIgnoredSelector(t.out, entry)
+	}
 }
 
 // changes names, as `<key> <old> → <new>`, what the settings s change of

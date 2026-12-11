@@ -236,7 +236,7 @@ type pidRuntime struct {
 
 // Containers lists the containers of the embedded runtime, each running
 // one with the init process pid.
-func (r pidRuntime) Containers(ctx context.Context, filter string) ([]watch.Container, error) {
+func (r pidRuntime) Containers(ctx context.Context, filter selector.LabelFilter) ([]watch.Container, error) {
 	containers, err := r.Runtime.Containers(ctx, filter)
 	for i := range containers {
 		if containers[i].Running {
@@ -381,7 +381,7 @@ func TestDaemonWarning(t *testing.T) {
 				Text: `the armed containers belong to more than one devcontainer config and no container selector is set: ` +
 					`container a "app" (config file /srv/app/.devcontainer/a.json), container b (no config file label); ` +
 					`--config-file or --devcontainer-id on hostrunner up selects one config`,
-				Kind:    daemon.WarningSeveralConfigs,
+				Kind:    watch.WarningSeveralConfigs,
 				ArmedAt: armedAt,
 			},
 		},
@@ -392,7 +392,7 @@ func TestDaemonWarning(t *testing.T) {
 				Text: `the container selector picks none of the workspace's containers: ` +
 					`container a "app" (config file /srv/app/.devcontainer/a.json) with devcontainer id x; ` +
 					`the daemon keeps waiting for a container it picks`,
-				Kind:    daemon.WarningPicksNothing,
+				Kind:    watch.WarningPicksNothing,
 				ArmedAt: armedAt,
 			},
 		},

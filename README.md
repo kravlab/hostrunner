@@ -386,7 +386,8 @@ is set:
   container must carry all of them, and they replace the default
   `devcontainer.local_folder` label, as `--id-label` replaces the
   default id labels in the devcontainer tooling. Two values for one
-  name, or an entry with no `=` or an empty name, are an error.
+  name, or an entry with no `=`, an empty name or bytes that are not
+  valid UTF-8, are an error.
   Each entry must be a YAML string, so one that YAML would read
   otherwise (it contains `: `, or starts with `@`, `[`, `{`, `*`, `&` or
   `!`) must be quoted; such an entry is refused.
@@ -1088,9 +1089,9 @@ the key it names (`--config-file` leaves the daemon's `id_label` and
 report, because it is unset or the daemon is of an older hostrunner that
 reports no settings, stays unset: on restart the settings files and the
 `HOSTRUNNER_*` variables do not set the selector, only restart's flags
-do. An invalid selector value in a settings file or a variable still
-fails the restart, as every source is read as for `up`, though restart
-does not use it. The three flags are allowed with `--all`: each replaces
+do; restart warns of each such value it ignores. An invalid selector
+value in a settings file or a variable still fails the restart, as every
+source is read as for `up`, though restart does not use it. The three flags are allowed with `--all`: each replaces
 its key for every daemon restarted, and a relative `--config-file` is
 read against each daemon's workspace. The allow check sees the resulting
 selector, so a changed selector needs a `hostrunner allow`, as on `up`.

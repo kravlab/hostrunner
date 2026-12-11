@@ -15,6 +15,7 @@ import (
 	"github.com/kravlab/hostrunner/internal/mountcheck"
 	"github.com/kravlab/hostrunner/internal/protocol"
 	"github.com/kravlab/hostrunner/internal/rules"
+	"github.com/kravlab/hostrunner/internal/watch"
 )
 
 // Messages of the refusals of the mount check, for the client: they name
@@ -46,7 +47,7 @@ const mountOffForm = "; a human on the host can turn the mount check off: %s"
 // mountSeveralConfigsNote comes right before mountOffForm in the refusals
 // of a failed mount check while the warning that the armed containers
 // belong to more than one devcontainer config holds
-// (WarningSeveralConfigs): the failing container may be one the daemon
+// (watch.WarningSeveralConfigs): the failing container may be one the daemon
 // should not serve, and `hostrunner up` can select one config.
 const mountSeveralConfigsNote = "; another devcontainer config's container is armed: --config-file or --devcontainer-id on hostrunner up selects one config"
 
@@ -155,12 +156,23 @@ type mountChecker interface {
 // failed checks (see mountState.failure).
 type noMountCheck struct{}
 
-func (noMountCheck) rearmed(time.Time)             {}
-func (noMountCheck) checked(time.Time, error)      {}
-func (noMountCheck) failure() (string, uint64)     { return "", 0 }
-func (noMountCheck) refusal(requester) *refusal    { return nil }
+// rearmed records nothing: with no mount check there is no pending state.
+func (noMountCheck) rearmed(time.Time) {}
+
+// checked drops err: no check ran, so there is no result to record.
+func (noMountCheck) checked(time.Time, error) {}
+
+// failure reports no failure text and no failed checks.
+func (noMountCheck) failure() (string, uint64) { return "", 0 }
+
+// refusal refuses nothing: it returns nil for every requester.
+func (noMountCheck) refusal(requester) *refusal { return nil }
+
+// holdReports holds nothing: no failed check is reported, so the returned
+// release does nothing.
 func (noMountCheck) holdReports() (release func()) { return func() {} }
 
+// recheck ends no request: it reports the outcome as not reached.
 func (noMountCheck) recheck(uint64, *approvalRequest, requester) (outcome, bool) {
 	return outcome{}, false
 }
@@ -721,7 +733,7 @@ func (m *mountState) severalConfigs() bool {
 	if m.warnings == nil {
 		return false
 	}
-	return slices.ContainsFunc(m.warnings(), func(w Warning) bool { return w.Kind == WarningSeveralConfigs })
+	return slices.ContainsFunc(m.warnings(), func(w Warning) bool { return w.Kind == watch.WarningSeveralConfigs })
 }
 
 // recheck ends request id, r, just enqueued from who, for the failed

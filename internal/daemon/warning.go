@@ -5,21 +5,7 @@ import (
 	"time"
 
 	"github.com/kravlab/hostrunner/internal/protocol"
-)
-
-// WarningKind tells what a Warning is about.
-type WarningKind int
-
-// The kinds of Warning. WarningUnknown, the zero value, is that of a
-// Warning whose kind was never set: it is about nothing the daemon acts on.
-const (
-	WarningUnknown WarningKind = iota
-	// WarningSeveralConfigs: the armed containers belong to more than one
-	// devcontainer config while no container selector is set.
-	WarningSeveralConfigs
-	// WarningPicksNothing: a container selector is set and picks none of
-	// the workspace's containers.
-	WarningPicksNothing
+	"github.com/kravlab/hostrunner/internal/watch"
 )
 
 // Warning is a warning about the daemon's containers, as the container
@@ -31,7 +17,7 @@ const (
 // is told of too (see Warned).
 type Warning struct {
 	Text    string
-	Kind    WarningKind
+	Kind    watch.WarningKind
 	ArmedAt time.Time
 }
 
@@ -45,7 +31,7 @@ type Warning struct {
 // (see Warned); the Kind and ArmedAt of each warning current returns must
 // be those Warned gets for it, as they identify it. Without it, the Server
 // reports none. With WithMountCheck too, the refusal of a failed mount
-// check built while a WarningSeveralConfigs warning holds says so (see
+// check built while a watch.WarningSeveralConfigs warning holds says so (see
 // mountState.failureRefusal).
 func WithWarnings(current func() []Warning) Option {
 	return func(s *Server) { s.warnings = current }

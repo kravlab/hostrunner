@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // LocalFolderLabel is the label the devcontainer tooling sets to the
@@ -146,21 +147,40 @@ func (s *Selector) Picks(labels map[string]string) bool {
 	return s.devcontainerID == "" || s.devcontainerID == s.DevcontainerIDOf(labels)
 }
 
+// LabelFilter is a label filter of the container runtime: the containers
+// carrying the label Name, with the value Value unless AnyValue is set.
+type LabelFilter struct {
+	// Name is the label's name.
+	Name string
+	// Value is the value the label must have; unused when AnyValue is set.
+	Value string
+	// AnyValue selects the containers carrying the label with any value.
+	AnyValue bool
+}
+
+// String returns the filter as the runtime's `--filter label=...` takes
+// it, the text after `label=`: Name when AnyValue is set, else
+// Name=Value.
+func (f LabelFilter) String() string {
+	if f.AnyValue {
+		return f.Name
+	}
+	return f.Name + "=" + f.Value
+}
+
 // Filter returns the label filter for listing the candidate containers
-// at the container runtime: what follows `label=` in `--filter
-// label=...`. The listing takes this one filter only, so it is the
-// first required label, and the caller applies Picks to the containers
-// it lists. A config file label is skipped, as its value matches by real
-// path and not literally; when it is the only required label, the
-// filter is its bare name, which selects the containers carrying it with
-// any value.
-func (s *Selector) Filter() string {
+// at the container runtime. The listing takes this one filter only, so it
+// is the first required label, and the caller applies Picks to the
+// containers it lists. A config file label is skipped, as its value
+// matches by real path and not literally; when it is the only required
+// label, the filter selects the containers carrying it with any value.
+func (s *Selector) Filter() LabelFilter {
 	for _, l := range s.required {
 		if l.literal() {
-			return l.name + "=" + l.value
+			return LabelFilter{Name: l.name, Value: l.value}
 		}
 	}
-	return ConfigFileLabel
+	return LabelFilter{Name: ConfigFileLabel, AnyValue: true}
 }
 
 // Default reports whether the selector was built without any selector
@@ -201,8 +221,13 @@ func (s *Selector) idLabelsOf(labels map[string]string) map[string]string {
 // ParseIDLabel splits an id label entry, `name=value` as the devcontainer
 // tooling's `--id-label` takes it, at its first `=`: the value may be
 // empty and may hold `=`. It fails when there is no `=` or the name is
-// empty, as such an entry names no label a container could carry.
+// empty, as such an entry names no label a container could carry, and
+// when the entry is not valid UTF-8, as the settings could not keep it
+// unchanged (JSON replaces invalid bytes).
 func ParseIDLabel(entry string) (name, value string, err error) {
+	if !utf8.ValidString(entry) {
+		return "", "", fmt.Errorf("id label %q: not valid UTF-8", entry)
+	}
 	name, value, ok := strings.Cut(entry, "=")
 	if !ok {
 		return "", "", fmt.Errorf("id label %q: no '=' between name and value", entry)

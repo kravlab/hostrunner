@@ -253,3 +253,75 @@ func TestResolveRestartKeepsTheRunningDaemonsIDLabelsAsTheyAre(t *testing.T) {
 		})
 	}
 }
+
+// restart does not take a selector key from a settings file or a
+// variable (see ResolveRestart), and tells which values of them it
+// ignored, as the errors name their sources, in source order.
+func TestResolveRestartReportsTheSelectorValuesItIgnored(t *testing.T) {
+	wsFile := writeFile(t, "devcontainer_id: "+devcontainerID+"\n")
+	vars := map[string]string{"HOSTRUNNER_CONFIG_FILE": "/v/devcontainer.json"}
+	f := parseWith(t, (*settings.Flags).RegisterRestart, "--workspace-settings", wsFile)
+	got, err := f.ResolveRestart(env(vars), noWorkspace, nil)
+	want := []string{"settings file " + wsFile + ": devcontainer_id", "HOSTRUNNER_CONFIG_FILE"}
+	if err != nil || !slices.Equal(got.IgnoredSelector, want) {
+		t.Fatalf("got %q, %v; want %q", got.IgnoredSelector, err, want)
+	}
+}
+
+// restart reports nothing when no source sets a key of the container
+// selector, whatever else they set and the running daemon reports.
+func TestResolveRestartReportsNoSelectorValueWhenNoSourceSetsOne(t *testing.T) {
+	host := writeFile(t, "grace: 2m\n")
+	vars := map[string]string{"HOSTRUNNER_POLL_INTERVAL": "3s"}
+	f := parseWith(t, (*settings.Flags).RegisterRestart, "--settings", host)
+	running := map[string]string{"config_file": "/w/devcontainer.json"}
+	got, err := f.ResolveRestart(env(vars), noWorkspace, running)
+	if err != nil || len(got.IgnoredSelector) != 0 {
+		t.Fatalf("got %q, %v; want none", got.IgnoredSelector, err)
+	}
+}
+
+// A selector key a restart flag sets is not ignored: the flag wins, as
+// for every key, so it is not reported, though a file and a variable set
+// it too; a key no flag sets still is.
+func TestResolveRestartDoesNotReportASelectorKeyItsFlagSets(t *testing.T) {
+	host := writeFile(t, "config_file: /h/devcontainer.json\n")
+	vars := map[string]string{
+		"HOSTRUNNER_CONFIG_FILE":     "/v/devcontainer.json",
+		"HOSTRUNNER_DEVCONTAINER_ID": devcontainerID,
+	}
+	f := parseWith(t, (*settings.Flags).RegisterRestart, "--settings", host, "--config-file", "/f/devcontainer.json")
+	got, err := f.ResolveRestart(env(vars), noWorkspace, nil)
+	want := []string{"HOSTRUNNER_DEVCONTAINER_ID"}
+	if err != nil || !slices.Equal(got.IgnoredSelector, want) {
+		t.Fatalf("got %q, %v; want %q", got.IgnoredSelector, err, want)
+	}
+}
+
+// The host settings file's common part and its section for the workspace
+// are sources of their own, in source order before the workspace settings
+// file and the variables.
+func TestResolveRestartReportsTheHostFilesSelectorValuesInSourceOrder(t *testing.T) {
+	ws := t.TempDir()
+	host := writeFile(t, "config_file: /h/devcontainer.json\n"+section(ws, "id_label: [a=b]"))
+	wsFile := writeFile(t, "devcontainer_id: "+devcontainerID+"\n")
+	f := parseWith(t, (*settings.Flags).RegisterRestart, "--settings", host, "--workspace-settings", wsFile)
+	got, err := f.ResolveRestart(env(nil), ws, nil)
+	want := []string{
+		"settings file " + host + ": config_file",
+		"settings file " + host + ": workspaces." + ws + ": id_label",
+		"settings file " + wsFile + ": devcontainer_id",
+	}
+	if err != nil || !slices.Equal(got.IgnoredSelector, want) {
+		t.Fatalf("got %q, %v; want %q", got.IgnoredSelector, err, want)
+	}
+}
+
+// Resolve, which takes the selector from every source, ignores none.
+func TestResolveReportsNoIgnoredSelectorValue(t *testing.T) {
+	vars := map[string]string{"HOSTRUNNER_CONFIG_FILE": "/v/devcontainer.json"}
+	got, err := parseWith(t, (*settings.Flags).RegisterRestart).Resolve(env(vars), noWorkspace)
+	if err != nil || len(got.IgnoredSelector) != 0 {
+		t.Fatalf("got %q, %v; want none", got.IgnoredSelector, err)
+	}
+}

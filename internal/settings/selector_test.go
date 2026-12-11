@@ -153,6 +153,16 @@ func TestResolveRefusesInvalidIDLabels(t *testing.T) {
 	}
 }
 
+// An --id-label entry that is not valid UTF-8 is a flag error: the
+// settings could not keep it unchanged (the arm settings are JSON). Only
+// the flag is tested, as YAML sources refuse invalid UTF-8 themselves.
+func TestResolveRefusesAnIDLabelFlagThatIsNotValidUTF8(t *testing.T) {
+	_, err := parse(t, "--id-label", "a=\xff").Resolve(env(nil), noWorkspace)
+	if _, ok := errors.AsType[*settings.FlagError](err); !ok || err.Error() != `--id-label: id label "a=\xff": not valid UTF-8` {
+		t.Errorf("got %v, want a flag error --id-label: id label \"a=\\xff\": not valid UTF-8", err)
+	}
+}
+
 // devcontainerID is a devcontainer id of the right form: 52 characters of
 // 0-9a-v.
 const devcontainerID = "0123456789abcdefghijklmnopqrstuv0123456789abcdefghij"

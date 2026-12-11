@@ -7,17 +7,18 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/kravlab/hostrunner/internal/selector"
 	"github.com/kravlab/hostrunner/internal/watch"
 	"github.com/kravlab/hostrunner/internal/watch/watchtest"
 )
 
 func containers(t *testing.T, r *watchtest.Runtime) []watch.Container {
 	t.Helper()
-	return listed(t, r, "devcontainer.local_folder=/home/u/app")
+	return listed(t, r, selector.LabelFilter{Name: selector.LocalFolderLabel, Value: "/home/u/app"})
 }
 
 // listed returns the containers r lists for the label filter filter.
-func listed(t *testing.T, r *watchtest.Runtime, filter string) []watch.Container {
+func listed(t *testing.T, r *watchtest.Runtime, filter selector.LabelFilter) []watch.Container {
 	t.Helper()
 	got, err := r.Containers(context.Background(), filter)
 	if err != nil {
@@ -120,18 +121,21 @@ func TestVolumeMountsCarryTheirVolumes(t *testing.T) {
 func TestContainerWithoutSetLabelsCarriesTheFiltersLabel(t *testing.T) {
 	r := &watchtest.Runtime{}
 	r.Start("c")
-	for filter, want := range map[string]map[string]string{
-		"devcontainer.local_folder=/home/u/app": {"devcontainer.local_folder": "/home/u/app"},
-		"com.example.id=a=b":                    {"com.example.id": "a=b"},
-		"devcontainer.config_file":              {"devcontainer.config_file": ""},
+	for _, tt := range []struct {
+		filter selector.LabelFilter
+		want   map[string]string
+	}{
+		{selector.LabelFilter{Name: "devcontainer.local_folder", Value: "/home/u/app"}, map[string]string{"devcontainer.local_folder": "/home/u/app"}},
+		{selector.LabelFilter{Name: "com.example.id", Value: "a=b"}, map[string]string{"com.example.id": "a=b"}},
+		{selector.LabelFilter{Name: "devcontainer.config_file", AnyValue: true}, map[string]string{"devcontainer.config_file": ""}},
 	} {
-		if got := listed(t, r, filter); len(got) != 1 || !maps.Equal(got[0].Labels, want) {
-			t.Fatalf("filter %s: got %+v; want c with labels %v", filter, got, want)
+		if got := listed(t, r, tt.filter); len(got) != 1 || !maps.Equal(got[0].Labels, tt.want) {
+			t.Fatalf("filter %s: got %+v; want c with labels %v", tt.filter, got, tt.want)
 		}
 	}
 }
 
-// A name=value filter lists, as docker does, only the containers that
+// A filter with a value lists, as docker does, only the containers that
 // carry that label with that value, each with the labels SetLabels set.
 func TestSetLabelsSelectByANameValueFilter(t *testing.T) {
 	r := &watchtest.Runtime{}
@@ -142,13 +146,13 @@ func TestSetLabelsSelectByANameValueFilter(t *testing.T) {
 	r.Start("own")
 	r.Start("other")
 	r.Start("bare")
-	got := listed(t, r, "devcontainer.local_folder=/home/u/app")
+	got := listed(t, r, selector.LabelFilter{Name: "devcontainer.local_folder", Value: "/home/u/app"})
 	if len(got) != 1 || got[0].ID != "own" || !maps.Equal(got[0].Labels, own) {
 		t.Fatalf("got %+v; want only own, with labels %v", got, own)
 	}
 }
 
-// A bare label name as the filter lists, as docker does, the containers
+// A filter with any value lists, as docker does, the containers
 // that carry that label, whatever its value.
 func TestSetLabelsSelectByABareNameFilter(t *testing.T) {
 	r := &watchtest.Runtime{}
@@ -158,7 +162,7 @@ func TestSetLabelsSelectByABareNameFilter(t *testing.T) {
 	r.Start("a")
 	r.Start("b")
 	r.Start("none")
-	if got := ids(listed(t, r, "devcontainer.config_file")); !slices.Equal(got, []string{"a", "b"}) {
+	if got := ids(listed(t, r, selector.LabelFilter{Name: "devcontainer.config_file", AnyValue: true})); !slices.Equal(got, []string{"a", "b"}) {
 		t.Fatalf("got %v; want a and b", got)
 	}
 }

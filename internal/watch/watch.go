@@ -129,13 +129,11 @@ type Volume struct {
 // container keeps its start time, so one that ran between two polls is
 // still seen.
 type Runtime interface {
-	// Containers lists the containers carrying the label filter names, in
-	// every state: filter is `name=value` for that label with that value,
-	// or a bare name for that label with any value, as a container
-	// selector's Filter gives it. Each container comes with its labels; the
-	// selector itself is applied by the Watcher. An error means the runtime
-	// did not answer.
-	Containers(ctx context.Context, filter string) ([]Container, error)
+	// Containers lists the containers the label filter selects, in every
+	// state, as a container selector's Filter gives it. Each container
+	// comes with its labels; the selector itself is applied by the
+	// Watcher. An error means the runtime did not answer.
+	Containers(ctx context.Context, filter selector.LabelFilter) ([]Container, error)
 	// MountTable returns the live mount table of the process pid, in the
 	// order of mountinfo: a later entry is mounted over an earlier one at
 	// the same point. The error wraps ErrProcessGone when the process does
@@ -359,6 +357,8 @@ func (w *Watcher) markEnded(reason error) {
 	w.endLocked(reason)
 }
 
+// endLocked ends the watch for reason unless it already ended, keeping the
+// first reason. The caller must hold w.mu.
 func (w *Watcher) endLocked(reason error) {
 	if w.ended == nil {
 		w.ended = reason
@@ -598,6 +598,8 @@ type arming struct {
 	warnedPicksNothing bool
 }
 
+// attached reports whether the armed container has been found, so its IDs
+// are known.
 func (a *arming) attached() bool { return a.ids != nil }
 
 // observe takes the containers the runtimes answered with and reports
@@ -884,8 +886,8 @@ type CLI struct {
 const inspectFormat = `{"Id":{{json .ID}},"Name":{{json .Name}},"Running":{{json .State.Running}},"Pid":{{json .State.Pid}},` +
 	`"StartedAt":{{json .State.StartedAt}},"Labels":{{json .Config.Labels}},"Mounts":{{json .Mounts}}}`
 
-// Containers lists the containers carrying the label filter names, in
-// every state, then inspects them and the volumes their mounts name (see
+// Containers lists the containers the label filter selects, in every
+// state, then inspects them and the volumes their mounts name (see
 // inspectVolumes). The listing takes filter as its one label filter; the
 // caller applies the rest of its container selector to the labels each
 // container is reported with, its config labels (nil when it has none).
@@ -895,8 +897,8 @@ const inspectFormat = `{"Id":{{json .ID}},"Name":{{json .Name}},"Running":{{json
 // A container removed between the listing and the inspection is absent;
 // any other failed inspection, or a line of it that is not a container,
 // is an error. Mounts that cannot be read are that container's MountsErr.
-func (c CLI) Containers(ctx context.Context, filter string) ([]Container, error) {
-	out, _, err := c.run(ctx, "ps", "-aq", "--filter", "label="+filter)
+func (c CLI) Containers(ctx context.Context, filter selector.LabelFilter) ([]Container, error) {
+	out, _, err := c.run(ctx, "ps", "-aq", "--filter", "label="+filter.String())
 	if err != nil {
 		return nil, err
 	}

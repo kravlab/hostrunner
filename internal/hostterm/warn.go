@@ -16,3 +16,12 @@ func WarnIgnoredRules(w io.Writer, ignored, used string) {
 		fmt.Fprintf(w, "hostrunner: warning: %s is ignored: %s is used; remove it\n", Display(ignored), Display(used))
 	}
 }
+
+// WarnIgnoredSelector warns on w that restart ignored the container
+// selector value entry names (see settings.Resolved.IgnoredSelector), shown
+// as Display shows it. The line is
+//
+//	hostrunner: warning: <entry> is ignored: restart keeps the running daemon's container selector; restart's --id-label, --config-file or --devcontainer-id changes it
+func WarnIgnoredSelector(w io.Writer, entry string) {
+	fmt.Fprintf(w, "hostrunner: warning: %s is ignored: restart keeps the running daemon's container selector; restart's --id-label, --config-file or --devcontainer-id changes it\n", Display(entry))
+}

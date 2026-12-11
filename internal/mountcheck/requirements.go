@@ -37,6 +37,8 @@ type NotMountedError struct {
 	RequirementFailure
 }
 
+// Error names the container, the required path, and the container path where
+// nothing is mounted.
 func (e *NotMountedError) Error() string {
 	return fmt.Sprintf("%s: %s is not a mount of its own: nothing is mounted at %s",
 		e.describe(), e.Path, e.ContainerPath)
@@ -51,6 +53,8 @@ type ReadOnlyRequirementError struct {
 	Source string // the host source of the writable mount, resolved
 }
 
+// Error names the container, the path required to be read-only, and the
+// writable host mount that makes it writable.
 func (e *ReadOnlyRequirementError) Error() string {
 	return fmt.Sprintf("%s: %s is not read-only: host %s is mounted writable at %s",
 		e.describe(), e.Path, e.Source, e.ContainerPath)

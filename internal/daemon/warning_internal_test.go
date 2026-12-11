@@ -8,6 +8,7 @@ import (
 
 	"github.com/kravlab/hostrunner/internal/protocol"
 	"github.com/kravlab/hostrunner/internal/rules"
+	"github.com/kravlab/hostrunner/internal/watch"
 	"github.com/kravlab/hostrunner/internal/workspace"
 )
 
@@ -15,14 +16,14 @@ import (
 // configs, as the watcher gives it.
 var severalConfigs = Warning{
 	Text: `the armed containers belong to more than one devcontainer config and no container selector is set: container c1 "app-1" (config file /w/.devcontainer/devcontainer.json), container c2 "app-agent-1" (config file /w/.devcontainer/agent/devcontainer.json); --config-file or --devcontainer-id on hostrunner up selects one config`,
-	Kind: WarningSeveralConfigs,
+	Kind: watch.WarningSeveralConfigs,
 }
 
 // pickingNothing is a warning of a container selector that picks none of
 // the workspace's containers, as the watcher gives it.
 var pickingNothing = Warning{
 	Text: `the container selector picks none of the workspace's containers: container c1 "app-1" (config file /w/.devcontainer/devcontainer.json) with devcontainer id x; the daemon keeps waiting for a container it picks`,
-	Kind: WarningPicksNothing,
+	Kind: watch.WarningPicksNothing,
 }
 
 // warnedServer returns a Server with approvals served by a session that

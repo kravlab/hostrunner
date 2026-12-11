@@ -26,6 +26,7 @@ import (
 	"github.com/kravlab/hostrunner/internal/procgroup/procgrouptest"
 	"github.com/kravlab/hostrunner/internal/protocol"
 	"github.com/kravlab/hostrunner/internal/rules"
+	"github.com/kravlab/hostrunner/internal/selector"
 	"github.com/kravlab/hostrunner/internal/settings"
 	"github.com/kravlab/hostrunner/internal/shared"
 	"github.com/kravlab/hostrunner/internal/stop"
@@ -331,12 +332,15 @@ func (d *currentDaemon) stillServes(t *testing.T) {
 
 // fakeRuntime reports one container for every label filter, running as
 // running says. It carries the filter's label, as a container a runtime
-// lists by that filter does; a bare name gets an empty value.
+// lists by that filter does; a filter with any value gets an empty value.
 type fakeRuntime struct{ running bool }
 
-func (r fakeRuntime) Containers(_ context.Context, filter string) ([]watch.Container, error) {
-	name, value, _ := strings.Cut(filter, "=")
-	return []watch.Container{{ID: "c", Labels: map[string]string{name: value}, Running: r.running, StartedAt: time.Now()}}, nil
+func (r fakeRuntime) Containers(_ context.Context, filter selector.LabelFilter) ([]watch.Container, error) {
+	value := filter.Value
+	if filter.AnyValue {
+		value = ""
+	}
+	return []watch.Container{{ID: "c", Labels: map[string]string{filter.Name: value}, Running: r.running, StartedAt: time.Now()}}, nil
 }
 
 func (r fakeRuntime) MountTable(context.Context, int) ([]watch.MountPoint, error) {
@@ -707,6 +711,33 @@ func TestRestartKeepsTheContainerSelectorOfTheDaemon(t *testing.T) {
 		if !strings.Contains(args, want) {
 			t.Errorf("the new daemon runs %q, want %s", args, want)
 		}
+	}
+}
+
+// A variable that sets a key of the container selector has no effect on a
+// restart, which keeps the running daemon's selector: it warns, naming the
+// variable, that restart keeps that selector and which of its flags change
+// it, and goes on.
+func TestRestartWarnsOfASelectorValueItIgnores(t *testing.T) {
+	d := startCurrentDaemon(t, validRules, false, append([]daemon.Option{daemon.WithSettings(runningSelector)}, rereading...)...)
+	r := restartConfig(t)
+	r.Settings = resolving(t, map[string]string{"HOSTRUNNER_RULES_FILE": "hostrun.yaml", "HOSTRUNNER_CONFIG_FILE": "/v/devcontainer.json"})
+	allowRestartOf(t, r, d.workspace, runningSelector, d.dir)
+	out, err := runStop(t, stop.Config{Dir: d.dir, Restart: r})
+	if err != nil {
+		t.Fatalf("restart: %v; printed %q", err, out)
+	}
+	for _, want := range []string{"hostrunner: warning: ", "HOSTRUNNER_CONFIG_FILE", "restart keeps the running daemon's container selector", "--id-label", "--config-file", "--devcontainer-id"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("printed %q, want it to contain %q", out, want)
+		}
+	}
+	if !strings.Contains(out, "hostrunner: restarted "+d.dir) {
+		t.Errorf("the restart did not go on: %q", out)
+	}
+	d.waitStopped(t)
+	if args := strings.Join(newDaemonArgs(t, d.dir), " "); !strings.Contains(args, "--config-file "+runningSelector["config_file"]) {
+		t.Errorf("the new daemon runs %q, want the running daemon's --config-file", args)
 	}
 }
 

@@ -278,36 +278,54 @@ func TestPicksMatchesTheConfigFileByItsRealPath(t *testing.T) {
 	})
 }
 
+func TestLabelFilterString(t *testing.T) {
+	tests := []struct {
+		name   string
+		filter selector.LabelFilter
+		want   string
+	}{
+		{"a label with a value", selector.LabelFilter{Name: "app", Value: "agent"}, "app=agent"},
+		{"a label with any value", selector.LabelFilter{Name: "app", Value: "ignored", AnyValue: true}, "app"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.filter.String(); got != tt.want {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestFilter(t *testing.T) {
 	tests := []struct {
 		name       string
 		idLabels   []string
 		configFile string
-		want       string
+		want       selector.LabelFilter
 	}{
 		{
 			name: "without settings",
-			want: "devcontainer.local_folder=/home/u/app",
+			want: selector.LabelFilter{Name: "devcontainer.local_folder", Value: "/home/u/app"},
 		},
 		{
 			name:     "with id labels",
 			idLabels: []string{"zeta=1", "app=agent"},
-			want:     "zeta=1",
+			want:     selector.LabelFilter{Name: "zeta", Value: "1"},
 		},
 		{
 			name:       "with a config file and no id labels",
 			configFile: configFile,
-			want:       "devcontainer.local_folder=/home/u/app",
+			want:       selector.LabelFilter{Name: "devcontainer.local_folder", Value: "/home/u/app"},
 		},
 		{
 			name:     "with only a config file id label",
 			idLabels: []string{"devcontainer.config_file=/home/u/app/.devcontainer/devcontainer.json"},
-			want:     "devcontainer.config_file",
+			want:     selector.LabelFilter{Name: "devcontainer.config_file", AnyValue: true},
 		},
 		{
 			name:     "with a config file id label before another",
 			idLabels: []string{"devcontainer.config_file=/home/u/app/.devcontainer/devcontainer.json", "app=agent"},
-			want:     "app=agent",
+			want:     selector.LabelFilter{Name: "app", Value: "agent"},
 		},
 	}
 	for _, tt := range tests {
@@ -317,7 +335,7 @@ func TestFilter(t *testing.T) {
 				t.Fatalf("New: %v", err)
 			}
 			if got := s.Filter(); got != tt.want {
-				t.Errorf("got %q, want %q", got, tt.want)
+				t.Errorf("got %+v, want %+v", got, tt.want)
 			}
 		})
 	}
@@ -400,6 +418,8 @@ func TestParseIDLabel(t *testing.T) {
 		{name: "an empty value", entry: "k=", wantName: "k", wantValue: ""},
 		{name: "no equals sign", entry: "app", wantErr: true},
 		{name: "an empty name", entry: "=agent", wantErr: true},
+		{name: "a value that is not valid UTF-8", entry: "app=\xff", wantErr: true},
+		{name: "a name that is not valid UTF-8", entry: "a\xffb=agent", wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -429,6 +449,7 @@ func TestCheckIDLabels(t *testing.T) {
 		{name: "two values for one name", entries: []string{"app=agent", "app=other"}, wantErr: true},
 		{name: "an entry without an equals sign", entries: []string{"app"}, wantErr: true},
 		{name: "an entry with an empty name", entries: []string{"=agent"}, wantErr: true},
+		{name: "an entry that is not valid UTF-8", entries: []string{"app=\xff"}, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

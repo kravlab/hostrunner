@@ -50,6 +50,8 @@ type WritableError struct {
 	ContainerPath string // where in the container Path (or a part of it) is writable
 }
 
+// Error names the container, the protected path it can write, and the
+// writable host mount that gives it that access.
 func (e *WritableError) Error() string {
 	return fmt.Sprintf("%s can write %s: host %s is mounted writable at %s",
 		watch.DescribeContainer(e.Container, e.Name, e.ConfigFile), e.Path, e.Source, e.ContainerPath)
@@ -65,6 +67,7 @@ type UnreadableError struct {
 	Err        error  // why the mounts could not be read
 }
 
+// Error names the container whose mounts could not be read and the reason.
 func (e *UnreadableError) Error() string {
 	return fmt.Sprintf("%s: cannot tell whether it can write protected paths: %v",
 		watch.DescribeContainer(e.Container, e.Name, e.ConfigFile), e.Err)
@@ -85,6 +88,8 @@ type UnresolvableError struct {
 	Err        error  // why it could not be resolved
 }
 
+// Error names the path that could not be resolved and the reason, prefixed
+// with the container when one is known.
 func (e *UnresolvableError) Error() string {
 	if e.Container != "" {
 		return fmt.Sprintf("%s: cannot resolve %s: %v", watch.DescribeContainer(e.Container, e.Name, e.ConfigFile), e.Path, e.Err)

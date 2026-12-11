@@ -224,7 +224,9 @@ func (f *Flags) Resolve(getenv func(string) string, workspace string) (Resolved,
 // (see Settings.AllowedSettings), not from the settings files or the
 // variables, so a selector key running lacks, or a nil running, leaves the
 // key unset, even when a file or a variable sets it. A flag of a selector
-// key replaces that key's value alone. The running daemon's values are
+// key replaces that key's value alone. The values a file or a variable
+// sets of a selector key, and no flag does, are IgnoredSelector of the
+// result. The running daemon's values are
 // read and checked as a variable's, an error naming it as the source (`the
 // running daemon: id_label: ...`). Every other key resolves as Resolve
 // resolves it.

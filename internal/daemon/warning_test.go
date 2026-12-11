@@ -11,6 +11,7 @@ import (
 	"github.com/kravlab/hostrunner/internal/daemon"
 	"github.com/kravlab/hostrunner/internal/protocol"
 	"github.com/kravlab/hostrunner/internal/transport"
+	"github.com/kravlab/hostrunner/internal/watch"
 )
 
 // helloOn says Hello on the approval socket at path, as a session does,
@@ -71,8 +72,8 @@ func serveApprovals(t *testing.T, opts ...daemon.Option) string {
 // after they were sent.
 func TestHelloCarriesTheWarningsThatHold(t *testing.T) {
 	warnings := []daemon.Warning{
-		{Text: "the armed containers belong to more than one devcontainer config", Kind: daemon.WarningSeveralConfigs},
-		{Text: "the container selector picks none of the workspace's containers", Kind: daemon.WarningPicksNothing},
+		{Text: "the armed containers belong to more than one devcontainer config", Kind: watch.WarningSeveralConfigs},
+		{Text: "the container selector picks none of the workspace's containers", Kind: watch.WarningPicksNothing},
 	}
 	socket := serveApprovals(t, daemon.WithWarnings(func() []daemon.Warning { return warnings }))
 	want := []string{warnings[0].Text, warnings[1].Text}
@@ -146,8 +147,8 @@ func nextWarning(t *testing.T, c net.Conn) string {
 // next warning it is told of, to show it would be told, comes first.
 func TestAWarningTheHelloCarriedIsNotToldAgainOnceTheSessionServes(t *testing.T) {
 	armedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	carried := daemon.Warning{Text: "the armed containers belong to more than one devcontainer config", Kind: daemon.WarningSeveralConfigs, ArmedAt: armedAt}
-	next := daemon.Warning{Text: "the container selector picks none of the workspace's containers", Kind: daemon.WarningPicksNothing, ArmedAt: armedAt}
+	carried := daemon.Warning{Text: "the armed containers belong to more than one devcontainer config", Kind: watch.WarningSeveralConfigs, ArmedAt: armedAt}
+	next := daemon.Warning{Text: "the container selector picks none of the workspace's containers", Kind: watch.WarningPicksNothing, ArmedAt: armedAt}
 	var held heldWarnings
 	held.set(carried)
 	var srv *daemon.Server
@@ -173,8 +174,8 @@ func TestAWarningTheHelloCarriedIsNotToldAgainOnceTheSessionServes(t *testing.T)
 func TestTheSameTextOfALaterArmIsToldAsTheSessionStartsServing(t *testing.T) {
 	const text = "the armed containers belong to more than one devcontainer config"
 	armedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	first := daemon.Warning{Text: text, Kind: daemon.WarningSeveralConfigs, ArmedAt: armedAt}
-	later := daemon.Warning{Text: text, Kind: daemon.WarningSeveralConfigs, ArmedAt: armedAt.Add(time.Minute)}
+	first := daemon.Warning{Text: text, Kind: watch.WarningSeveralConfigs, ArmedAt: armedAt}
+	later := daemon.Warning{Text: text, Kind: watch.WarningSeveralConfigs, ArmedAt: armedAt.Add(time.Minute)}
 	var held heldWarnings
 	held.set(first)
 	socket := serveApprovals(t, daemon.WithWarnings(held.current))
@@ -193,8 +194,8 @@ func TestTheSameTextOfALaterArmIsToldAsTheSessionStartsServing(t *testing.T) {
 func TestTheSameTextOfALaterArmIsToldToTheSessionServing(t *testing.T) {
 	const text = "the armed containers belong to more than one devcontainer config"
 	armedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	first := daemon.Warning{Text: text, Kind: daemon.WarningSeveralConfigs, ArmedAt: armedAt}
-	later := daemon.Warning{Text: text, Kind: daemon.WarningSeveralConfigs, ArmedAt: armedAt.Add(time.Minute)}
+	first := daemon.Warning{Text: text, Kind: watch.WarningSeveralConfigs, ArmedAt: armedAt}
+	later := daemon.Warning{Text: text, Kind: watch.WarningSeveralConfigs, ArmedAt: armedAt.Add(time.Minute)}
 	var held heldWarnings
 	held.set(first)
 	var srv *daemon.Server

@@ -8,10 +8,10 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/kravlab/hostrunner/internal/selector"
 	"github.com/kravlab/hostrunner/internal/watch"
 )
 
@@ -52,17 +52,17 @@ type hold struct {
 
 // Containers returns the containers in every state that the label filter
 // selects, or an error while the runtime is failing. As docker's `--filter
-// label=<filter>`, a filter `name=value` selects the containers carrying
-// that label with that value, and a bare name those carrying that label
-// with any value; a container whose labels no test set is selected by
-// every filter and carries the filter's label alone (its value empty for a
-// bare name). Each carries a copy of its labels and the name SetName set.
+// label=...`, a filter selects the containers carrying its label with its
+// value, or with any value when it has AnyValue set; a container whose
+// labels no test set is selected by every filter and carries the filter's
+// label alone (its value empty with AnyValue). Each carries a copy of its
+// labels and the name SetName set.
 // A call that Panic catches panics instead. A call that Hold catches
 // answers once released, with the state at that time.
 // Each "volume" mount carries a copy of the volume SetVolume set for its
 // name, or, for a volume none set or one FailVolume fails, a VolumeErr, as
 // watch.CLI reports a volume it cannot inspect.
-func (r *Runtime) Containers(_ context.Context, filter string) ([]watch.Container, error) {
+func (r *Runtime) Containers(_ context.Context, filter selector.LabelFilter) ([]watch.Container, error) {
 	r.mu.Lock()
 	if v := r.panicValue; v != nil {
 		r.panicValue = nil
@@ -81,7 +81,7 @@ func (r *Runtime) Containers(_ context.Context, filter string) ([]watch.Containe
 	if r.failing {
 		return nil, errors.New("runtime unavailable")
 	}
-	name, value, hasValue := strings.Cut(filter, "=")
+	name, value, hasValue := filter.Name, filter.Value, !filter.AnyValue
 	var out []watch.Container
 	for _, c := range r.containers {
 		labels, ok := r.labels[c.ID]
