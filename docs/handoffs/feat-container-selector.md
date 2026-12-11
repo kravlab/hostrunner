@@ -600,3 +600,72 @@ Checks of the fixes:
   `internal/settings`, whose list format changed for characters they do
   not use); Markdown lint (none configured); `bats scripts/` (no script
   changed).
+
+## Branch review
+- Branch: `feat/container-selector`
+- Primary branch: `main`
+- Fixed point: `2094ea3`
+- Reviewed commit: `edcf0fe`
+- Fix decision: Fix all confirmed findings
+- Fix commits: `87156a0`
+
+Review of the whole branch (code-review, Standards and Spec axes) against
+#200 and its sub-issues #201-#203. Plan:
+`docs/plans/container-selector-branch-review-fixes.md`.
+
+Confirmed and fixed:
+- S1-S5: missing doc comments (`noMountCheck` methods, the `Error`
+  methods of the mount check errors, `arming.attached`,
+  `Watcher.endLocked`, `main`, `exitError`).
+- S6: `WarningKind` was defined in `watch` and `daemon` with a switch
+  between them; `daemon.Warning.Kind` is a `watch.WarningKind`, whose
+  zero value is `WarningUnknown`.
+- S7: `identifyRequester`, `identifyPeer` and `armedContainerOf` moved,
+  unchanged, to `cmd/hostrunner/diagnostics.go`.
+- S9b: the label filter is `selector.LabelFilter` instead of a string
+  that `watchtest` parsed back.
+- P1: restart dropped the selector keys of the settings files and the
+  variables silently; `settings.Resolved.IgnoredSelector` names them and
+  restart warns of each (README, spec `## Restart`).
+- P9: an `id_label` entry that is not valid UTF-8 is refused
+  (`selector.ParseIDLabel`; README, spec).
+- P2-P6: the decisions the spec does not state ("(or none of them)",
+  the mountinfo comparison, the re-inspection of restarted containers,
+  the `\u` escapes of `id_label`, restart and `--all`) recorded in a
+  comment on #200.
+
+Rejected as erroneous, not fixed:
+- S8: the parameters of `identifyPeer` are the test seams
+  `diagnostics_test.go` uses.
+- S9a: `requester` returns the comma-ok pair; container IDs are strings
+  throughout.
+- P7: `config_file` is an id label (ADR 0013), and the glossary names
+  hostrunner's own default; the "by default" of the Id label entry is
+  the tooling's.
+- P8: the same as the earlier S2, no new evidence.
+- S10: the reviewer found no violation.
+
+Checks of the fixes:
+- `gofmt -l cmd internal e2e`: clean; `go vet ./...`, `go vet -tags e2e
+  ./...`, `go build ./...`: ok.
+- `go test -count=1` of the changed packages and those importing them
+  (cmd/hostrun, cmd/hostrunner, allow, approval, client, daemon,
+  fakedaemon, hostterm, launch, mountcheck, selector, settings, shared,
+  stop, watch, watchtest): ok, outside the sandbox for the unix sockets.
+- e2e `TestDevcontainerTwoConfigs` on docker, outside the sandbox: ok
+  (119.9 s); the CLI adapter changed (S9b).
+- New tests RED then GREEN: `TestLabelFilterString`, the UTF-8 cases of
+  `TestParseIDLabel`, `TestResolveRefusesAnIDLabelFlagThatIsNotValidUTF8`,
+  the `ResolveRestart` ignored-selector tests, `TestWarnIgnoredSelector`,
+  `TestRestartWarnsOfASelectorValueItIgnores`.
+- Left out: the other e2e tests (their inputs changed only through the
+  CLI adapter's argument type, whose argv is unchanged and covered by
+  the watch tests); Markdown lint (none configured); `bats scripts/` (no
+  script changed).
+
+Process notes: the Go build caches of earlier sessions filled the
+temporary directory's quota; two of them were deleted on the user's
+answer. Step 6 was split into a settings part and a stop part, as the
+stop tests need sockets outside the sandbox. The suggested skills
+`golang-testing`, `golang-error-handling`, `golang-naming` and
+`golang-concurrency` were loaded after steps 1-4.

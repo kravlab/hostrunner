@@ -44,5 +44,5 @@ no new seam.
   `go build ./...`; `go test -count=1` of the changed packages and the
   packages importing them; e2e `TestDevcontainerTwoConfigs` (step 4
   changes the CLI adapter).
-- [ ] 9. Commit the fixes; append `## Branch review` to
+- [x] 9. Commit the fixes; append `## Branch review` to
   `docs/handoffs/feat-container-selector.md` and commit it.
