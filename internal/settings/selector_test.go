@@ -314,6 +314,7 @@ func TestResolveRefusesAConfigFileOtherThanTheIDLabels(t *testing.T) {
 // ArmSettings and AllowedSettings carry each key of the container selector
 // that is set: id_label as a JSON array of its entries sorted without
 // repeats, so that the same selector in any order writes the same string,
+// the characters YAML reads only escaped written as \u escapes,
 // config_file as its absolute path and devcontainer_id as given. A key
 // that is not set is left out.
 func TestArmAndAllowedSettingsCarryTheSelectorWhenSet(t *testing.T) {
@@ -326,6 +327,7 @@ func TestArmAndAllowedSettingsCarryTheSelectorWhenSet(t *testing.T) {
 		{"unset", nil, map[string]string{}},
 		{"id labels", []string{"--id-label", "b=2", "--id-label", "a=1,x", "--id-label", "b=2"}, map[string]string{"id_label": `["a=1,x","b=2"]`}},
 		{"id labels in another order", []string{"--id-label", "a=1,x", "--id-label", "b=2"}, map[string]string{"id_label": `["a=1,x","b=2"]`}},
+		{"id label YAML reads only escaped", []string{"--id-label", "a=\x7f\u0085\ufffe"}, map[string]string{"id_label": `["a=\u007f\u0085\ufffe"]`}},
 		{"config file", []string{"--config-file", "c/devcontainer.json"}, map[string]string{"config_file": "/w/c/devcontainer.json"}},
 		{"devcontainer id", []string{"--devcontainer-id", devcontainerID}, map[string]string{"devcontainer_id": devcontainerID}},
 	} {

@@ -1088,9 +1088,16 @@ func (e env) expectRunning(t *testing.T, container string) {
 	}
 }
 
-// settle is how long a daemon that does not pick a container may be given
-// to notice it: a few of its polls (2 s by default).
-const settle = 6 * time.Second
+// selectorPoll is the poll interval of the agent's daemon in the selector
+// cases, given as HOSTRUNNER_POLL_INTERVAL, which up, allow and restart
+// all read: poll_interval is in the allow, and restart does not take it
+// from the running daemon, so an up flag would leave the restarted daemon
+// another interval than the one allowed.
+const selectorPoll = 500 * time.Millisecond
+
+// settle is how long a daemon that does not pick a container is given to
+// notice it: a dozen of its polls (see selectorPoll).
+const settle = 12 * selectorPoll
 
 // testTwoConfigs brings up the agent's container with its `hostrunner up`
 // (see newTwoConfigsWorkspace) and then the everyday container, which starts
@@ -1100,13 +1107,17 @@ const settle = 6 * time.Second
 // everyday container worded as another container, by its name, which also
 // shows that the daemon sees the client's process in the host's PID
 // namespace. Without refused the selector keeps the daemon to the agent's
-// container: once the daemon has had a few polls to notice the everyday
-// container, which is still running, its log never names it and hostrun runs
-// in the host workspace.
+// container: once the daemon, polling every selectorPoll, has had settle to
+// notice the everyday container, which is still running, its log never names
+// it and hostrun runs in the host workspace; so it stays after `hostrunner
+// restart`, whose new daemon keeps the selector of the old one.
 func testTwoConfigs(t *testing.T, e env, refused bool) {
 	t.Cleanup(func() { e.cleanUp(t) })
 	everyday := e
 	everyday.config = filepath.Join(e.ws, ".devcontainer", "devcontainer.json")
+	if !refused {
+		e.extra = append(e.extra, "HOSTRUNNER_POLL_INTERVAL="+selectorPoll.String())
+	}
 
 	e.config = filepath.Join(e.ws, agentConfigRel)
 	e.allowAfterRefusedUp(t)
@@ -1125,6 +1136,20 @@ func testTwoConfigs(t *testing.T, e env, refused bool) {
 		e.expectHostrunWorks(t)
 		if log := daemonLog(t, runtimeDir); strings.Contains(log, name) {
 			t.Fatalf("the daemon log names the everyday container %q:\n%s", name, log)
+		}
+		before := daemonStarts(t, runtimeDir)
+		// By its path: exec resolves a bare name with the test's own PATH,
+		// not e.vars()'s, and would find an installed hostrunner.
+		if _, err := run(t, e.vars(), filepath.Join(e.bin, "hostrunner"), "restart", "--dir", runtimeDir); err != nil {
+			t.Fatalf("hostrunner restart: %v", err)
+		}
+		if n := daemonStarts(t, runtimeDir); n != before+1 {
+			t.Fatalf("%d daemon starts, want %d (restarted)", n, before+1)
+		}
+		time.Sleep(settle)
+		e.expectHostrunWorks(t)
+		if log := daemonLog(t, runtimeDir); strings.Contains(log, name) {
+			t.Fatalf("after the restart, the daemon log names the everyday container %q:\n%s", name, log)
 		}
 	}
 	e.expectRunning(t, everydayContainer)

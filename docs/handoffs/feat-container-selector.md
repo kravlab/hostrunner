@@ -531,3 +531,72 @@ restart_test}.go`, `internal/stop/{stop,restart_test}.go`,
 
 `code-review`, `review-feedback`, `code-quality`, `investigation`,
 `golang-testing`, `golang-cli`, `golang-error-handling`.
+
+## Review of #203 (code-review, Standards and Spec axes)
+
+Fixed point `53499c4`, reviewed commit `65beb19`. Fix decision: "Fix
+all confirmed findings". Plan:
+`docs/plans/container-selector-restart-review-fixes.md`.
+
+Confirmed and fixed:
+- S1 and S2: `withoutOptional` and `reportedLayer` picked the selector
+  keys by `key.optional`, one rule in five places under a name that did
+  not say so. The field is now `key.selector`, the method
+  `withoutSelector`.
+- P1: `--id-label devcontainer.config_file=<b>` against the running
+  daemon's `config_file` was untested; test
+  `TestResolveRestartRefusesAnIDLabelOtherThanTheRunningDaemonsConfigFile`
+  (RED by a temporary mutation).
+- P8: the round trip of a reported `id_label` was untested; test
+  `TestResolveRestartKeepsTheRunningDaemonsIDLabelsAsTheyAre`. It found a
+  defect: DEL, the C1 controls and U+FFFE/U+FFFF failed the restart
+  (`yaml: control characters are not allowed`) and U+0085 became a space,
+  as `formatList` wrote JSON its kind's `parse` (YAML) cannot read back.
+  On the user's answer (option A, over decoding JSON in `reportedLayer`
+  or accepting JSON in `parseList`) `formatList` writes those characters
+  as `\u` escapes (`escapeForYAML`); a case of
+  `TestArmAndAllowedSettingsCarryTheSelectorWhenSet` checks the text. An
+  allow recorded for such a label no longer matches and needs a new
+  `hostrunner allow`.
+- P2: the selector cases of the e2e test waited a fixed 6 s of default
+  polls. The agent's daemon now polls every 500 ms and `settle` is 12
+  polls. On the user's answer the interval is `HOSTRUNNER_POLL_INTERVAL`
+  (`env.extra`), not an up flag: `poll_interval` is in the allow and
+  restart does not take it from the running daemon.
+- P3: the selector cases now run `hostrunner restart` and check again
+  that hostrun works and the log does not name the everyday container.
+  RED by a mutation that drops the reported selector: the restart fails
+  (exit 1, the allow check seeing the changed selector), so the restart
+  step, not the log check after it, catches a lost selector.
+- P4, P5, P7: the three restart decisions recorded in a comment on #203.
+- Docs: `docs/specs/container-selector.md` (`## End-to-end test`, the
+  `id_label` format), doc comments of `kind.format`, `formatList`.
+
+Rejected as erroneous, not fixed:
+- S3: the handoff file is a log of phases, each section with its fixed
+  point; it was created by `721ac0c`, not by `65beb19`.
+- P6: the plan and handoff files are required by the workflow; the
+  removed `## Out of scope` held only #203 itself.
+
+Found on the way, not fixed: an `id_label` entry with invalid UTF-8 is
+accepted by `up` (a flag), but `json.Marshal` writes it as U+FFFD, so
+restart keeps a different label without an error (shown by a temporary
+test case).
+
+Process notes: the suggested skills `golang-testing`, `golang-cli` and
+`golang-error-handling` were loaded after the first edits of step 1;
+the Edit tool wrote U+FFFE as raw bytes into a raw string literal, found
+by the failing test and replaced by its escape.
+
+Checks of the fixes:
+- `gofmt -l cmd internal e2e`: clean; `go vet ./...` and `go vet -tags
+  e2e ./...`: ok.
+- `go test -count=1` of `internal/settings` and the packages that import
+  it (cmd/hostrunner, allow, client, daemon, hostterm, launch, stop):
+  ok, outside the sandbox for the unix sockets.
+- `go test -tags e2e -count=1 -run TestDevcontainerTwoConfigs ./e2e/` on
+  docker, outside the sandbox: PASS (88.9 s); podman skipped (opt-in).
+- Left out: the other e2e tests (their inputs changed only through
+  `internal/settings`, whose list format changed for characters they do
+  not use); Markdown lint (none configured); `bats scripts/` (no script
+  changed).

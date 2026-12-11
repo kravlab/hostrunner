@@ -216,7 +216,7 @@ func (s Settings) ArmSettings() map[string]string {
 	out := make(map[string]string, len(daemonKeys))
 	for _, k := range daemonKeys {
 		v := k.get(&s)
-		if k.optional && isUnset(v) {
+		if k.selector && isUnset(v) {
 			continue
 		}
 		out[k.name] = k.kind.format(v)
@@ -224,8 +224,8 @@ func (s Settings) ArmSettings() map[string]string {
 	return out
 }
 
-// isUnset says whether v, the value of an optional key, is the one no
-// source sets: an empty string or list.
+// isUnset says whether v, the value of a key of the container selector,
+// is the one no source sets: an empty string or list.
 func isUnset(v any) bool {
 	switch v := v.(type) {
 	case string:
@@ -243,7 +243,7 @@ func isUnset(v any) bool {
 // every other name, including one that names no key.
 func OmittedWhenUnset(name string) bool {
 	k, ok := lookup(name)
-	return ok && k.optional
+	return ok && k.selector
 }
 
 // AllowedSettings returns the daemon settings the allow covers, written as
@@ -316,11 +316,12 @@ type key struct {
 	// compares, but the allow neither records nor compares: changing it
 	// never needs a new `hostrunner allow`.
 	outsideAllow bool
-	// optional marks a daemon key with no value when no source sets it (a
-	// key of the container selector): unset, it is left out of ArmSettings
+	// selector marks a key of the container selector, a daemon key with no
+	// value when no source sets it: unset, it is left out of ArmSettings
 	// and AllowedSettings, so that arms and allows without it stay as they
-	// were.
-	optional bool
+	// were; restart takes it from the running daemon, not from the files
+	// or the variables (see Flags.ResolveRestart).
+	selector bool
 	// arg names the flag's argument in usages, instead of the kind: the
 	// <name=value> of [--id-label <name=value>]...; empty for the kind.
 	arg string
@@ -430,18 +431,18 @@ var keys = []key{
 		field: func(s *Settings) any { return &s.MountCheck },
 	},
 	{
-		name: idLabelKey, kind: kindList, scope: scopeDaemon, optional: true, arg: "name=value",
+		name: idLabelKey, kind: kindList, scope: scopeDaemon, selector: true, arg: "name=value",
 		usage: "an id label the containers must carry, as the devcontainer tooling's --id-label; repeat for each (HOSTRUNNER_ID_LABEL: a YAML list, [a=b, c=d])",
 		field: func(s *Settings) any { return &s.IDLabels },
 		valid: checkIDLabels,
 	},
 	{
-		name: ConfigFileKey, kind: kindPath, scope: scopeDaemon, optional: true, flagInWorkspace: true,
+		name: ConfigFileKey, kind: kindPath, scope: scopeDaemon, selector: true, flagInWorkspace: true,
 		usage: "the devcontainer config whose containers to pick, relative to the workspace",
 		field: func(s *Settings) any { return &s.ConfigFile },
 	},
 	{
-		name: devcontainerIDKey, kind: kindString, scope: scopeDaemon, optional: true, arg: "id",
+		name: devcontainerIDKey, kind: kindString, scope: scopeDaemon, selector: true, arg: "id",
 		usage: "the devcontainer id, ${devcontainerId}, the containers must have",
 		field: func(s *Settings) any { return &s.DevcontainerID },
 		valid: func(v any) error { return selector.CheckDevcontainerID(v.(string)) },
@@ -685,12 +686,11 @@ func (l layer) only(in scopes) layer {
 	return out
 }
 
-// withoutOptional is l without the optional keys, those of the container
-// selector.
-func (l layer) withoutOptional() layer {
+// withoutSelector is l without the keys of the container selector.
+func (l layer) withoutSelector() layer {
 	out := layer{}
 	for name, v := range l {
-		if k, _ := lookup(name); !k.optional {
+		if k, _ := lookup(name); !k.selector {
 			out[name] = v
 		}
 	}
@@ -735,7 +735,7 @@ func resolve(in scopes, flags layer, hostNamed, workspaceNamed, workspace string
 	sources := []sourced{common, section, wsFile, {vars, key.variable}}
 	if running != nil {
 		for i := range sources {
-			sources[i].layer = sources[i].layer.withoutOptional()
+			sources[i].layer = sources[i].layer.withoutSelector()
 		}
 		sources = append(sources, *running)
 	}
@@ -758,7 +758,7 @@ func reportedLayer(in scopes, reported map[string]string) (sourced, error) {
 	src := sourced{layer{}, func(k key) string { return "the running daemon: " + k.name }}
 	for _, k := range keysOf(in...) {
 		raw, ok := reported[k.name]
-		if !k.optional || !ok {
+		if !k.selector || !ok {
 			continue
 		}
 		v, err := k.parse(raw)

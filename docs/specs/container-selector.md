@@ -135,7 +135,10 @@ file) of what it refuses:
   a flag sets it.
 - In the arm settings `id_label` is a JSON array of its entries, sorted
   and without repeats: the same labels in another order are the same
-  selector.
+  selector. The characters YAML reads only escaped (DEL, the C1 controls,
+  U+FFFE and U+FFFF) are written as `\u` escapes, so that restart reads
+  the array the running daemon reports back as a YAML flow sequence, as
+  it reads `HOSTRUNNER_ID_LABEL` (see [Restart](#restart)).
 - A daemon steps aside for a new one when the selector changes, and when
   an arm that carries settings lacks a selector key the daemon has (the
   selector was dropped). An arm without settings, from an `up` that
@@ -296,7 +299,13 @@ runtime:
   client's PID in the host's PID namespace.
 - `--config-file .devcontainer/agent/devcontainer.json`, and separately
   `--devcontainer-id ${devcontainerId}`: `hostrun pwd` succeeds while the
-  everyday container runs, and the daemon log never names it.
+  everyday container runs, and the daemon log never names it; so it stays
+  after `hostrunner restart`, which starts a new daemon keeping the
+  selector. In these cases the daemon polls every 500 ms
+  (`HOSTRUNNER_POLL_INTERVAL`, which up, allow and restart all read, as
+  `poll_interval` is in the allow and restart does not take it from the
+  running daemon), and the test gives it a dozen polls to notice the
+  everyday container before each check.
 
 Deviation: the agent's container is brought up first and the everyday one
 after the daemon's arm. The watcher arms a container that started after

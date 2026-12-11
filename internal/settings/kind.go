@@ -177,7 +177,8 @@ func (k kind) checked(v any, raw string) (any, error) {
 // format writes v, a value of kind k, as a settings file writes it:
 // `1m30s`, `true`, a path, `3`; a list as a JSON array of its entries,
 // sorted and without repeats, so that lists of the same entries in any
-// order write the same string: `["a=b","c=d"]`.
+// order write the same string: `["a=b","c=d"]`, the characters YAML reads
+// only escaped written as \u escapes (see escapeForYAML).
 func (k kind) format(v any) string { return k.spec().format(v) }
 
 // checkPositiveDuration refuses a duration at or below zero.
@@ -263,11 +264,31 @@ func formatCount(v any) string { return strconv.Itoa(v.(int)) }
 func formatString(v any) string { return v.(string) }
 
 // formatList writes v, a []string, as a JSON array of its entries, sorted
-// and without repeats.
+// and without repeats, the characters YAML allows only escaped written as
+// \u escapes (see escapeForYAML), so that parseList, which reads YAML,
+// reads it back.
 func formatList(v any) string {
 	b, err := json.Marshal(slices.Compact(slices.Sorted(slices.Values(v.([]string)))))
 	if err != nil {
 		panic(fmt.Sprintf("settings: list %q: %v", v, err)) // strings always marshal
 	}
-	return string(b)
+	return escapeForYAML(string(b))
+}
+
+// escapeForYAML writes each character of s, a JSON text, that YAML reads
+// only escaped but json.Marshal leaves as it is (DEL, the C1 controls,
+// U+FFFE and U+FFFF; YAML refuses them, or, U+0085, reads it as a line
+// break) as a JSON \u escape, which a YAML double-quoted scalar reads as
+// that character. Such characters stand only inside JSON strings, so the
+// text means the same as JSON.
+func escapeForYAML(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r >= 0x7f && r <= 0x9f || r == 0xfffe || r == 0xffff {
+			fmt.Fprintf(&b, `\u%04x`, r)
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }

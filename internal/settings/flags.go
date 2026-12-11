@@ -242,7 +242,7 @@ func (f *Flags) ResolveRestart(getenv func(string) string, workspace string, run
 }
 
 // ResolveAsGiven is Resolve, except that when the flags set every key
-// serve takes but the optional ones (the container selector's) neither
+// serve takes but those of the container selector neither
 // the variables nor any file is read: a daemon its `up` started with
 // every setting as a flag runs with them as given, its container
 // selector unset unless a flag sets it. It returns the Settings alone:
@@ -254,7 +254,7 @@ func (f *Flags) ResolveAsGiven(getenv func(string) string, workspace string) (Se
 		return Settings{}, err
 	}
 	for _, k := range keysOf(scopeDaemon) {
-		if _, given := flags[k.name]; !given && !k.optional {
+		if _, given := flags[k.name]; !given && !k.selector {
 			r, err := resolve(in, flags, f.file, f.workspaceFile, workspace, getenv, nil)
 			return r.Settings, err
 		}

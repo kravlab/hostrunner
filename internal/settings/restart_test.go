@@ -203,3 +203,53 @@ func TestResolveRestartRefusesAConfigFileOtherThanTheRunningDaemonsIDLabel(t *te
 		t.Fatalf("got %v, a flag error; the id label is not a flag", err)
 	}
 }
+
+// --id-label with an entry devcontainer.config_file=... naming another
+// devcontainer config than the running daemon's config_file is an error
+// naming both sources; it is no *FlagError, as the config file is not a
+// flag.
+func TestResolveRestartRefusesAnIDLabelOtherThanTheRunningDaemonsConfigFile(t *testing.T) {
+	running := map[string]string{"config_file": "/a/devcontainer.json"}
+	f := parseWith(t, (*settings.Flags).RegisterRestart, "--id-label", "devcontainer.config_file=/b/devcontainer.json")
+	_, err := f.ResolveRestart(env(nil), noWorkspace, running)
+	want := `the running daemon: config_file and --id-label: config file "/a/devcontainer.json" and id label "devcontainer.config_file=/b/devcontainer.json" name different devcontainer configs`
+	if err == nil || err.Error() != want {
+		t.Fatalf("got %v, want %q", err, want)
+	}
+	if _, isFlag := errors.AsType[*settings.FlagError](err); isFlag {
+		t.Fatalf("got %v, a flag error; the config file is not a flag", err)
+	}
+}
+
+// The id labels the running daemon reports, as ArmSettings writes them (a
+// JSON array), come back unchanged, whatever characters a YAML flow
+// sequence treats specially they hold.
+func TestResolveRestartKeepsTheRunningDaemonsIDLabelsAsTheyAre(t *testing.T) {
+	tests := []struct {
+		name  string
+		entry string
+	}{
+		{"comma", "a=b,c"},
+		{"colon and space", "a=b: c"},
+		{"hash", "a=#b"},
+		{"double quotes", `a="b"`},
+		{"html characters JSON escapes", "a=<b&c>"},
+		{"backslash", `a=b\c`},
+		{"brackets and braces", "a=[b]{c}"},
+		{"empty value", "a="},
+		{"delete, which YAML allows only escaped", "a=b\x7fc"},
+		{"a C1 control, which YAML allows only escaped", "a=b\u0086c"},
+		{"next line, a line break to YAML", "a=b\u0085c"},
+		{"noncharacters, which YAML allows only escaped", "a=b\ufffec\uffff"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			daemon := defaults
+			daemon.IDLabels = []string{tt.entry}
+			got, err := parseWith(t, (*settings.Flags).RegisterRestart).ResolveRestart(env(nil), noWorkspace, daemon.ArmSettings())
+			if err != nil || !slices.Equal(got.IDLabels, []string{tt.entry}) {
+				t.Fatalf("got %q, %v; want %q", got.IDLabels, err, []string{tt.entry})
+			}
+		})
+	}
+}
