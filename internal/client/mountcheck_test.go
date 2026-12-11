@@ -24,8 +24,8 @@ const mountCheckOffHint = "mount_check: false in the host settings file, HOSTRUN
 // What hostrun prints for a command the mount check refuses.
 const (
 	mountCheckPendingText    = "hostrun: the mount check has not run yet: the daemon has not attached to the container; retry\n"
-	mountCheckWritableText   = "hostrun: the container can write /workspaces/app/.devcontainer, so it could change the daemon's configuration: every command is refused until it is mounted read-only; a human on the host can turn the mount check off: " + mountCheckOffHint + "\n"
-	mountCheckUnreadableText = "hostrun: the daemon cannot read the container's mounts to check them: every command is refused; a human on the host can turn the mount check off: " + mountCheckOffHint + "\n"
+	mountCheckWritableText   = "hostrun: the container c0ffee can write /workspaces/app/.devcontainer, so it could change the daemon's configuration: every command is refused until it is mounted read-only; a human on the host can turn the mount check off: " + mountCheckOffHint + "\n"
+	mountCheckUnreadableText = "hostrun: the daemon cannot read the mounts of the container c0ffee to check them: every command is refused; a human on the host can turn the mount check off: " + mountCheckOffHint + "\n"
 	mountCheckFailedNotice   = "the mount check failed, so the daemon refuses every command: "
 )
 
@@ -126,12 +126,12 @@ func TestMountCheckUnreadableRefusesCommands(t *testing.T) {
 }
 
 // A mount the daemon cannot resolve, or any other failure, refuses every
-// command.
+// command, naming the container when the failure has one.
 func TestMountCheckOtherFailuresRefuseCommands(t *testing.T) {
-	const text = "hostrun: the daemon cannot check the container's mounts: every command is refused; a human on the host can turn the mount check off: " + mountCheckOffHint + "\n"
-	for _, failure := range []error{
-		&mountcheck.UnresolvableError{Container: "c0ffee", Path: "/srv/missing", Err: os.ErrNotExist},
-		errors.New("the runtime failed"),
+	const refused = ": every command is refused; a human on the host can turn the mount check off: " + mountCheckOffHint + "\n"
+	for failure, text := range map[error]string{
+		&mountcheck.UnresolvableError{Container: "c0ffee", Path: "/srv/missing", Err: os.ErrNotExist}: "hostrun: the daemon cannot check the mounts of the container c0ffee" + refused,
+		errors.New("the runtime failed"): "hostrun: the daemon cannot check the mounts of the container" + refused,
 	} {
 		var log lockedBuffer
 		h := startMountCheckingDaemon(t, &log)

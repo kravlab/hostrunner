@@ -11,17 +11,26 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kravlab/hostrunner/internal/selector"
 	"github.com/kravlab/hostrunner/internal/watch"
 )
 
 // Runtime is a watch.Runtime whose containers a test starts, stops and
-// removes, as docker would, and whose volumes it sets. Each start gives a
-// container a new pid, that of its init process, whose live mount table a
-// test sets (see MountTable). Its zero value has no containers and no
-// volumes.
+// removes, as docker would, and whose names, labels and volumes it sets.
+// Each start gives a container a new pid, that of its init process, whose
+// live mount table a test sets (see MountTable). Its zero value has no
+// containers and no volumes.
+//
+// A container whose labels no test set (see SetLabels) belongs to every
+// workspace: Containers lists it for any filter, carrying the one label
+// the filter names. So a test that follows a single devcontainer starts
+// its containers as they are, whatever workspace its watcher follows, and
+// only a test that tells devcontainers apart sets labels.
 type Runtime struct {
 	mu         sync.Mutex
 	containers []watch.Container
+	names      map[string]string             // by container ID; outlives Remove
+	labels     map[string]map[string]string  // by container ID; outlives Remove
 	mounts     map[string][]watch.Mount      // by container ID; outlives Remove
 	mountsErr  map[string]bool               // IDs whose mounts fail to read
 	tables     map[string][]watch.MountPoint // by container ID; outlives Remove
@@ -41,13 +50,19 @@ type hold struct {
 	entered, released chan struct{}
 }
 
-// Containers returns the containers in every state, or an error while the
-// runtime is failing. A call that Panic catches panics instead. A call
-// that Hold catches answers once released, with the state at that time.
+// Containers returns the containers in every state that the label filter
+// selects, or an error while the runtime is failing. As docker's `--filter
+// label=...`, a filter selects the containers carrying its label with its
+// value, or with any value when it has AnyValue set; a container whose
+// labels no test set is selected by every filter and carries the filter's
+// label alone (its value empty with AnyValue). Each carries a copy of its
+// labels and the name SetName set.
+// A call that Panic catches panics instead. A call that Hold catches
+// answers once released, with the state at that time.
 // Each "volume" mount carries a copy of the volume SetVolume set for its
 // name, or, for a volume none set or one FailVolume fails, a VolumeErr, as
 // watch.CLI reports a volume it cannot inspect.
-func (r *Runtime) Containers(context.Context, string) ([]watch.Container, error) {
+func (r *Runtime) Containers(_ context.Context, filter selector.LabelFilter) ([]watch.Container, error) {
 	r.mu.Lock()
 	if v := r.panicValue; v != nil {
 		r.panicValue = nil
@@ -66,7 +81,18 @@ func (r *Runtime) Containers(context.Context, string) ([]watch.Container, error)
 	if r.failing {
 		return nil, errors.New("runtime unavailable")
 	}
-	out := slices.Clone(r.containers)
+	name, value, hasValue := filter.Name, filter.Value, !filter.AnyValue
+	var out []watch.Container
+	for _, c := range r.containers {
+		labels, ok := r.labels[c.ID]
+		if !ok {
+			labels = map[string]string{name: value}
+		} else if v, carries := labels[name]; !carries || hasValue && v != value {
+			continue
+		}
+		c.Name, c.Labels = r.names[c.ID], maps.Clone(labels)
+		out = append(out, c)
+	}
 	for i := range out {
 		out[i].Mounts = slices.Clone(r.mounts[out[i].ID])
 		if r.mountsErr[out[i].ID] {
@@ -107,6 +133,16 @@ func (r *Runtime) MountTable(_ context.Context, pid int) ([]watch.MountPoint, er
 		table = append(table, watch.MountPoint{Path: m.PointPath(), ReadOnly: m.ReadOnly})
 	}
 	return table, nil
+}
+
+// ProcessExists reports whether pid is the pid of a running container: any
+// other pid, as the old one of a restarted container, one of a stopped or
+// removed container, or 0, is a process that is gone, as MountTable finds
+// it. It reads no table.
+func (r *Runtime) ProcessExists(pid int) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.ContainsFunc(r.containers, func(c watch.Container) bool { return c.Runs() && c.Pid == pid })
 }
 
 // SetMountTable sets the live mount table of the init process of the
@@ -165,6 +201,32 @@ func (r *Runtime) FailVolume(name string, failing bool) {
 		r.volumesErr = make(map[string]bool)
 	}
 	r.volumesErr[name] = failing
+}
+
+// SetName sets the name of the container id, which Containers reports. It
+// is kept across Start and Stop; for an id that does not exist yet it is
+// remembered and applies once it starts. A container no name was set for
+// reports none.
+func (r *Runtime) SetName(id, name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.names == nil {
+		r.names = make(map[string]string)
+	}
+	r.names[id] = name
+}
+
+// SetLabels sets the labels of the container id, name to value, which
+// Containers reports and filters by. They are kept across Start and Stop;
+// for an id that does not exist yet they are remembered and apply once it
+// starts.
+func (r *Runtime) SetLabels(id string, labels map[string]string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.labels == nil {
+		r.labels = make(map[string]map[string]string)
+	}
+	r.labels[id] = maps.Clone(labels)
 }
 
 // SetMounts sets the mounts Containers reports for the container id. They

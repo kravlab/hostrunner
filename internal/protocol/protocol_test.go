@@ -4,8 +4,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -99,11 +104,11 @@ func TestDecodeJSONRejectsMalformedPayload(t *testing.T) {
 }
 
 func TestReadFrameAcceptsUpToTheLastFrameType(t *testing.T) {
-	if _, err := ReadFrame(bytes.NewReader([]byte{byte(FrameEnding), 0, 0, 0, 0})); err != nil {
-		t.Fatalf("FrameEnding: %v", err)
+	if _, err := ReadFrame(bytes.NewReader([]byte{byte(FrameDaemonWarning), 0, 0, 0, 0})); err != nil {
+		t.Fatalf("FrameDaemonWarning: %v", err)
 	}
-	if _, err := ReadFrame(bytes.NewReader([]byte{byte(FrameEnding) + 1, 0, 0, 0, 0})); !errors.Is(err, ErrUnknownFrameType) {
-		t.Fatalf("the type after FrameEnding: got %v, want ErrUnknownFrameType", err)
+	if _, err := ReadFrame(bytes.NewReader([]byte{byte(FrameDaemonWarning) + 1, 0, 0, 0, 0})); !errors.Is(err, ErrUnknownFrameType) {
+		t.Fatalf("the type after FrameDaemonWarning: got %v, want ErrUnknownFrameType", err)
 	}
 }
 
@@ -115,12 +120,61 @@ func TestFrameTypesKeepTheirWireValues(t *testing.T) {
 		FrameRunning: 31, FrameRunningList: 32, FrameStop: 33, FrameStopping: 34,
 		FrameRulesReread: 35, FrameRunStarted: 36, FrameRunOutput: 37, FrameRunEnded: 38,
 		FrameMountCheckFailed: 39, FrameRulesNotAllowed: 40, FrameAddDaemon: 41, FrameDaemonAdded: 42,
-		FrameEnding: 43,
+		FrameEnding: 43, FrameDaemonWarning: 44,
 	} {
 		if byte(typ) != want {
 			t.Errorf("frame %v has value %d, want %d", typ, byte(typ), want)
 		}
 	}
+}
+
+// lastFrameType bounds the frame types ReadFrame accepts and is set by
+// hand, so a frame declared after it would be refused without a word.
+func TestLastFrameTypeIsTheLastFrameDeclared(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "protocol.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse protocol.go: %v", err)
+	}
+	var lastDeclared, lastNamed string
+	for _, decl := range file.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.CONST {
+			continue
+		}
+		if !startsFrameTypeGroup(gen) {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			vs := spec.(*ast.ValueSpec)
+			for i, name := range vs.Names {
+				switch {
+				case name.Name == "lastFrameType":
+					if id, ok := vs.Values[i].(*ast.Ident); ok {
+						lastNamed = id.Name
+					}
+				case strings.HasPrefix(name.Name, "Frame"):
+					lastDeclared = name.Name
+				}
+			}
+		}
+	}
+	if lastNamed == "" || lastDeclared == "" {
+		t.Fatalf("found lastFrameType = %q and last frame %q in protocol.go", lastNamed, lastDeclared)
+	}
+	if lastNamed != lastDeclared {
+		t.Errorf("lastFrameType is %s, but the last frame declared is %s: set lastFrameType to the new last frame", lastNamed, lastDeclared)
+	}
+}
+
+// startsFrameTypeGroup reports whether the first constant of the group
+// is declared with the type FrameType, as FrameRequest is.
+func startsFrameTypeGroup(gen *ast.GenDecl) bool {
+	vs, ok := gen.Specs[0].(*ast.ValueSpec)
+	if !ok {
+		return false
+	}
+	id, ok := vs.Type.(*ast.Ident)
+	return ok && id.Name == "FrameType"
 }
 
 func TestDaemonInfoOfOlderDaemonDoesNotStop(t *testing.T) {
@@ -237,6 +291,33 @@ func TestRulesNotAllowedWireFormat(t *testing.T) {
 	}
 	if want := (RulesNotAllowed{Digest: "d", Settings: true, NotChecked: true}); n != want {
 		t.Fatalf("got %+v, want %+v", n, want)
+	}
+}
+
+// The JSON names of the daemon's warnings are the contract between
+// versions: a daemon's DaemonInfo, a session's Serve and the frame of a
+// warning.
+func TestDaemonWarningWireFormat(t *testing.T) {
+	var info DaemonInfo
+	if err := DecodeJSON(Frame{Type: FrameDaemonInfo, Payload: []byte(`{"version":1,"warnings":["a","b"]}`)}, &info); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"a", "b"}; !slices.Equal(info.Warnings, want) {
+		t.Fatalf("got Warnings %q, want %q", info.Warnings, want)
+	}
+	var sv Serve
+	if err := DecodeJSON(Frame{Type: FrameServe, Payload: []byte(`{"warnings":true}`)}, &sv); err != nil {
+		t.Fatal(err)
+	}
+	if want := (Serve{Warnings: true}); sv != want {
+		t.Fatalf("got %+v, want %+v", sv, want)
+	}
+	var w DaemonWarning
+	if err := DecodeJSON(Frame{Type: FrameDaemonWarning, Payload: []byte(`{"text":"t"}`)}, &w); err != nil {
+		t.Fatal(err)
+	}
+	if want := (DaemonWarning{Text: "t"}); w != want {
+		t.Fatalf("got %+v, want %+v", w, want)
 	}
 }
 

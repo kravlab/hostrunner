@@ -126,10 +126,27 @@ give one.
 _Avoid_: rearm
 
 **Armed container**:
-The container the last arm was for: one started after the
-arm or, when none starts, a container started before it
-that is still running a grace after it.
+A container the last arm was for, among those the container
+selector picks: one started after the arm or, when none starts,
+one started before it that is still running a grace after it.
+A daemon may have several.
 _Avoid_: current container, the devcontainer
+
+**Container selector**:
+What a daemon tells its devcontainer's containers from the other
+containers of the workspace by: id labels a container must all
+carry and, optionally, a devcontainer id it must have; without
+one, the workspace's `devcontainer.local_folder` label alone.
+_Avoid_: filter, matcher, label filter
+
+**Id label**:
+A `name=value` container label by which the devcontainer tooling
+finds the container of one devcontainer config; by default the
+workspace folder and the config file.
+
+**Devcontainer id**:
+The devcontainer tooling's digest of a container's id labels, the
+`${devcontainerId}` of a devcontainer config.
 
 **Waiting**:
 The daemon's state between an arm and finding its armed
@@ -242,7 +259,7 @@ _Avoid_: approval request (one command waiting for a human's answer)
 
 **Mount check**:
 The daemon's check, on attach and again before each request, that its
-armed container cannot write the files that configure the workspace's
+armed containers cannot write the files that configure the workspace's
 devcontainer and daemon, through a bind mount or a volume that binds a
 host directory, and that it meets the mount requirements of the rules
 that start the request. A human on the host may turn it off for a
@@ -323,7 +340,8 @@ let through. Runs the rules allow are not approved runs.
 What the daemon tells an approval session of its own accord, not
 as the outcome of what the human typed: an approved run's start
 line or summary, a reread of the rules, rules or daemon settings
-changed but not allowed, a mount check that starts failing.
+changed but not allowed, a mount check that starts failing, a
+warning about the armed containers.
 _Avoid_: message, event
 
 **Approval socket**:

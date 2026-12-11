@@ -292,11 +292,11 @@ var requirementFailures = map[string]struct {
 }{
 	"not mounted": {
 		&mountcheck.NotMountedError{RequirementFailure: mountcheck.RequirementFailure{Container: "c0ffee", Path: ".git", ContainerPath: "/workspaces/app/.git"}},
-		`the container does not have /workspaces/app/.git as a mount point of its own, which rule "echo" requires: the command is refused until it is mounted; a human on the host can turn the mount check off: turn it off`,
+		`the container c0ffee does not have /workspaces/app/.git as a mount point of its own, which rule "echo" requires: the command is refused until it is mounted; a human on the host can turn the mount check off: turn it off`,
 	},
 	"writable": {
 		&mountcheck.ReadOnlyRequirementError{RequirementFailure: mountcheck.RequirementFailure{Container: "c0ffee", Path: ".git/config", ContainerPath: "/workspaces/app/.git/config"}, Source: "/host/app/.git/config"},
-		`the container can write /workspaces/app/.git/config, which rule "echo" requires to be read-only: the command is refused until it is mounted read-only; a human on the host can turn the mount check off: turn it off`,
+		`the container c0ffee can write /workspaces/app/.git/config, which rule "echo" requires to be read-only: the command is refused until it is mounted read-only; a human on the host can turn the mount check off: turn it off`,
 	},
 }
 
@@ -344,9 +344,9 @@ func TestAnUncheckableMountRequirementRefusesTheRulesCommand(t *testing.T) {
 	check := requirementsSeen{result: unresolvableRequirement}
 	s, _ := mountCheckServer(t, check.check)
 
-	r := s.mount.requestRefusal(context.Background(), echoRule)
+	r := s.mount.requestRefusal(context.Background(), nil, echoRule)
 
-	const want = `the daemon cannot check the mounts rule "echo" requires: the command is refused; a human on the host can turn the mount check off: turn it off`
+	const want = `the daemon cannot check the mounts of the container that rule "echo" requires: the command is refused; a human on the host can turn the mount check off: turn it off`
 	if r == nil || r.code != protocol.ExitRejected || r.message != want {
 		t.Fatalf("got %+v, want code %d, %q", r, protocol.ExitRejected, want)
 	}
@@ -359,7 +359,7 @@ func TestAnUncheckableMountRequirementIsNoticedWithItsRule(t *testing.T) {
 	s, peer := mountCheckServer(t, check.check)
 	frames := collectFrames(peer)
 
-	s.mount.requestRefusal(context.Background(), echoRule)
+	s.mount.requestRefusal(context.Background(), nil, echoRule)
 
 	want := []protocol.MountCheckFailed{{Error: unresolvableRequirement.Error(), Rule: "echo"}}
 	if got := noticedFailures(t, s, frames); !reflect.DeepEqual(got, want) {
@@ -389,12 +389,12 @@ func TestAFailedMountRequirementIsNoticedOncePerFailure(t *testing.T) {
 	frames := collectFrames(peer)
 
 	for range results {
-		s.mount.requestRefusal(context.Background(), echoRule)
+		s.mount.requestRefusal(context.Background(), nil, echoRule)
 	}
 
 	const (
-		notMountedText = `container c0ffee: .git is not a mount of its own: nothing is mounted at /workspaces/app/.git`
-		writableText   = `container c0ffee: .git/config is not read-only: host /host/app/.git/config is mounted writable at /workspaces/app/.git/config`
+		notMountedText = `container c0ffee (no config file label): .git is not a mount of its own: nothing is mounted at /workspaces/app/.git`
+		writableText   = `container c0ffee (no config file label): .git/config is not read-only: host /host/app/.git/config is mounted writable at /workspaces/app/.git/config`
 	)
 	want := []protocol.MountCheckFailed{
 		{Error: notMountedText, Rule: "echo"},
@@ -424,8 +424,8 @@ func TestAFailedMountRequirementIsNoticedOnceAcrossOtherRulesPassing(t *testing.
 	git := []ruleRequirements{{rule: "git", reqs: echoRequirements}}
 
 	for range 3 {
-		s.mount.requestRefusal(context.Background(), git)
-		s.mount.requestRefusal(context.Background(), nil)
+		s.mount.requestRefusal(context.Background(), nil, git)
+		s.mount.requestRefusal(context.Background(), nil, nil)
 	}
 
 	got := noticedFailures(t, s, frames)
@@ -466,7 +466,7 @@ func TestAFailedRequirementOfOneOfTwoRulesNamesThatRuleOnly(t *testing.T) {
 
 	var r *refusal
 	for range 2 {
-		r = s.mount.requestRefusal(context.Background(), rrs)
+		r = s.mount.requestRefusal(context.Background(), nil, rrs)
 	}
 
 	if r == nil || !strings.Contains(r.message, `rule "git" requires`) {
@@ -489,7 +489,7 @@ func TestFailedRequirementsOfTwoRulesAreEachNoticed(t *testing.T) {
 		{rule: "git commit", reqs: []rules.MountRequirement{{Path: ".git", Mode: rules.MountMounted, Rule: "git commit"}}},
 	}
 
-	r := s.mount.requestRefusal(context.Background(), rrs)
+	r := s.mount.requestRefusal(context.Background(), nil, rrs)
 
 	if r == nil || !strings.Contains(r.message, `rule "git" requires`) {
 		t.Fatalf("got %+v, want a refusal naming rule git", r)
@@ -511,7 +511,7 @@ func TestAFailedMountRequirementIsNoticedAgainAfterThatRulePassed(t *testing.T) 
 	frames := collectFrames(peer)
 
 	for range 3 {
-		s.mount.requestRefusal(context.Background(), echoRule)
+		s.mount.requestRefusal(context.Background(), nil, echoRule)
 	}
 
 	want := []protocol.MountCheckFailed{{Error: failure.Error(), Rule: "echo"}, {Error: failure.Error(), Rule: "echo"}}
@@ -528,8 +528,8 @@ func TestTwoRulesFailingOnOnePathAreEachNoticed(t *testing.T) {
 	s, peer := mountCheckServer(t, failingRequirements(failure))
 	frames := collectFrames(peer)
 
-	s.mount.requestRefusal(context.Background(), []ruleRequirements{{rule: "git", reqs: echoRequirements}})
-	s.mount.requestRefusal(context.Background(), []ruleRequirements{{rule: "git status", reqs: echoRequirements}})
+	s.mount.requestRefusal(context.Background(), nil, []ruleRequirements{{rule: "git", reqs: echoRequirements}})
+	s.mount.requestRefusal(context.Background(), nil, []ruleRequirements{{rule: "git status", reqs: echoRequirements}})
 
 	want := []protocol.MountCheckFailed{{Error: failure.Error(), Rule: "git"}, {Error: failure.Error(), Rule: "git status"}}
 	if got := noticedFailures(t, s, frames); !reflect.DeepEqual(got, want) {
@@ -543,12 +543,12 @@ func TestAFailedMountRequirementsRefusalErrorNamesTheRule(t *testing.T) {
 	check := requirementsSeen{result: requirementFailures["not mounted"].failure}
 	s, _ := mountCheckServer(t, check.check)
 
-	r := s.mount.requestRefusal(context.Background(), echoRule)
+	r := s.mount.requestRefusal(context.Background(), nil, echoRule)
 
 	if r == nil {
 		t.Fatal("the request was not refused")
 	}
-	if want := `mount check failed: rule "echo": container c0ffee: `; !strings.HasPrefix(r.err.Error(), want) {
+	if want := `mount check failed: rule "echo": container c0ffee (no config file label): `; !strings.HasPrefix(r.err.Error(), want) {
 		t.Fatalf("the refusal's error is %q, want it to start with %q", r.err, want)
 	}
 }
@@ -562,7 +562,7 @@ func TestAFailedProtectedPathIsNoticedWithoutARule(t *testing.T) {
 	s, peer := mountCheckServer(t, check.check)
 	frames := collectFrames(peer)
 
-	s.mount.requestRefusal(context.Background(), echoRule)
+	s.mount.requestRefusal(context.Background(), nil, echoRule)
 
 	want := []protocol.MountCheckFailed{{Error: failure.Error()}}
 	if got := noticedFailures(t, s, frames); !reflect.DeepEqual(got, want) {

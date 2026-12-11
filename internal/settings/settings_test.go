@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -77,7 +78,7 @@ func parseWith(t *testing.T, register func(*settings.Flags, *flag.FlagSet), args
 
 func TestResolveGivesTheDefaultsWhenNoSourceSetsAKey(t *testing.T) {
 	got, err := parse(t).Resolve(env(nil), noWorkspace)
-	if err != nil || got.Settings != defaults {
+	if err != nil || !reflect.DeepEqual(got.Settings, defaults) {
 		t.Fatalf("got %+v, %v; want %+v", got, err, defaults)
 	}
 }
@@ -205,7 +206,7 @@ func TestResolveTakesEachKeyFromTheHighestSourceSettingIt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got.Settings != tt.want {
+			if !reflect.DeepEqual(got.Settings, tt.want) {
 				t.Fatalf("got %+v, want %+v", got, tt.want)
 			}
 		})
@@ -235,14 +236,14 @@ func TestResolveReadsEveryVariable(t *testing.T) {
 		ReadyTimeout:   time.Minute,
 		Process:        settings.ProcessShared,
 	}
-	if err != nil || got.Settings != want {
+	if err != nil || !reflect.DeepEqual(got.Settings, want) {
 		t.Fatalf("got %+v, %v; want %+v", got, err, want)
 	}
 }
 
 func TestResolveTreatsAnEmptyVariableAsUnset(t *testing.T) {
 	got, err := parse(t).Resolve(env(map[string]string{"HOSTRUNNER_GRACE": "", "HOSTRUNNER_REREAD": ""}), noWorkspace)
-	if err != nil || got.Settings != defaults {
+	if err != nil || !reflect.DeepEqual(got.Settings, defaults) {
 		t.Fatalf("got %+v, %v; want the defaults", got, err)
 	}
 }
@@ -326,12 +327,12 @@ func TestResolveAsGivenReadsNoOtherSourceWhenFlagsSetEveryKey(t *testing.T) {
 	}
 	got, err := parse(t, append(everyKey, "--settings", writeFile(t, "grase: [\n"))...).ResolveAsGiven(getenv, noWorkspace)
 	want := givenTimings(givenRules)
-	if err != nil || got != want {
+	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, %v; want %+v", got, err, want)
 	}
 	// --config gives rules_file as --rules-file does.
 	got, err = parse(t, append([]string{"--config", givenRules, "--no-reread"}, daemonFlags...)...).ResolveAsGiven(getenv, noWorkspace)
-	if err != nil || got != want {
+	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("--config: got %+v, %v; want %+v", got, err, want)
 	}
 }
@@ -341,7 +342,7 @@ func TestResolveAsGivenReadsEverySourceWhenAFlagIsMissing(t *testing.T) {
 	path := writeFile(t, "grace: 2m\n")
 	got, err := parse(t, "--startup-timeout", "1h", "--reread").ResolveAsGiven(env(map[string]string{"HOSTRUNNER_SETTINGS": path}), noWorkspace)
 	want := tuned(defaults.RulesFile, time.Hour, 2*time.Minute, true)
-	if err != nil || got != want {
+	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, %v; want %+v", got, err, want)
 	}
 	if _, err := parse(t, "--grace", "1m").ResolveAsGiven(env(map[string]string{"HOSTRUNNER_GRACE": "abc"}), noWorkspace); err == nil {
@@ -421,7 +422,7 @@ func TestResolveRefusesATildeWithoutHome(t *testing.T) {
 }
 
 func TestUsageNamesEveryFlagServeTakes(t *testing.T) {
-	want := "[--settings <path>] [--workspace-settings <path>] [--rules-file <path>] [--startup-timeout <duration>] [--grace <duration>] [--reread | --no-reread] [--poll-interval <duration>] [--stopped-inspection-max-age <duration>] [--ask-timeout <duration>] [--request-timeout <duration>] [--mount-check | --no-mount-check] [--process <own|shared>]"
+	want := "[--settings <path>] [--workspace-settings <path>] [--rules-file <path>] [--startup-timeout <duration>] [--grace <duration>] [--reread | --no-reread] [--poll-interval <duration>] [--stopped-inspection-max-age <duration>] [--ask-timeout <duration>] [--request-timeout <duration>] [--mount-check | --no-mount-check] [--id-label <name=value>]... [--config-file <path>] [--devcontainer-id <id>] [--process <own|shared>]"
 	if got := settings.Usage(); got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}

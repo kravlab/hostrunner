@@ -85,6 +85,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -108,6 +109,7 @@ import (
 	"github.com/kravlab/hostrunner/internal/protocol"
 	"github.com/kravlab/hostrunner/internal/rules"
 	"github.com/kravlab/hostrunner/internal/rulesfile"
+	"github.com/kravlab/hostrunner/internal/selector"
 	"github.com/kravlab/hostrunner/internal/settings"
 	"github.com/kravlab/hostrunner/internal/shared"
 	"github.com/kravlab/hostrunner/internal/stop"
@@ -149,6 +151,8 @@ const (
 	updateTimeout = 5 * time.Minute  // `update`'s version lookup and downloads
 )
 
+// main runs hostrunner with the command-line arguments, prints an error to
+// stderr, and exits with the code the error selects.
 func main() {
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintf(os.Stderr, "hostrunner: %v\n", err)
@@ -162,8 +166,10 @@ type exitError struct {
 	err  error
 }
 
+// Error returns the message of the wrapped error.
 func (e *exitError) Error() string { return e.err.Error() }
 
+// Unwrap returns the wrapped error.
 func (e *exitError) Unwrap() error { return e.err }
 
 // exitCode is the code hostrunner exits with after run returned err: 0 for
@@ -447,7 +453,9 @@ func parseAnswer(kill, wait bool, usage string) (stop.Answer, error) {
 // `hostrunner up` puts their runtime directories) unless a setting says;
 // the settings are resolved with getenv reading the environment, those
 // of a new daemon as up resolves them, for the old daemon's workspace,
-// when restart starts it. restart checks them in the allow store
+// when restart starts it, but the container selector, the old daemon's
+// unless restart's flags replace it (see settings.Flags.ResolveRestart).
+// restart checks them in the allow store
 // allow.Open opens, as up does.
 func parseStop(name string, args []string, exe string, getenv func(string) string, output io.Writer) (stop.Config, error) {
 	usage := stopUsage
@@ -517,8 +525,8 @@ func parseStop(name string, args []string, exe string, getenv func(string) strin
 			return stop.Config{}, err
 		}
 		b := daemonBinaries(exe)
-		cfg.Restart = &stop.Restart{Daemon: b.Daemon, Client: b.Client, Allows: allows, Settings: func(workspace string) (settings.Resolved, error) {
-			return sf.Resolve(getenv, workspace)
+		cfg.Restart = &stop.Restart{Daemon: b.Daemon, Client: b.Client, Allows: allows, Settings: func(workspace string, running map[string]string) (settings.Resolved, error) {
+			return sf.ResolveRestart(getenv, workspace, running)
 		}, WorkspaceSettings: func(workspace string) (string, error) {
 			return sf.WorkspaceFile(getenv, workspace)
 		}}
@@ -917,6 +925,12 @@ func isTerminal(f *os.File) bool {
 // that rule's commands. Without watch there is no container to check, and
 // no check; with MountCheck off, which only a human on the host can set,
 // none either.
+//
+// With watch, whether or not the mount check is on, the approval session
+// serving the daemon is shown the watcher's warnings about the armed
+// containers (see wireDiagnostics), and a refusal of a failed mount check
+// says when the request comes from another armed container than the
+// failing one, which it tells by the requester's mount namespace.
 func serve(ctx context.Context, cfg serveConfig, log *slog.Logger, runtimes []watch.Runtime) error {
 	policy, err := rules.Load(cfg.RulesFile)
 	if err != nil {
@@ -925,6 +939,12 @@ func serve(ctx context.Context, cfg serveConfig, log *slog.Logger, runtimes []wa
 	mapper, err := workspace.NewMapper(cfg.workspace, cfg.containerWorkspace)
 	if err != nil {
 		return err
+	}
+	var wc watch.Config // the watcher's, with cfg.watch
+	if cfg.watch {
+		if wc, err = watcherConfig(cfg); err != nil {
+			return err
+		}
 	}
 	// The approval socket lies beside the runtime directory, the socket's
 	// directory, which the container mounts: the container must not reach
@@ -951,13 +971,12 @@ func serve(ctx context.Context, cfg serveConfig, log *slog.Logger, runtimes []wa
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var (
-		watcher        *watch.Watcher
-		mountOpts      []daemon.Option                      // the mount check's, see wireMountCheck
-		bindMountCheck func(*daemon.Server, *watch.Watcher) // see wireMountCheck
+		watcher   *watch.Watcher
+		watchOpts []daemon.Option                      // see wireWatch
+		bindWatch func(*daemon.Server, *watch.Watcher) // see wireWatch
 	)
 	if cfg.watch {
-		wc := watcherConfig(cfg)
-		mountOpts, bindMountCheck = wireMountCheck(cfg, &wc)
+		watchOpts, bindWatch = wireWatch(cfg, &wc)
 		watcher = watch.New(runtimes, wc, log)
 	}
 	reread := func() (daemon.Policy, string, error) {
@@ -984,11 +1003,11 @@ func serve(ctx context.Context, cfg serveConfig, log *slog.Logger, runtimes []wa
 	}
 	if watcher != nil {
 		opts = append(opts, daemon.WithContainerStopped(watcher.ContainerStopped))
-		opts = append(opts, mountOpts...)
+		opts = append(opts, watchOpts...)
 	}
 	srv := daemon.New(mapper, policy, log, opts...)
 	if watcher != nil {
-		bindMountCheck(srv, watcher)
+		bindWatch(srv, watcher)
 		contain.GoIn(ctx, &watching, func() {
 			defer cancel()
 			if err := watcher.Run(ctx); err != nil && ctx.Err() == nil {
@@ -1000,18 +1019,25 @@ func serve(ctx context.Context, cfg serveConfig, log *slog.Logger, runtimes []wa
 }
 
 // watcherConfig returns the configuration of the watcher of a `serve
-// --watch` of cfg: its workspace and the settings that tune it. The
-// callbacks of the mount check are set in it afterwards (see
-// wireMountCheck).
-func watcherConfig(cfg serveConfig) watch.Config {
+// --watch` of cfg: its workspace, its container selector, built from the
+// settings id_label, config_file and devcontainer_id, and the settings
+// that tune it. The callbacks of the mount check and of the diagnostics
+// are set in it afterwards (see wireWatch). It fails when the selector's settings pick no
+// container.
+func watcherConfig(cfg serveConfig) (watch.Config, error) {
+	sel, err := selector.New(cfg.workspace, cfg.IDLabels, cfg.ConfigFile, cfg.DevcontainerID)
+	if err != nil {
+		return watch.Config{}, err
+	}
 	return watch.Config{
 		Workspace:               cfg.workspace,
+		Selector:                sel,
 		PollInterval:            cfg.PollInterval,
 		StoppedInspectionMaxAge: cfg.StoppedInspectionMaxAge,
 		QueryTimeout:            queryTimeout,
 		StartupTimeout:          cfg.StartupTimeout,
 		Grace:                   cfg.Grace,
-	}
+	}, nil
 }
 
 // wireMountCheck sets up the mount check of a `serve --watch` of cfg, the
@@ -1031,17 +1057,14 @@ func wireMountCheck(cfg serveConfig, wc *watch.Config) (opts []daemon.Option, bi
 	if !cfg.MountCheck {
 		return nil, func(*daemon.Server, *watch.Watcher) {}
 	}
-	var (
-		srv     *daemon.Server
-		watcher *watch.Watcher
-	)
+	b := new(watchBinding)
 	wc.Attached = func(armedAt time.Time, armed []watch.Container) {
-		srv.MountChecked(armedAt, mountcheck.Read(armed).Check(protectedPaths(cfg)))
+		b.srv.MountChecked(armedAt, mountcheck.Read(armed).Check(protectedPaths(cfg)))
 	}
 	// Before `up` gets its reply, so before its container starts.
-	wc.Armed = func(armedAt time.Time) { srv.MountRearmed(armedAt) }
+	wc.Armed = func(armedAt time.Time) { b.srv.MountRearmed(armedAt) }
 	liveCheck := func(ctx context.Context) (daemon.MountRequirementsCheck, error) {
-		live, err := watcher.Live(ctx)
+		live, err := b.watcher.Live(ctx)
 		if errors.Is(err, watch.ErrNotAttached) {
 			return nil, daemon.ErrMountCheckPending
 		}
@@ -1056,8 +1079,70 @@ func wireMountCheck(cfg serveConfig, wc *watch.Config) (opts []daemon.Option, bi
 			return mounts.CheckRequirements(cfg.workspace, reqs)
 		}, nil
 	}
-	bind = func(s *daemon.Server, w *watch.Watcher) { srv, watcher = s, w }
-	return []daemon.Option{daemon.WithMountCheck(settings.MountCheckOffHint(), liveCheck)}, bind
+	return []daemon.Option{daemon.WithMountCheck(settings.MountCheckOffHint(), liveCheck)}, b.bind
+}
+
+// wireWatch ties the Server of a `serve --watch` of cfg to its watcher:
+// it sets in wc the callbacks, and returns the options, of the mount check
+// (see wireMountCheck) and of the diagnostics (see wireDiagnostics). The
+// caller calls bind once with the Server made with the options and the
+// watcher made with wc, before the watcher runs and the Server serves.
+func wireWatch(cfg serveConfig, wc *watch.Config) (opts []daemon.Option, bind func(*daemon.Server, *watch.Watcher)) {
+	mountOpts, bindMountCheck := wireMountCheck(cfg, wc)
+	diagnosticsOpts, bindDiagnostics := wireDiagnostics(wc)
+	bind = func(srv *daemon.Server, watcher *watch.Watcher) {
+		bindMountCheck(srv, watcher)
+		bindDiagnostics(srv, watcher)
+	}
+	return append(mountOpts, diagnosticsOpts...), bind
+}
+
+// wireDiagnostics sets up what a `serve --watch` tells about its armed
+// containers, whether or not the mount check is on: it sets in wc the
+// callback that tells the Server of each warning of the watcher, which
+// logs it itself (daemon.Server.Warned), and returns the options that have
+// the Server report the watcher's current warnings (daemon.WithWarnings)
+// and identify the armed container a request comes from
+// (daemon.WithRequester, see identifyRequester). The caller calls bind
+// once with the Server made with the options and the watcher made with
+// wc, before the watcher runs and the Server serves.
+func wireDiagnostics(wc *watch.Config) (opts []daemon.Option, bind func(*daemon.Server, *watch.Watcher)) {
+	b := new(watchBinding)
+	wc.Warned = func(_ time.Time, w watch.Warning) { b.srv.Warned(daemonWarning(w)) }
+	current := func() []daemon.Warning {
+		var warnings []daemon.Warning
+		for _, w := range b.watcher.Warnings() {
+			warnings = append(warnings, daemonWarning(w))
+		}
+		return warnings
+	}
+	identify := func(ctx context.Context, conn net.Conn) (string, error) {
+		return identifyRequester(ctx, conn, b.watcher)
+	}
+	return []daemon.Option{daemon.WithWarnings(current), daemon.WithRequester(identify)}, b.bind
+}
+
+// watchBinding holds the Server and the watcher of a `serve --watch` for
+// the callbacks and options a wire function makes before either exists
+// (see wireMountCheck and wireDiagnostics); they reach both once bind has
+// set them.
+type watchBinding struct {
+	srv     *daemon.Server
+	watcher *watch.Watcher
+}
+
+// bind sets the Server and the watcher b holds. It is called once, before
+// the watcher runs and the Server serves, so the goroutines those start
+// see both.
+func (b *watchBinding) bind(srv *daemon.Server, watcher *watch.Watcher) {
+	b.srv, b.watcher = srv, watcher
+}
+
+// daemonWarning is w, a warning of the watcher, as the daemon takes it:
+// its text, its kind (the watcher's, as the daemon uses it too) and the
+// time of the arm it is for.
+func daemonWarning(w watch.Warning) daemon.Warning {
+	return daemon.Warning{Text: w.Text(), Kind: w.Kind, ArmedAt: w.ArmedAt}
 }
 
 // protectedPaths are the host paths of cfg's daemon configuration that the
@@ -1136,10 +1221,11 @@ func checkApprovalSocket(workspace, socket string) error {
 // daemon's settings (settings.Settings.ArmSettings, not AllowedSettings:
 // the process is compared too), reread among them. The daemon steps aside
 // for a new one when the digests differ, when a setting the arm carries is
-// not its own, when an arm carrying none, from an `up` that predates them,
-// does not reread as the daemon does, or when watcher has ended and will
-// not follow the arm; otherwise watcher, if any, waits for the container of
-// this arm.
+// not its own or an arm carrying settings lacks a key of the daemon's
+// container selector (see changedSettings), when an arm carrying none, from
+// an `up` that predates them, does not reread as the daemon does, or when
+// watcher has ended and will not follow the arm; otherwise watcher, if
+// any, waits for the container of this arm.
 func armHandler(rulesFile string, reread bool, ownSettings map[string]string, watcher *watch.Watcher, log *slog.Logger) func(a protocol.Arm, digest string) (stepAside bool) {
 	return func(a protocol.Arm, digest string) bool {
 		if a.ConfigDigest != digest {
@@ -1153,11 +1239,7 @@ func armHandler(rulesFile string, reread bool, ownSettings map[string]string, wa
 		if changed := changedSettings(ownSettings, a.Settings); len(changed) > 0 {
 			var args []any // each key changed, with the daemon's value and the arm's
 			for _, name := range changed {
-				own, ok := ownSettings[name]
-				if !ok {
-					own = "(none)"
-				}
-				args = append(args, name, own+" → "+a.Settings[name])
+				args = append(args, name, valueOrNone(ownSettings, name)+" → "+valueOrNone(a.Settings, name))
 			}
 			log.Info("stepping aside: the settings changed", args...)
 			return true
@@ -1173,14 +1255,34 @@ func armHandler(rulesFile string, reread bool, ownSettings map[string]string, wa
 	}
 }
 
+// valueOrNone is the value of the setting name in m as the log of a step
+// aside shows it: "(none)" when m lacks it.
+func valueOrNone(m map[string]string, name string) string {
+	if v, ok := m[name]; ok {
+		return v
+	}
+	return "(none)"
+}
+
 // changedSettings returns the keys, sorted, of the settings in armed
 // whose value differs from own; a key own lacks differs, whatever its
-// value.
+// value. A key armed lacks is compared only when armed carries settings
+// and the key is one left out when unset (settings.OmittedWhenUnset, the
+// container selector's): such a key own has and armed lacks was dropped,
+// and differs. Any other key armed lacks is not compared, as an older up
+// carried fewer keys.
 func changedSettings(own, armed map[string]string) []string {
 	var changed []string
 	for name, v := range armed {
 		if got, ok := own[name]; !ok || got != v {
 			changed = append(changed, name)
+		}
+	}
+	if armed != nil {
+		for name := range own {
+			if _, ok := armed[name]; !ok && settings.OmittedWhenUnset(name) {
+				changed = append(changed, name)
+			}
 		}
 	}
 	slices.Sort(changed)

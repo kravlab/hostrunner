@@ -333,12 +333,12 @@ func TestAllowMarksNoDefaultsThatCannotBeResolved(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := allow.Entry{Workspace: "ws", Target: allow.NewTarget("/r/rules.yaml", "d1",
-		map[string]string{"grace": "1m0s", "rules_file": "/r/rules.yaml"})}
+		map[string]string{"grace": "1m0s", "id_label": `["a=b"]`, "rules_file": "/r/rules.yaml"})}
 	got := allowMessage("ws", e)
 	if strings.Contains(got, "(default") {
 		t.Errorf("a setting is marked though no default is known:\n%s", got)
 	}
-	if want := "    grace: 1m0s\n    rules_file: /r/rules.yaml\n  defaults not shown: "; !strings.Contains(got, want) {
+	if want := "    grace: 1m0s\n    id_label: [\"a=b\"]\n    rules_file: /r/rules.yaml\n  defaults not shown: "; !strings.Contains(got, want) {
 		t.Errorf("message lacks %q:\n%s", want, got)
 	}
 }
@@ -375,6 +375,69 @@ func TestAllowMarksTheSettingsThatDifferFromTheirDefaults(t *testing.T) {
 		"    stopped_inspection_max_age: 0s\n"
 	if !strings.HasSuffix(stdout, want) {
 		t.Errorf("stdout:\n%s\nwant it to end with:\n%s", stdout, want)
+	}
+}
+
+// A key of the container selector has no default, so an allowed one is
+// marked (default none) rather than printed bare, which would say it is
+// at its default; the marks of the other settings are as before.
+func TestAllowMarksTheContainerSelectorAsHavingNoDefault(t *testing.T) {
+	ws := t.TempDir()
+	e := allow.Entry{Workspace: ws, Target: allow.NewTarget("/r/rules.yaml", "d1", map[string]string{
+		"config_file":     "/c/devcontainer.json",
+		"devcontainer_id": "0123456789abcdefghijklmnopqrstuv0123456789abcdefghij",
+		"grace":           "1m0s",
+		"id_label":        `["app=agent"]`,
+		"reread":          "true",
+	})}
+	want := "  settings:\n" +
+		"    config_file: /c/devcontainer.json (default none)\n" +
+		"    devcontainer_id: 0123456789abcdefghijklmnopqrstuv0123456789abcdefghij (default none)\n" +
+		"    grace: 1m0s (default 15s)\n" +
+		`    id_label: ["app=agent"] (default none)` + "\n" +
+		"    reread: true\n"
+	if got := allowMessage(ws, e); !strings.HasSuffix(got, want) {
+		t.Errorf("message:\n%s\nwant it to end with:\n%s", got, want)
+	}
+}
+
+// A setting this build does not know is not a key of the container
+// selector, so it is printed bare, not marked (default none).
+func TestAllowDoesNotMarkAnUnknownSettingAsHavingNoDefault(t *testing.T) {
+	ws := t.TempDir()
+	e := allow.Entry{Workspace: ws, Target: allow.NewTarget("/r/rules.yaml", "d1", map[string]string{
+		"no_such_setting": "x",
+	})}
+	want := "  settings:\n    no_such_setting: x\n"
+	if got := allowMessage(ws, e); !strings.HasSuffix(got, want) {
+		t.Errorf("message:\n%s\nwant it to end with:\n%s", got, want)
+	}
+}
+
+// allow prints the container selector of the pending request it allows,
+// each key the refused up set, so the human sees which containers the
+// daemon will follow; the up with that selector then passes.
+func TestAllowPrintsTheContainerSelectorOfThePendingRequest(t *testing.T) {
+	isolate(t)
+	ws, dir := devcontainerWith(t, allowRules, "hostrunner-rules.yaml", "devcontainer.json")
+	const id = "0123456789abcdefghijklmnopqrstuv0123456789abcdefghij"
+	flags := []string{"--id-label", "role=dev", "--id-label", "app=agent", "--config-file", ".devcontainer/devcontainer.json", "--devcontainer-id", id}
+	refuseUp(t, ws, flags...)
+	stdout, _, err := runAllowCmd(t, "allow", ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"    config_file: " + filepath.Join(dir, "devcontainer.json") + " (default none)\n",
+		"    devcontainer_id: " + id + " (default none)\n",
+		`    id_label: ["app=agent","role=dev"] (default none)` + "\n",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout lacks %q:\n%s", want, stdout)
+		}
+	}
+	if err := upAllowCheck(t, ws, flags...); err != nil {
+		t.Errorf("up %v after the allow: %v", flags, err)
 	}
 }
 

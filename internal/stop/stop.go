@@ -24,6 +24,7 @@ import (
 	"github.com/kravlab/hostrunner/internal/hostterm"
 	"github.com/kravlab/hostrunner/internal/launch"
 	"github.com/kravlab/hostrunner/internal/protocol"
+	"github.com/kravlab/hostrunner/internal/selector"
 	"github.com/kravlab/hostrunner/internal/settings"
 	"github.com/kravlab/hostrunner/internal/transport"
 	"github.com/kravlab/hostrunner/internal/watch"
@@ -93,8 +94,9 @@ type Config struct {
 // Restart describes how `hostrunner restart` starts the new daemon of a
 // runtime directory, as `hostrunner up` does, for the workspace and
 // container workspace the old one served, with the settings Settings
-// resolves for that workspace now. Its settings and rules file are
-// validated before the old daemon stops: an error in either leaves it
+// resolves for that workspace now, its container selector the old
+// daemon's unless restart's flags replace it. Its settings and rules file
+// are validated before the old daemon stops: an error in either leaves it
 // running. The restart names what they change of the old daemon's rules
 // file and rereading. A daemon that saw its armed container stop, and so
 // is about to exit, is only stopped, its settings and rules unchecked,
@@ -106,8 +108,11 @@ type Restart struct {
 	Client string // hostrun binary to install into the runtime directory
 	// Settings resolves the new daemon's settings, those of up, for the
 	// host workspace workspace (ready_timeout bounding the wait for its
-	// socket); an error names the source.
-	Settings func(workspace string) (settings.Resolved, error)
+	// socket), with the container selector the running daemon reports
+	// (running, its protocol.DaemonInfo.Settings, nil from an older
+	// daemon) unless restart's own flags replace it; an error names the
+	// source.
+	Settings func(workspace string, running map[string]string) (settings.Resolved, error)
 	// WorkspaceSettings names the workspace settings file Settings read
 	// for the host workspace workspace, an absolute path (see
 	// settings.Flags.WorkspaceFile). The new daemon is given it, as up
@@ -359,7 +364,10 @@ func (t *term) stopDaemon(ctx context.Context, cfg Config, socket string) error 
 // container runs, is an error, and so are rules or settings not allowed
 // (a *launch.NotAllowedError, see launch.PrepareAllowed). A restart
 // warns when the new settings leave an older default rules file unread
-// (see warnIgnoredRules).
+// (see warnIgnoredRules), and of each container selector value it
+// ignores (see warnIgnoredSelector). The new daemon keeps the container selector
+// info reports unless restart's flags replace it (see Restart.Settings),
+// and the allow check sees the selector it gets.
 func (t *term) ending(ctx context.Context, cfg Config, dir string, info *protocol.DaemonInfo) (ending, error) {
 	if cfg.up != nil {
 		return ending{kind: startNew, up: cfg.up}, nil
@@ -383,7 +391,7 @@ func (t *term) ending(ctx context.Context, cfg Config, dir string, info *protoco
 	if stopped {
 		return ending{kind: notRunning}, nil
 	}
-	s, err := r.Settings(info.Workspace)
+	s, err := r.Settings(info.Workspace, info.Settings)
 	if err != nil {
 		return ending{}, fmt.Errorf("%s: %w; the daemon keeps running", name, err)
 	}
@@ -392,6 +400,7 @@ func (t *term) ending(ctx context.Context, cfg Config, dir string, info *protoco
 		return ending{}, fmt.Errorf("%s: %w; the daemon keeps running", name, err)
 	}
 	t.warnIgnoredRules(s)
+	t.warnIgnoredSelector(s)
 	p, err := launch.PrepareAllowed(launch.Config{
 		Dir:                dir,
 		Workspace:          info.Workspace,
@@ -422,6 +431,23 @@ func (t *term) warnIgnoredRules(s settings.Resolved) {
 	hostterm.WarnIgnoredRules(t.out, s.IgnoredRules, s.RulesFile)
 }
 
+// warnIgnoredSelector warns of each container selector value the settings s
+// say restart ignored (see settings.Resolved.IgnoredSelector), unless this
+// run has warned of that entry already: several daemons can share a
+// settings file or the variables.
+func (t *term) warnIgnoredSelector(s settings.Resolved) {
+	for _, entry := range s.IgnoredSelector {
+		if t.warned[entry] {
+			continue
+		}
+		if t.warned == nil {
+			t.warned = map[string]bool{}
+		}
+		t.warned[entry] = true
+		hostterm.WarnIgnoredSelector(t.out, entry)
+	}
+}
+
 // changes names, as `<key> <old> → <new>`, what the settings s change of
 // what a daemon said of itself, info: its rules file and, when it says,
 // whether it rereads that by itself and the kind of process it runs in.
@@ -440,16 +466,24 @@ func changes(info *protocol.DaemonInfo, s settings.Settings) []string {
 }
 
 // containerRuns asks runtimes whether a container of the host workspace
-// workspace is running; no runtime answering is an error.
+// workspace is running, one the container selector of workspace without
+// settings picks (its devcontainer.local_folder label is workspace): a
+// container counts when a runtime lists it by the selector's filter, the
+// one label that selector requires, and it runs. No runtime answering is
+// an error.
 func containerRuns(ctx context.Context, runtimes []watch.Runtime, workspace string) (bool, error) {
 	if len(runtimes) == 0 {
 		return false, errors.New("whether its container runs needs docker or podman in PATH")
+	}
+	sel, err := selector.New(workspace, nil, "", "")
+	if err != nil {
+		return false, err
 	}
 	var errs []error
 	answered := false
 	for _, rt := range runtimes {
 		qctx, cancel := context.WithTimeout(ctx, runtimeTimeout)
-		found, err := rt.Containers(qctx, workspace)
+		found, err := rt.Containers(qctx, sel.Filter())
 		cancel()
 		if err != nil {
 			errs = append(errs, err)

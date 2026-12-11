@@ -16,17 +16,21 @@ daemon now follows its armed container, recognised by start time.
 
 ## Runtime
 
-- `Runtime.Containers(ctx, workspace) ([]Container, error)`: the
-  workspace's containers in every state; `Container{ID, Running, Pid,
-  StartedAt}`. An empty list is an answer (absent); an error means the
-  runtime did not answer (unknown).
-- The CLI runtime runs `<rt> ps -aq --filter
-  label=devcontainer.local_folder=<workspace>` and, only when that lists
-  something, `<rt> inspect --type container --format '{{.Id}}
-  {{.State.Running}} {{.State.Pid}} {{json .State.StartedAt}} {{json
-  .Mounts}}' <ids…>`. `json` renders docker's string and podman's
-  `time.Time` alike, in RFC 3339. `Pid` is the host process ID of the
-  container's init process, 0 when it does not run.
+- `Runtime.Containers(ctx, filter) ([]Container, error)`: the containers
+  carrying the label `filter` names (`name=value`, or a bare name for any
+  value; see [container-selector.md](container-selector.md)) in every
+  state; `Container{ID, Name, Labels, Running, Pid, StartedAt, …}`. An
+  empty list is an answer (absent); an error means the runtime did not
+  answer (unknown). The watcher applies the container selector to the
+  listed containers' labels.
+- The CLI runtime runs `<rt> ps -aq --filter label=<filter>` and, only when
+  that lists something, `<rt> inspect --type container --format '<one JSON
+  object per container>' <ids…>`, with `{{json .ID}}`, `{{json .Name}}`,
+  `{{json .State.Running}}`, `{{json .State.Pid}}`, `{{json
+  .State.StartedAt}}`, `{{json .Config.Labels}}` and `{{json .Mounts}}`
+  (`inspectFormat` in `internal/watch/watch.go`). `json` renders docker's
+  string and podman's `time.Time` alike, in RFC 3339. `Pid` is the host
+  process ID of the container's init process, 0 when it does not run.
 - `Runtime.MountTable(ctx, pid) ([]MountPoint, error)`: the live mount
   table of process `pid`, read from `/proc/<pid>/mountinfo` on the host
   (docker and podman alike), in file order; `MountPoint{Path, ReadOnly}`,
@@ -55,8 +59,8 @@ daemon now follows its armed container, recognised by start time.
     on a running container, which nothing restarts).
 - Attached: the watcher keeps the IDs it found, adding any container
   that starts after the arm later (a recreated Compose container). Present
-  while one of them runs; another container of the workspace does not
-  count. The daemon exits after absence observed for a grace, counted from
+  while one of them runs; another container of the workspace that the
+  container selector does not pick does not count. The daemon exits after absence observed for a grace, counted from
   the attach at the earliest, so also a grace after a first poll that saw
   the armed container already stopped. Unknown resets the observed
   absence.

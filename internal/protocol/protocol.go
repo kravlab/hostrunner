@@ -42,7 +42,8 @@
 // it by itself; FrameRulesNotAllowed tells it the rules or the daemon
 // settings changed to ones not allowed, which it keeps the old ones
 // against; FrameMountCheckFailed tells it the check of the armed
-// container's mounts failed. A session that asks for them (Serve.Runs)
+// container's mounts failed; FrameDaemonWarning tells it of a warning
+// about the daemon's containers. A session that asks for them (Serve.Runs)
 // learns how the runs a human approved go: FrameRunStarted,
 // FrameRunOutput, FrameRunEnded, sent apart from the container's stream
 // so that a session falling behind loses output but neither slows the
@@ -144,7 +145,11 @@ const (
 	FrameDaemonAdded // shared process → `hostrunner up`, no payload: the daemon was added and started, not that it listens yet: up waits for its arm
 	FrameEnding      // shared process → `hostrunner up`, no payload: the process is ending and added nothing: up starts a new one and adds again
 
-	lastFrameType = FrameEnding
+	// Frames of the approval socket added after those of the shared
+	// process: frame numbers are wire values, so new frames go last.
+	FrameDaemonWarning // daemon → session, JSON DaemonWarning: a warning the daemon logged about its containers, to a session that said it reads this (Serve.Warnings)
+
+	lastFrameType = FrameDaemonWarning
 )
 
 // Exit codes for failures of hostrun itself rather than of the command,
@@ -366,14 +371,15 @@ const ApprovalVersion = 1
 // says, for the same reason, that it reads the frames of approved runs
 // (FrameRunStarted, FrameRunOutput, FrameRunEnded), which a daemon with
 // DaemonInfo.Runs then sends it. MountCheck says, for the same reason,
-// that it reads FrameMountCheckFailed, and RulesNotAllowed that it reads
-// FrameRulesNotAllowed.
+// that it reads FrameMountCheckFailed, RulesNotAllowed that it reads
+// FrameRulesNotAllowed, and Warnings that it reads FrameDaemonWarning.
 type Serve struct {
 	TakeOver        bool `json:"take_over,omitempty"`
 	Notices         bool `json:"notices,omitempty"`
 	Runs            bool `json:"runs,omitempty"`
 	MountCheck      bool `json:"mount_check,omitempty"`
 	RulesNotAllowed bool `json:"rules_not_allowed,omitempty"`
+	Warnings        bool `json:"warnings,omitempty"`
 }
 
 // RunStarted tells the session serving the daemon that an approved run
@@ -494,6 +500,13 @@ type MountCheckFailed struct {
 	Rule  string `json:"rule,omitempty"`
 }
 
+// DaemonWarning tells the session serving the daemon of a warning about
+// the daemon's containers that the daemon logged: Text is the warning as
+// the log gives it.
+type DaemonWarning struct {
+	Text string `json:"text"`
+}
+
 // ServedRefusal is the message of the error a daemon refuses Serve with
 // when another session serves it and Serve does not take it over.
 const ServedRefusal = "another approval session serves this daemon"
@@ -543,6 +556,11 @@ type Hello struct {
 // "shared" (the values of settings.Process; not the process setting,
 // which may name another); a daemon older than the field reports none,
 // and an older session ignores it.
+// Warnings are the texts of the warnings about the daemon's containers
+// that hold now, those of its latest arm, as the daemon logged them, for
+// a session that starts serving after they were sent (see
+// FrameDaemonWarning); a daemon older than the field, or one that warns
+// of nothing, reports none, and an older session ignores it.
 type DaemonInfo struct {
 	Version            int               `json:"version"`
 	Workspace          string            `json:"workspace"`
@@ -559,6 +577,7 @@ type DaemonInfo struct {
 	Settings           map[string]string `json:"settings,omitempty"`
 	MountCheckFailed   string            `json:"mount_check_failed,omitempty"`
 	Process            string            `json:"process,omitempty"`
+	Warnings           []string          `json:"warnings,omitempty"`
 }
 
 // RunningList answers FrameRunning: the commands the daemon runs, and

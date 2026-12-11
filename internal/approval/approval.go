@@ -283,8 +283,9 @@ const (
 // session said of that, the prompt of the wait for the next one (see
 // awaitDaemon). Serving it, it says the daemon's build version and warns
 // when it is not the session's (see hostterm.OtherVersion), says so
-// when the daemon does not report approved runs (noRunOutput), and when
-// its mount check has failed (see mountCheckFailedText).
+// when the daemon does not report approved runs (noRunOutput), when
+// its mount check has failed (see mountCheckFailedText), and the warnings
+// about its containers that hold (protocol.DaemonInfo.Warnings).
 // Without takeOver, a daemon another session serves is not served
 // (nextServedElsewhere, errServed).
 func (t *term) serveDaemon(ctx context.Context, socket string, takeOver, canList bool) (next, string, error) {
@@ -324,6 +325,9 @@ func (t *term) serveDaemon(ctx context.Context, socket string, takeOver, canList
 	}
 	if info.MountCheckFailed != "" {
 		fmt.Fprintln(t.out, mountCheckFailedText(info.MountCheckFailed, ""))
+	}
+	for _, w := range info.Warnings {
+		fmt.Fprintln(t.out, hostterm.Display(w))
 	}
 	fmt.Fprintf(t.out, "waiting for requests · %s\n", idleCommands)
 
@@ -379,10 +383,11 @@ func halfClose(conn net.Conn) {
 // from the session serving it with takeOver; the session reads the
 // daemon's notices of a reread (see rulesReread), of rules or settings
 // changed but not allowed (protocol.RulesNotAllowed.Text), of a failed
-// mount check (see mountCheckFailedText) and the frames of the approved
-// runs (see runs).
+// mount check (see mountCheckFailedText), the daemon's warnings about its
+// containers (protocol.DaemonWarning) and the frames of the approved runs
+// (see runs).
 func serve(conn io.ReadWriter, takeOver bool) error {
-	if err := protocol.WriteJSON(conn, protocol.FrameServe, protocol.Serve{TakeOver: takeOver, Notices: true, Runs: true, MountCheck: true, RulesNotAllowed: true}); err != nil {
+	if err := protocol.WriteJSON(conn, protocol.FrameServe, protocol.Serve{TakeOver: takeOver, Notices: true, Runs: true, MountCheck: true, RulesNotAllowed: true, Warnings: true}); err != nil {
 		return err
 	}
 	f, err := protocol.ReadFrame(conn)
@@ -660,6 +665,12 @@ func (s *session) daemonFrame(f protocol.Frame) error {
 			return err
 		}
 		s.notify(mountCheckFailedText(m.Error, m.Rule))
+	case protocol.FrameDaemonWarning:
+		var w protocol.DaemonWarning
+		if err := protocol.DecodeJSON(f, &w); err != nil {
+			return err
+		}
+		s.notify(hostterm.Display(w.Text))
 	case protocol.FrameRunStarted:
 		var m protocol.RunStarted
 		if err := protocol.DecodeJSON(f, &m); err != nil {

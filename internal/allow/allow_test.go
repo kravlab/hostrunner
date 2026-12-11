@@ -1157,3 +1157,43 @@ func TestSameWorkspaceComparesAMissingWorkspaceByItsCleanedPath(t *testing.T) {
 		t.Errorf("SameWorkspace of two missing paths = %v, %v; want false", got, err)
 	}
 }
+
+// CanonicalSettings holds config_file as it holds rules_file, with links
+// followed, so the same devcontainer config reached through a linked
+// directory is covered by the allow of its real path; a config file that
+// does not exist is held by its cleaned absolute path, as a rules file is.
+// The caller's map is not changed.
+func TestCanonicalSettingsFollowsTheLinksOfTheConfigFile(t *testing.T) {
+	base := evalDir(t, t.TempDir())
+	real := filepath.Join(base, "real")
+	link := filepath.Join(base, "link")
+	if err := os.Mkdir(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(real, "devcontainer.json"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name, configFile, want string
+	}{
+		{"through a linked directory", filepath.Join(link, "devcontainer.json"), filepath.Join(real, "devcontainer.json")},
+		{"missing", base + "/gone/../missing.json", filepath.Join(base, "missing.json")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			in := map[string]string{"config_file": tt.configFile, "grace": "15s"}
+			got, err := allow.CanonicalSettings(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := map[string]string{"config_file": tt.want, "grace": "15s"}; !maps.Equal(got, want) {
+				t.Errorf("CanonicalSettings = %v, want %v", got, want)
+			}
+			if in["config_file"] != tt.configFile {
+				t.Errorf("the caller's map changed: %v", in)
+			}
+		})
+	}
+}

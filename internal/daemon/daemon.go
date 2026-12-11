@@ -61,27 +61,29 @@ type Server struct {
 	log              *slog.Logger
 	requestTimeout   time.Duration
 	askTimeout       time.Duration
-	onArm            func(a protocol.Arm, digest string) (stepAside bool) // nil: arming changes nothing
-	rereadFile       func() (Policy, string, error)                       // nil: the rules are never reread
-	approvals        *approvals                                           // nil: no approval socket, so nothing is approved
-	containerStopped func() bool                                          // nil: the armed container is not known to have stopped
-	rereadEvery      time.Duration                                        // 0: the rules file is not watched; see WithRereadEvery
-	allowed          func(allow.Scope) (bool, error)                      // nil: every content of the rules file is allowed; see WithAllowed
-	allowRequest     func(digest string) error                            // nil: no allow request is recorded; see WithAllowRequest
-	allowRecorder    func(writtenOver allow.Scope, digest string) error   // nil: no allow is recorded; see WithAllowRecorder
-	buildVersion     string                                               // "": unknown; see WithBuildVersion
-	settings         map[string]string                                    // nil: none reported; see WithSettings
-	process          string                                               // "": none reported; see WithProcess
-	mount            mountChecker                                         // the mount check: noMountCheck unless WithMountCheck; see MountChecked
-	mountOffHint     *string                                              // nil: the mount check is off; see WithMountCheck
-	mountLiveCheck   MountCheck                                           // the mount check made before every request; see WithMountCheck
-	environment      *Environment                                         // what commands and secret sources run with; never nil, see WithEnvironment
+	onArm            func(a protocol.Arm, digest string) (stepAside bool)     // nil: arming changes nothing
+	rereadFile       func() (Policy, string, error)                           // nil: the rules are never reread
+	approvals        *approvals                                               // nil: no approval socket, so nothing is approved
+	containerStopped func() bool                                              // nil: the armed container is not known to have stopped
+	rereadEvery      time.Duration                                            // 0: the rules file is not watched; see WithRereadEvery
+	allowed          func(allow.Scope) (bool, error)                          // nil: every content of the rules file is allowed; see WithAllowed
+	allowRequest     func(digest string) error                                // nil: no allow request is recorded; see WithAllowRequest
+	allowRecorder    func(writtenOver allow.Scope, digest string) error       // nil: no allow is recorded; see WithAllowRecorder
+	buildVersion     string                                                   // "": unknown; see WithBuildVersion
+	settings         map[string]string                                        // nil: none reported; see WithSettings
+	process          string                                                   // "": none reported; see WithProcess
+	warnings         func() []Warning                                         // nil: no warning holds; see WithWarnings
+	identify         func(ctx context.Context, conn net.Conn) (string, error) // nil: no request is identified; see WithRequester
+	mount            mountChecker                                             // the mount check: noMountCheck unless WithMountCheck; see MountChecked
+	mountOffHint     *string                                                  // nil: the mount check is off; see WithMountCheck
+	mountLiveCheck   MountCheck                                               // the mount check made before every request; see WithMountCheck
+	environment      *Environment                                             // what commands and secret sources run with; never nil, see WithEnvironment
 
 	// The order of the locks: a goroutine takes one only while it holds
 	// none listed after it, so they never wait for each other in a cycle.
 	// approvals.takeovers, then the mount check's hold (see serveSession);
-	// rereading; noticing; then notAllowedMu, armMu and mu, each held
-	// alone; then the locks of the approvals and of the sessions'
+	// rereading; noticing; warnMu; then notAllowedMu, armMu and mu, each
+	// held alone; then the locks of the approvals and of the sessions'
 	// frameWriters, which take none of these. refuseNotAllowed and
 	// endNotAllowed release notAllowedMu before they take noticing (see
 	// noticeChanges), and a reread holding rereading may take noticing
@@ -109,6 +111,12 @@ type Server struct {
 	draining       chan struct{}                      // closed once a stop drains the daemon
 	armMu          sync.Mutex                         // guards armNotAllowed
 	armNotAllowed  *protocol.ArmNotAllowed            // the change the last arm reported not allowed; nil for none; see pendingChanges
+	// warnMu is held while the session serving is told of a warning (see
+	// Warned), while a session says Hello (see helloWarnings) and while a
+	// session starts serving (see serveSession), so a session is never
+	// left without a warning of the latest arm, and never told of one
+	// twice. It guards each sessionConn.told.
+	warnMu sync.Mutex
 }
 
 // Policy decides whether a command may run; rules.Policy implements it. A
@@ -271,10 +279,10 @@ func New(mapper *workspace.Mapper, policy Policy, log *slog.Logger, opts ...Opti
 	for _, opt := range opts {
 		opt(s)
 	}
-	// After the options, so that WithMountCheck and WithApprovals work in
-	// any order.
+	// After the options, so that WithMountCheck, WithApprovals and
+	// WithWarnings work in any order.
 	if s.mountOffHint != nil {
-		s.mount = &mountState{log: s.log, approvals: s.approvals, offHint: *s.mountOffHint, liveCheck: s.mountLiveCheck}
+		s.mount = &mountState{log: s.log, approvals: s.approvals, offHint: *s.mountOffHint, warnings: s.warnings, liveCheck: s.mountLiveCheck}
 	}
 	return s
 }
@@ -372,7 +380,7 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 	out := &frameWriter{conn: conn}
 	// The cause tells an approved run cancelled for its client from one
 	// cancelled for the daemon stopping (see cancelReason).
-	x := exchange{daemon: daemon, cancel: func() { cancel(errClientGone) }, conn: conn, out: out, reads: &reads}
+	x := exchange{daemon: daemon, cancel: func() { cancel(errClientGone) }, conn: conn, out: out, reads: &reads, requester: s.requesterOf(ctx, conn)}
 	// logArgs mark in the log every refusal of this connection's request,
 	// once its kind is known (a dry run).
 	var logArgs []any
@@ -406,7 +414,7 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		return
 	}
 	if f.Type == protocol.FrameDryRun {
-		s.dryRun(daemon, out, req)
+		s.dryRun(daemon, out, x.requester, req)
 		return
 	}
 	s.run(ctx, x, req)
@@ -423,10 +431,11 @@ var dryRunLogArgs = []any{"dry_run", true}
 // argv (see arrivalRequirements), and again as its last check, once the
 // others passed, where a run would check right before its start, with the
 // mount requirements of the rules it was prepared as (see
-// mountChecker.requestRefusal and prepared.startRequirements). The answer
+// mountChecker.requestRefusal and prepared.startRequirements); who is the
+// requester its refusals are worded for, as a run's are. The answer
 // carries the warning of the daemon (see pendingAllowWarning).
-func (s *Server) dryRun(ctx context.Context, out *frameWriter, req protocol.Request) {
-	if s.mountRefused(ctx, s.arrivalRequirements(req.Argv), s.rejecter(out, dryRunLogArgs...)) {
+func (s *Server) dryRun(ctx context.Context, out *frameWriter, who requester, req protocol.Request) {
+	if s.mountRefused(ctx, who, s.arrivalRequirements(req.Argv), s.rejecter(out, dryRunLogArgs...)) {
 		return
 	}
 	p, r := s.prepare(ctx, req, true)
@@ -439,7 +448,7 @@ func (s *Server) dryRun(ctx context.Context, out *frameWriter, req protocol.Requ
 		return
 	}
 	p.close()
-	if s.mountRefused(ctx, p.startRequirements(), s.rejecter(out, dryRunLogArgs...)) {
+	if s.mountRefused(ctx, who, p.startRequirements(), s.rejecter(out, dryRunLogArgs...)) {
 		return
 	}
 	s.log.Info("dry run allowed", append(append(p.logArgs(req), "rule", p.rule), dryRunLogArgs...)...)
@@ -653,19 +662,23 @@ func (s *Server) prepareAllowed(ctx context.Context, req protocol.Request, allow
 // before its command starts, a secret's command source, runs under: it
 // ends with the daemon, not with the request. reads counts the
 // goroutines reading conn (see readFrames), which handle waits for.
+// requester identifies the armed container conn comes from, for the
+// refusals of a failed mount check (see WithRequester); nil identifies
+// none.
 type exchange struct {
-	daemon context.Context
-	cancel context.CancelFunc
-	conn   net.Conn
-	out    *frameWriter
-	reads  *sync.WaitGroup
+	daemon    context.Context
+	cancel    context.CancelFunc
+	conn      net.Conn
+	out       *frameWriter
+	reads     *sync.WaitGroup
+	requester requester
 }
 
 // run executes req on x if it passes prepare; x.cancel stops it early. The
 // initial credit it sends once the command started carries the warning of
 // the daemon (see pendingAllowWarning).
 func (s *Server) run(ctx context.Context, x exchange, req protocol.Request) {
-	if s.mountRefused(x.daemon, s.arrivalRequirements(req.Argv), s.rejecter(x.out)) {
+	if s.mountRefused(x.daemon, x.requester, s.arrivalRequirements(req.Argv), s.rejecter(x.out)) {
 		return
 	}
 	p, r := s.prepare(x.daemon, req, false)
@@ -715,7 +728,8 @@ type startArgs struct {
 // x.cancel stops it early. Right before the command starts, after every
 // other check, it makes the request's per-request mount check with a.p's
 // mount requirements (see mountChecker.requestRefusal and
-// prepared.startRequirements), refusing it on failure. For a.run it tells
+// prepared.startRequirements), refusing it on failure as a request from
+// x.requester. For a.run it tells
 // the session serving the daemon the output and how the run ended, also
 // when it does not start, and it calls a.passed (see startArgs).
 func (s *Server) start(ctx context.Context, x exchange, a startArgs) {
@@ -737,7 +751,7 @@ func (s *Server) start(ctx context.Context, x exchange, a startArgs) {
 	// other check and the secrets, so that what the container could write
 	// meanwhile is not missed; with the requirements of the rules p was
 	// prepared as, whatever a reread since serves.
-	refused := s.mountRefused(x.daemon, p.startRequirements(), func(r *refusal) {
+	refused := s.mountRefused(x.daemon, x.requester, p.startRequirements(), func(r *refusal) {
 		if run != nil && run.start.Request != 0 {
 			// A run a human just approved is refused as a new request
 			// would be; a check the daemon's stop cut short did not
@@ -818,12 +832,12 @@ func (s *Server) start(ctx context.Context, x exchange, a startArgs) {
 	streams.Wait()
 }
 
-// mountRefused makes the per-request mount check of a request under ctx,
-// with rrs, the mount requirements of every rule that starts it (see
-// mountChecker.requestRefusal) and, when it refuses the request, refuses
-// it through refuse. It reports whether it refused.
-func (s *Server) mountRefused(ctx context.Context, rrs []ruleRequirements, refuse func(r *refusal)) bool {
-	r := s.mount.requestRefusal(ctx, rrs)
+// mountRefused makes the per-request mount check of a request from who
+// under ctx, with rrs, the mount requirements of every rule that starts it
+// (see mountChecker.requestRefusal) and, when it refuses the request,
+// refuses it through refuse. It reports whether it refused.
+func (s *Server) mountRefused(ctx context.Context, who requester, rrs []ruleRequirements, refuse func(r *refusal)) bool {
+	r := s.mount.requestRefusal(ctx, who, rrs)
 	if r != nil {
 		refuse(r)
 	}

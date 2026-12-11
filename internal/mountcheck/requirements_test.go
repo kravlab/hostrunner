@@ -75,6 +75,32 @@ func TestCheckRequirementsMountedFailsWhenThePointIsMissingFromTheLiveTable(t *t
 	}})
 }
 
+func TestCheckRequirementsNotMountedErrorNamesTheFailingContainer(t *testing.T) {
+	tr := newTree(t)
+	other := named(withLive(
+		container("c0", rw(tr.ws, "/workspaces/ws"), rw(tr.dc, "/workspaces/ws/.devcontainer")),
+		live(point("/workspaces/ws"), point("/workspaces/ws/.devcontainer")),
+	), "other-name", "/other/devcontainer.json")
+	for _, tt := range nameCases {
+		t.Run(tt.name, func(t *testing.T) {
+			bad := named(withLive(
+				container("c1", rw(tr.ws, "/workspaces/ws"), rw(tr.dc, "/workspaces/ws/.devcontainer")),
+				live(point("/workspaces/ws")),
+			), tt.containerName, tt.configFile)
+			err := mountcheck.Read([]watch.Container{other, bad}).CheckRequirements(
+				tr.ws, requirements(rules.MountMounted, ".devcontainer"))
+			want := tt.want + ": .devcontainer is not a mount of its own: nothing is mounted at /workspaces/ws/.devcontainer"
+			if err == nil || err.Error() != want {
+				t.Fatalf("CheckRequirements = %v, want %q", err, want)
+			}
+			got, _ := errors.AsType[*mountcheck.NotMountedError](err)
+			if got.Container != "c1" || got.Name != tt.containerName || got.ConfigFile != tt.configFile {
+				t.Errorf("CheckRequirements = %+v, want container c1, name %q, config file %q", *got, tt.containerName, tt.configFile)
+			}
+		})
+	}
+}
+
 func TestCheckRequirementsMountedPassesWithAMountPointOfItsOwn(t *testing.T) {
 	tr := newTree(t)
 	tests := []struct {
@@ -153,6 +179,27 @@ func TestCheckRequirementsReadOnlyFailsWhenOnlyTheWritableWorkspaceCoversThePath
 	wantReadOnlyRequirement(t, err, mountcheck.ReadOnlyRequirementError{
 		RequirementFailure: mountcheck.RequirementFailure{Container: "c1", Path: ".devcontainer", ContainerPath: "/workspaces/ws/.devcontainer"}, Source: tr.ws,
 	})
+}
+
+func TestCheckRequirementsReadOnlyErrorNamesTheFailingContainer(t *testing.T) {
+	tr := newTree(t)
+	other := named(container("c0", rw(tr.ws, "/workspaces/ws"), ro(tr.dc, "/workspaces/ws/.devcontainer")),
+		"other-name", "/other/devcontainer.json")
+	for _, tt := range nameCases {
+		t.Run(tt.name, func(t *testing.T) {
+			bad := named(container("c1", rw(tr.ws, "/workspaces/ws")), tt.containerName, tt.configFile)
+			err := mountcheck.Read([]watch.Container{other, bad}).CheckRequirements(
+				tr.ws, requirements(rules.MountReadOnly, ".devcontainer"))
+			want := tt.want + ": .devcontainer is not read-only: host " + tr.ws + " is mounted writable at /workspaces/ws/.devcontainer"
+			if err == nil || err.Error() != want {
+				t.Fatalf("CheckRequirements = %v, want %q", err, want)
+			}
+			got, _ := errors.AsType[*mountcheck.ReadOnlyRequirementError](err)
+			if got.Container != "c1" || got.Name != tt.containerName || got.ConfigFile != tt.configFile {
+				t.Errorf("CheckRequirements = %+v, want container c1, name %q, config file %q", *got, tt.containerName, tt.configFile)
+			}
+		})
+	}
 }
 
 func TestCheckRequirementsReadOnlyPasses(t *testing.T) {

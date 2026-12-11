@@ -5,6 +5,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -75,7 +76,7 @@ func TestResolveTakesEachKeyFromTheHighestOfFiveSources(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got.Settings != tt.want {
+			if !reflect.DeepEqual(got.Settings, tt.want) {
 				t.Fatalf("got %+v, want %+v", got, tt.want)
 			}
 		})
@@ -173,7 +174,7 @@ func TestNoSectionAppliesToAMissingWorkspace(t *testing.T) {
 	got, err := parse(t, "--settings", path).Resolve(env(nil), ws)
 	want := defaults
 	want.RulesFile = rulesIn(ws)
-	if err != nil || got.Settings != want {
+	if err != nil || !reflect.DeepEqual(got.Settings, want) {
 		t.Fatalf("got %+v, %v; want the defaults", got, err)
 	}
 }
@@ -284,7 +285,7 @@ func TestMissingDefaultWorkspaceFileSetsNothing(t *testing.T) {
 	got, err := parse(t).Resolve(env(nil), ws)
 	want := defaults
 	want.RulesFile = rulesIn(ws)
-	if err != nil || got.Settings != want {
+	if err != nil || !reflect.DeepEqual(got.Settings, want) {
 		t.Fatalf("got %+v, %v; want the defaults", got, err)
 	}
 }
@@ -382,7 +383,7 @@ func TestResolveAsGivenReadsNoWorkspaceFileWhenFlagsSetEveryKey(t *testing.T) {
 	ws := newWorkspace(t, "grase: [\n")
 	got, err := parse(t, everyKey...).ResolveAsGiven(env(nil), ws)
 	want := givenTimings(givenRules)
-	if err != nil || got != want {
+	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, %v; want %+v", got, err, want)
 	}
 	if _, err := parse(t, everyKey...).Resolve(env(nil), ws); err == nil {
