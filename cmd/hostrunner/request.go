@@ -218,17 +218,24 @@ func activatedConn(fd uintptr) (net.Conn, error) {
 // environment file beside dir holds, in place of the process's (that of
 // the service manager): the settings and the allow store are resolved in
 // it, the commands and secret sources run with it, and the container
-// runtimes are found in its PATH. The record and the copy of the allowed
-// rules beside dir, which the request process serves its rules from, are
-// protected in its mount check (serveConfig.servesFrom). It returns the
+// runtimes are found in its PATH. That environment file, the record and the
+// copy of the allowed rules lie beside dir as the allow store keys it
+// (allow.Canonical: where up wrote them and hostrunner allow keeps the copy
+// when dir is reached through a symbolic link), and must not be reachable
+// through any mount of the armed container, read-only ones included, which
+// its mount check judges (serveConfig.readsFrom). It returns the
 // record too, whose ArmedAt picks the armed containers and whose rules a
 // request process without reread serves.
 func prepareRequest(dir, version string) (serveConfig, []watch.Runtime, activation.Record, error) {
-	env, err := activation.ReadEnv(activation.EnvFile(dir))
+	base, err := allow.Canonical(dir)
 	if err != nil {
 		return serveConfig{}, nil, activation.Record{}, err
 	}
-	record, err := activation.ReadRecord(activation.RecordFile(dir))
+	env, err := activation.ReadEnv(activation.EnvFile(base))
+	if err != nil {
+		return serveConfig{}, nil, activation.Record{}, err
+	}
+	record, err := activation.ReadRecord(activation.RecordFile(base))
 	if err != nil {
 		return serveConfig{}, nil, activation.Record{}, err
 	}
@@ -244,7 +251,7 @@ func prepareRequest(dir, version string) (serveConfig, []watch.Runtime, activati
 		return serveConfig{}, nil, activation.Record{}, fmt.Errorf("the arm record: %w", err)
 	}
 	cfg.runsIn = settings.ProcessPerRequest
-	cfg.servesFrom = []string{activation.RecordFile(dir), activation.RulesCopyFile(dir)}
+	cfg.readsFrom = []string{activation.EnvFile(base), activation.RecordFile(base), activation.RulesCopyFile(base)}
 	return cfg, runtimes, record, nil
 }
 
@@ -252,14 +259,15 @@ func prepareRequest(dir, version string) (serveConfig, []watch.Runtime, activati
 // the daemon `serve` would serve it for cfg, logging to log: it selects
 // the rules a daemon of cfg would serve, those of the rules file that are
 // allowed as up checks them, the copy of the last allowed rules, or
-// without reread those of the arm of record (see selectRules), finds the
-// armed containers of that arm with runtimes for the mount check (see
-// wireRequestMountCheck), then serves the request with a Server built
+// without reread those of the arm of record, when allowed (see
+// selectRules), finds the armed containers of that arm with runtimes for
+// the mount check (see wireRequestMountCheck), then serves the request with a Server built
 // with the options a daemon has too (see serverOptions). When it cannot,
 // it refuses the request (see daemon.RefuseRequest): rules not allowed
 // with 126, any other failure, which it returns too, with 125. The
 // message of the 126 goes to the container, so it holds no host path (see
-// notAllowedMessage); the full *launch.NotAllowedError goes to log only.
+// notAllowedMessage); the full *launch.NotAllowedError goes to log only. The
+// message of the 125 is that of the *requestRefusal selectRules returns.
 func serveRequest(
 	ctx context.Context,
 	conn net.Conn,
@@ -276,9 +284,9 @@ func serveRequest(
 	if err != nil {
 		return fail("the request process cannot map the workspace", err)
 	}
-	served, message, err := selectRules(cfg, record)
-	if err != nil {
-		return fail(message, err)
+	served, refusal := selectRules(cfg, record)
+	if refusal != nil {
+		return fail(refusal.message, refusal.err)
 	}
 	if served.notAllowed != nil {
 		daemon.RefuseRequest(
@@ -312,15 +320,12 @@ func serveRequest(
 		"watch", cfg.watch,
 		"mount_check", cfg.MountCheck,
 	)
-	srv := daemon.New(
-		mapper,
-		policy,
-		log,
-		append(opts, mountOpts...)...,
-	)
+	srvOpts := append(opts, mountOpts...)
 	if served.over != "" {
-		srv.RulesNotAllowed(served.over)
+		reportRulesNotAllowed(cfg, log, served.over)
+		srvOpts = append(srvOpts, daemon.WithRulesNotAllowed(served.over))
 	}
+	srv := daemon.New(mapper, policy, log, srvOpts...)
 	attach(ctx, srv)
 	srv.ServeConn(ctx, conn)
 	return nil
@@ -344,59 +349,134 @@ type servedRules struct {
 // selectRules selects the rules a request process of cfg serves for the arm
 // of record, as a daemon of cfg would serve them:
 //   - without reread, the rules up armed with, which record holds, as a
-//     daemon that does not reread serves the rules it loaded: the rules file
-//     is not read and their allow not checked, up checked it;
+//     daemon that does not reread serves the rules it loaded, when they are
+//     allowed (see rulesAllowed) with the settings, as up checks them: the
+//     rules file is not read; rules not allowed are refused as below;
 //   - with reread, the content of the rules file, read once, when it is
 //     allowed (see rulesAllowed), as a daemon rereads content allowed;
 //   - with reread and content not allowed (one that does not load
 //     included, as a daemon's watcher refuses it), the copy of the last
-//     allowed rules beside the runtime directory (activation.RulesCopyFile)
-//     when it is allowed, served over that content, which the Server then
-//     reports as a daemon keeping its rules does (see
-//     daemon.Server.RulesNotAllowed);
+//     allowed rules beside the runtime directory as the allow store keys it
+//     (activation.RulesCopyFile of allow.Canonical) when it is allowed,
+//     served over that content, which the Server then reports as a daemon
+//     keeping its rules does (see reportRulesNotAllowed,
+//     daemon.WithRulesNotAllowed);
 //   - otherwise, a refusal, the content recorded as the pending request of
-//     the runtime directory (see allowRequest).
+//     the runtime directory (see allowRequest, refuseNotAllowed).
 //
-// When it cannot select them, it returns the error with the message the
-// request is refused with.
-func selectRules(cfg serveConfig, record activation.Record) (served servedRules, message string, err error) {
+// When it cannot select them, it returns a non-nil *requestRefusal, which
+// holds the message the request is refused with and the cause; otherwise the
+// *requestRefusal is nil.
+func selectRules(cfg serveConfig, record activation.Record) (servedRules, *requestRefusal) {
 	if !cfg.Reread {
+		ok, err := rulesAllowed(cfg, record.RulesDigest)
+		if err != nil {
+			return servedRules{}, newRequestRefusal(notChecked, err)
+		}
+		if !ok {
+			return refuseNotAllowed(cfg, record.RulesDigest)
+		}
 		policy, err := rules.FromContent(record.RulesDigest, record.Rules)
 		if err != nil {
-			return servedRules{}, "the request process cannot load the rules up armed with", fmt.Errorf("arm record: %w", err)
+			return servedRules{}, newRequestRefusal(armRulesNotLoaded, fmt.Errorf("arm record: %w", err))
 		}
-		return servedRules{policy: policy}, "", nil
+		return servedRules{policy: policy}, nil
 	}
 	digest, data, err := rules.FileDigest(os.DirFS(filepath.Dir(cfg.RulesFile)), filepath.Base(cfg.RulesFile))
 	if err != nil {
-		return servedRules{}, "the request process cannot load the rules file", fmt.Errorf("rules file %s: %w", cfg.RulesFile, err)
+		return servedRules{}, newRequestRefusal(rulesFileNotLoaded, fmt.Errorf("rules file %s: %w", cfg.RulesFile, err))
 	}
-	const notChecked = "the request process cannot check the allow of the rules file"
 	ok, err := rulesAllowed(cfg, digest)
 	if err != nil {
-		return servedRules{}, notChecked, err
+		return servedRules{}, newRequestRefusal(notChecked, err)
 	}
 	if ok {
 		policy, err := rules.FromContent(digest, data)
 		if err != nil {
-			return servedRules{}, "the request process cannot load the rules file", fmt.Errorf("rules file %s: %w", cfg.RulesFile, err)
+			return servedRules{}, newRequestRefusal(rulesFileNotLoaded, fmt.Errorf("rules file %s: %w", cfg.RulesFile, err))
 		}
-		return servedRules{policy: policy}, "", nil
+		return servedRules{policy: policy}, nil
 	}
-	copied, err := activation.ReadRulesCopy(activation.RulesCopyFile(servePlace(cfg).RuntimeDir))
+	base, err := allow.Canonical(servePlace(cfg).RuntimeDir)
 	if err != nil {
-		return servedRules{}, "the request process cannot read the copy of the allowed rules", err
+		return servedRules{}, newRequestRefusal(rulesCopyNotRead, err)
+	}
+	copied, err := activation.ReadRulesCopy(activation.RulesCopyFile(base))
+	if err != nil {
+		return servedRules{}, newRequestRefusal(rulesCopyNotRead, err)
 	}
 	if ok, err := rulesAllowed(cfg, copied.Digest()); err != nil {
-		return servedRules{}, notChecked, err
+		return servedRules{}, newRequestRefusal(notChecked, err)
 	} else if ok {
-		return servedRules{policy: copied, over: digest}, "", nil
+		return servedRules{policy: copied, over: digest}, nil
 	}
+	return refuseNotAllowed(cfg, digest)
+}
+
+// reportRulesNotAllowed reports the content of the rules file of cfg, whose
+// digest is given, which a request process serves the copy of the last
+// allowed rules over, as a daemon's watcher reports a change it refuses: it
+// records it as the pending request of the runtime directory (see
+// recordRequest) and, when that recorded a request, logs it to log. Every
+// request process of the runtime directory finds the same content not
+// allowed until a human allows it, so it reports it once, not on every
+// request. A request that cannot be recorded is logged, and the request is
+// served all the same.
+func reportRulesNotAllowed(cfg serveConfig, log *slog.Logger, digest string) {
+	recorded, err := recordRequest(cfg, digest)
+	if err == nil && !recorded {
+		return
+	}
+	log.Warn(daemon.RulesNotAllowedLog, "file", cfg.RulesFile, "digest", digest)
+	if err != nil {
+		log.Warn(daemon.AllowRequestNotRecordedLog, "file", cfg.RulesFile, "digest", digest, "error", err)
+	}
+}
+
+// The messages a request is refused with, by selectRules, when its rules
+// cannot be selected. They go to the container, so they hold no host path.
+const (
+	// notChecked is the message when the allow of the rules cannot be
+	// checked or the request cannot be recorded.
+	notChecked = "the request process cannot check the allow of the rules file"
+	// rulesFileNotLoaded is the message when the rules file cannot be loaded.
+	rulesFileNotLoaded = "the request process cannot load the rules file"
+	// rulesCopyNotRead is the message when the copy of the allowed rules
+	// cannot be read.
+	rulesCopyNotRead = "the request process cannot read the copy of the allowed rules"
+	// armRulesNotLoaded is the message when the rules of the arm record
+	// cannot be loaded.
+	armRulesNotLoaded = "the request process cannot load the rules up armed with"
+)
+
+// requestRefusal is the failure of selectRules: the message the request is
+// refused with, which goes to the container, and the cause, which goes to
+// the log only. Unlike daemon.Refusal, which carries the exit code of a
+// refusal, it is not an error: selectRules returns it as a *requestRefusal
+// up to serveRequest, which refuses every one of them with 125.
+type requestRefusal struct {
+	// message is the reason the container is told; it holds no host path.
+	message string
+	// err is the cause.
+	err error
+}
+
+// newRequestRefusal returns a *requestRefusal with message and cause err.
+func newRequestRefusal(message string, err error) *requestRefusal {
+	return &requestRefusal{message: message, err: err}
+}
+
+// refuseNotAllowed is the outcome of selectRules for rules of cfg, whose
+// content has digest, that are not allowed and have no allowed copy to serve
+// instead: the pending request is recorded (see allowRequest) and the request
+// is refused. When the request cannot be recorded it fails with a
+// *requestRefusal of notChecked; otherwise the *requestRefusal is nil.
+func refuseNotAllowed(cfg serveConfig, digest string) (servedRules, *requestRefusal) {
 	notAllowed, err := allowRequest(cfg, digest)
 	if err != nil {
-		return servedRules{}, notChecked, err
+		return servedRules{}, newRequestRefusal(notChecked, err)
 	}
-	return servedRules{notAllowed: notAllowed}, "", nil
+	return servedRules{notAllowed: notAllowed}, nil
 }
 
 // notAllowedMessage is the message a request refused as not allowed
@@ -418,18 +498,38 @@ func rulesAllowed(cfg serveConfig, digest string) (bool, error) {
 }
 
 // allowRequest records the rules of cfg, whose content has digest and
-// which rulesAllowed found not allowed, with the daemon settings the
-// allow covers, as the pending request of its runtime directory (see
-// servePlace), for hostrunner allow to allow, and returns the
-// *launch.NotAllowedError up would fail with, which the caller logs but
-// does not send to the container. A request that cannot be recorded is an
-// error.
+// which rulesAllowed found not allowed, as the pending request of its
+// runtime directory unless one is pending already (see recordRequest), and
+// returns the *launch.NotAllowedError up would fail with, which the caller
+// logs but does not send to the container, either way. A request that
+// cannot be recorded is an error.
 func allowRequest(cfg serveConfig, digest string) (*launch.NotAllowedError, error) {
-	target := allow.NewTarget(cfg.RulesFile, digest, cfg.Settings.AllowedSettings())
-	if err := cfg.allows.Request(servePlace(cfg), target); err != nil {
-		return nil, fmt.Errorf("record the request: %w", err)
+	if _, err := recordRequest(cfg, digest); err != nil {
+		return nil, err
 	}
 	return &launch.NotAllowedError{Workspace: cfg.workspace, RulesFile: cfg.RulesFile, Digest: digest}, nil
+}
+
+// recordRequest records the rules of cfg, whose content has digest, with
+// the daemon settings the allow covers, as the pending request of its
+// runtime directory (see servePlace), for hostrunner allow to allow, and
+// reports whether it did: it does not when a request of that digest and
+// those daemon settings is pending already (see allow.Store.Requested), as
+// every request process of the runtime directory finds the same content
+// not allowed until a human allows it, and writing it again on every
+// request would only touch the file. A request file that cannot be read
+// is not pending: the request recorded replaces it. A request that cannot
+// be recorded is an error.
+func recordRequest(cfg serveConfig, digest string) (recorded bool, err error) {
+	place := servePlace(cfg)
+	settings := cfg.Settings.AllowedSettings()
+	if pending, err := cfg.allows.Requested(place, allow.Scope{Digest: digest, Settings: settings}); err == nil && pending {
+		return false, nil
+	}
+	if err := cfg.allows.Request(place, allow.NewTarget(cfg.RulesFile, digest, settings)); err != nil {
+		return false, fmt.Errorf("record the request: %w", err)
+	}
+	return true, nil
 }
 
 // wireRequestMountCheck sets up the mount check of a request process of

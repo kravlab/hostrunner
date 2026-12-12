@@ -575,7 +575,7 @@ type serveConfig struct {
 	allows            allow.Store         // where a hand edit of the rules file is checked as allowed
 	environment       *daemon.Environment // what its commands and secret sources run with; never nil: the process's as parseServe sets it (see daemon.WithEnvironment)
 	runsIn            settings.Process    // the process it runs in: ProcessOwn, ProcessShared once newSharedDaemon made it, or ProcessPerRequest once prepareRequest made it; its hello reports it, not the process setting (which the arm compares)
-	servesFrom        []string            // the files beside the runtime directory a request process serves its rules from, which prepareRequest sets (see protectedPaths); none for a daemon
+	readsFrom         []string            // the files beside the runtime directory a request process reads its environment, arm record and rules from, which no mount of the armed container may reach and which prepareRequest sets (see checkMounts); none for a daemon
 	settings.Settings                     // the daemon's settings
 }
 
@@ -1093,9 +1093,22 @@ func wireMountCheck(cfg serveConfig, wc *watch.Config) (opts []daemon.Option, bi
 // attachCheck is the mount check of armed, the armed containers an arm of
 // cfg's daemon or request process attached to, that the Server is told
 // (daemon.Server.MountChecked): whether they can write the protected paths
-// of cfg (see protectedPaths).
+// of cfg or reach the files it reads from (see checkMounts).
 func attachCheck(cfg serveConfig, armed []watch.Container) error {
-	return mountcheck.Read(armed).Check(protectedPaths(cfg))
+	return checkMounts(mountcheck.Read(armed), cfg)
+}
+
+// checkMounts judges mounts, read from the armed containers of cfg's daemon
+// or request process, for the protected-path stage of its mount check: the
+// first failure of whether they can write the protected paths of cfg (see
+// protectedPaths and mountcheck.Mounts.Check) or reach the files a request
+// process reads from (cfg.readsFrom, see mountcheck.Mounts.CheckUnreachable),
+// in that order, or nil. A daemon reads from none.
+func checkMounts(mounts mountcheck.Mounts, cfg serveConfig) error {
+	if err := mounts.Check(protectedPaths(cfg)); err != nil {
+		return err
+	}
+	return mounts.CheckUnreachable(cfg.readsFrom)
 }
 
 // mountCheckOption is the option that has the Server of cfg check the
@@ -1117,7 +1130,7 @@ func mountCheckOption(cfg serveConfig, live func(context.Context) ([]watch.Conta
 			return nil, err
 		}
 		mounts := mountcheck.Read(armed)
-		if err := mounts.Check(protectedPaths(cfg)); err != nil {
+		if err := checkMounts(mounts, cfg); err != nil {
 			return nil, err
 		}
 		return func(reqs []rules.MountRequirement) error {
@@ -1193,10 +1206,11 @@ func daemonWarning(w watch.Warning) daemon.Warning {
 // protectedPaths are the host paths of cfg's daemon configuration that the
 // armed container must not be able to write (see mountcheck.Mounts.Check): the
 // workspace's .devcontainer directory, the rules file and the workspace
-// settings file, wherever these two lie, and, for a request process, the
-// files it serves its rules from (serveConfig.servesFrom).
+// settings file, wherever these two lie. The files a request process reads
+// from (serveConfig.readsFrom) are not among them: the container must not
+// reach those at all, which checkMounts judges apart.
 func protectedPaths(cfg serveConfig) []string {
-	return append([]string{filepath.Join(cfg.workspace, rulesfile.Dir), cfg.RulesFile, cfg.workspaceSettings}, cfg.servesFrom...)
+	return []string{filepath.Join(cfg.workspace, rulesfile.Dir), cfg.RulesFile, cfg.workspaceSettings}
 }
 
 // servePlace returns the Place of the daemon serve runs for cfg: its

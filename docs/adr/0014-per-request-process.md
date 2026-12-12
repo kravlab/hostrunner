@@ -35,15 +35,24 @@ does not cover it, as with ADR 0010.
 - **A service started with the host**, rejected in ADR 0010, stays
   rejected: the host system holds only a socket; no hostrunner process
   runs between requests.
+- **No copy of the allowed rules**, as ADR 0009 chose: no daemon runs
+  to keep serving the allowed rules, so a human's own edit would stop
+  every command until the allow. Rejected: this reopens, for request
+  processes only, the copy of the allowed rules ADR 0009 rejected for
+  now. `up` still fails on rules not allowed.
 
 ## Consequences
 
 - Each request reads the allow, the rules (unless `reread: false`:
-  then the copy `up` made) and runs the mount check itself; the arm is
-  a record `up` writes, and the armed container is found per request.
+  then the rules `up` armed with, which the arm record holds, while
+  they are allowed) and runs the mount check itself; the arm is a
+  record `up` writes, and the armed container is found per request.
 - When the rules file is not allowed, a request process serves the
   copy of the last allowed rules that `up` and `hostrunner allow` keep
-  outside the container's reach, and records a pending request.
+  outside the container's reach, and records a pending request once.
+  A request process refuses every request while an armed container
+  can reach that copy, the arm record or the environment file, even
+  read-only.
 - Standing approvals live in a file beside the runtime directory and
   end when the activation socket stops or the login session ends;
   session approvals live in the approval session.

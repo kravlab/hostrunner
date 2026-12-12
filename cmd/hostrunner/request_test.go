@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
@@ -179,6 +180,13 @@ func requestOverPipe(t *testing.T, cfg serveConfig, ft protocol.FrameType, argv 
 // armedRequestOverPipe is requestOverPipe for the arm of record.
 func armedRequestOverPipe(t *testing.T, cfg serveConfig, record activation.Record, ft protocol.FrameType, argv ...string) protocol.Frame {
 	t.Helper()
+	return loggedRequestOverPipe(t, cfg, record, slog.New(slog.DiscardHandler), ft, argv...)
+}
+
+// loggedRequestOverPipe is armedRequestOverPipe with the request process
+// logging to log, which it may read once the call returns.
+func loggedRequestOverPipe(t *testing.T, cfg serveConfig, record activation.Record, log *slog.Logger, ft protocol.FrameType, argv ...string) protocol.Frame {
+	t.Helper()
 	client, server := net.Pipe()
 	defer client.Close()
 	done := make(chan struct{})
@@ -189,7 +197,7 @@ func armedRequestOverPipe(t *testing.T, cfg serveConfig, record activation.Recor
 			cfg,
 			nil,
 			record,
-			slog.New(slog.DiscardHandler),
+			log,
 		)
 		close(done)
 	}()
@@ -216,6 +224,16 @@ func requireError(t *testing.T, f protocol.Frame, code int, message string) {
 	var e protocol.Error
 	if f.Type != protocol.FrameError || protocol.DecodeJSON(f, &e) != nil || e.Code != code || e.Message != message {
 		t.Errorf("got frame %d %+v, want Error %d %q", f.Type, e, code, message)
+	}
+}
+
+// requireErrorContaining fails the test unless f is an Error frame with
+// code and a message that holds part.
+func requireErrorContaining(t *testing.T, f protocol.Frame, code int, part string) {
+	t.Helper()
+	var e protocol.Error
+	if f.Type != protocol.FrameError || protocol.DecodeJSON(f, &e) != nil || e.Code != code || !strings.Contains(e.Message, part) {
+		t.Errorf("got frame %d %+v, want Error %d holding %q", f.Type, e, code, part)
 	}
 }
 
@@ -247,6 +265,30 @@ func TestServeRequestRefusesRulesNotAllowedAndRecordsTheRequest(t *testing.T) {
 	}
 	if len(pending) != 1 || pending[0].Digest != policy.Digest() || pending[0].RuntimeDir != filepath.Dir(cfg.socket) {
 		t.Errorf("pending requests %+v, want one of digest %s for %s", pending, policy.Digest(), filepath.Dir(cfg.socket))
+	}
+}
+
+// Rules not allowed with no copy of allowed rules to serve are refused by
+// every request, with 126, but the pending request is recorded once: a
+// second request finds it pending and does not write it again.
+func TestServeRequestRecordsTheRequestOnceWhenRefusingRulesNotAllowed(t *testing.T) {
+	cfg := printenvConfig(t)
+	cfg.allows = allow.Store{Dir: t.TempDir()}
+	digest := rules.ContentDigest([]byte(printenvRules))
+
+	requireError(t, requestOverPipe(t, cfg, protocol.FrameRequest, "printenv", "PATH"), protocol.ExitRejected, notAllowedMessage(digest))
+	files := requestFiles(t, cfg.allows)
+	if len(files) != 1 {
+		t.Fatalf("pending request files %v, want one", files)
+	}
+	past := time.Now().Add(-time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(files[0], past, past); err != nil {
+		t.Fatal(err)
+	}
+	requireError(t, requestOverPipe(t, cfg, protocol.FrameRequest, "printenv", "PATH"), protocol.ExitRejected, notAllowedMessage(digest))
+
+	if info, err := os.Stat(files[0]); err != nil || !info.ModTime().Equal(past) {
+		t.Errorf("the pending request was written again by the second request: %v, %v", info, err)
 	}
 }
 
@@ -284,7 +326,8 @@ func allowAndCopy(t *testing.T, cfg serveConfig, content string) {
 // A request process with reread whose rules file changed to content not
 // allowed serves the copy of the last allowed rules instead, as a daemon
 // keeps serving its allowed rules, and records the content not allowed as
-// the pending request for hostrunner allow.
+// the pending request for hostrunner allow, logging it as a daemon's
+// watcher does, with the rules file and the digest.
 func TestServeRequestServesTheCopyOfTheAllowedRulesWhenTheRulesFileIsNotAllowed(t *testing.T) {
 	cfg := printenvConfig(t)
 	cfg.allows = allow.Store{Dir: t.TempDir()}
@@ -293,16 +336,72 @@ func TestServeRequestServesTheCopyOfTheAllowedRulesWhenTheRulesFileIsNotAllowed(
 		t.Fatal(err)
 	}
 
-	var exit protocol.Exit
-	if f := requestOverPipe(t, cfg, protocol.FrameRequest, "printenv", "PATH"); f.Type != protocol.FrameExit || protocol.DecodeJSON(f, &exit) != nil || exit.Code != 0 {
-		t.Fatalf("got frame %d %s, want the command of the copy to exit 0", f.Type, f.Payload)
-	}
+	var buf bytes.Buffer
+	requireExit(t, loggedRequestOverPipe(t, cfg, activation.Record{}, slog.New(slog.NewTextHandler(&buf, nil)), protocol.FrameRequest, "printenv", "PATH"), 0)
+	edited := rules.ContentDigest([]byte(editedRules))
 	pending, err := cfg.allows.PendingAll(cfg.workspace)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if edited := rules.ContentDigest([]byte(editedRules)); len(pending) != 1 || pending[0].Digest != edited {
+	if len(pending) != 1 || pending[0].Digest != edited {
 		t.Errorf("pending requests %+v, want one of the edited digest %s", pending, edited)
+	}
+	if want := "msg=\"" + notAllowedLogLine + "\" file=" + cfg.RulesFile + " digest=" + edited; !strings.Contains(buf.String(), want) {
+		t.Errorf("the log lacks %q:\n%s", want, buf.String())
+	}
+}
+
+// notAllowedLogLine is the start of the line a request process logs, as a
+// daemon's watcher does, when the rules file holds content not allowed and
+// the copy of the last allowed rules is served over it.
+const notAllowedLogLine = "rules changed but not allowed: the old rules stay until `hostrunner allow`"
+
+// requestFiles returns the files of the pending requests in store.
+func requestFiles(t *testing.T, store allow.Store) []string {
+	t.Helper()
+	var files []string
+	err := filepath.WalkDir(store.Dir, func(path string, d os.DirEntry, err error) error {
+		if err == nil && strings.HasSuffix(path, ".request.json") {
+			files = append(files, path)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+// While the rules file stays not allowed and the copy of the last allowed
+// rules is served, only the first request process reports it: it logs the
+// refusal and records the pending request; the next ones find that request
+// pending and log and record nothing.
+func TestServeRequestReportsRulesNotAllowedOnceWhileTheCopyIsServed(t *testing.T) {
+	cfg := printenvConfig(t)
+	cfg.allows = allow.Store{Dir: t.TempDir()}
+	allowAndCopy(t, cfg, printenvRules)
+	if err := os.WriteFile(cfg.RulesFile, []byte(editedRules), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+
+	requireExit(t, loggedRequestOverPipe(t, cfg, activation.Record{}, log, protocol.FrameRequest, "printenv", "PATH"), 0)
+	files := requestFiles(t, cfg.allows)
+	if len(files) != 1 {
+		t.Fatalf("pending request files %v, want one", files)
+	}
+	past := time.Now().Add(-time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(files[0], past, past); err != nil {
+		t.Fatal(err)
+	}
+	requireExit(t, loggedRequestOverPipe(t, cfg, activation.Record{}, log, protocol.FrameRequest, "printenv", "PATH"), 0)
+
+	if n := strings.Count(buf.String(), notAllowedLogLine); n != 1 {
+		t.Errorf("the refusal was logged %d times, want once:\n%s", n, buf.String())
+	}
+	if info, err := os.Stat(files[0]); err != nil || !info.ModTime().Equal(past) {
+		t.Errorf("the pending request was written again by the second request: %v, %v", info, err)
 	}
 }
 
@@ -347,8 +446,7 @@ func TestServeRequestServesTheCopyOverARulesFileThatDoesNotLoad(t *testing.T) {
 
 // Without reread a request process serves the rules up armed with, which
 // its arm record holds, as a daemon that does not reread serves the rules
-// it loaded: whatever the rules file holds now, and whatever the allow
-// store allows since.
+// it loaded, when they are allowed: whatever the rules file holds now.
 func TestServeRequestWithoutRereadServesTheRulesUpArmedWith(t *testing.T) {
 	cfg := printenvConfig(t)
 	cfg.Reread = false
@@ -357,14 +455,27 @@ func TestServeRequestWithoutRereadServesTheRulesUpArmedWith(t *testing.T) {
 		t.Fatal(err)
 	}
 	record := activation.Record{RulesDigest: rules.ContentDigest([]byte(printenvRules)), Rules: []byte(printenvRules)}
+	allowtest.Allow(t, cfg.allows, servePlace(cfg), allow.NewTarget(cfg.RulesFile, record.RulesDigest, cfg.Settings.AllowedSettings()))
 	requireExit(t, armedRequestOverPipe(t, cfg, record, protocol.FrameRequest, "printenv", "PATH"), 0)
-	f := armedRequestOverPipe(t, cfg, record, protocol.FrameRequest, "date")
-	var e protocol.Error
-	if f.Type != protocol.FrameError || protocol.DecodeJSON(f, &e) != nil || e.Code != protocol.ExitRejected || !strings.Contains(e.Message, "date") {
-		t.Errorf("a command only the rules file allows now: got frame %d %s, want it refused by the rules armed with", f.Type, f.Payload)
-	}
+	requireErrorContaining(t, armedRequestOverPipe(t, cfg, record, protocol.FrameRequest, "date"), protocol.ExitRejected, "date")
 	if pending, err := cfg.allows.PendingAll(cfg.workspace); err != nil || len(pending) != 0 {
 		t.Errorf("pending requests %+v, %v; want none", pending, err)
+	}
+}
+
+// Without reread a request process checks the allow of the rules up armed
+// with as well: rules of the arm record not allowed are not served, the
+// request is refused with 126 and recorded as the pending request.
+func TestServeRequestWithoutRereadRefusesArmRecordRulesNotAllowed(t *testing.T) {
+	cfg := printenvConfig(t)
+	cfg.Reread = false
+	cfg.allows = allow.Store{Dir: t.TempDir()}
+	digest := rules.ContentDigest([]byte(printenvRules))
+	record := activation.Record{RulesDigest: digest, Rules: []byte(printenvRules)}
+	f := armedRequestOverPipe(t, cfg, record, protocol.FrameRequest, "printenv", "PATH")
+	requireError(t, f, protocol.ExitRejected, notAllowedMessage(digest))
+	if pending, err := cfg.allows.PendingAll(cfg.workspace); err != nil || len(pending) != 1 || pending[0].Digest != digest {
+		t.Errorf("pending requests %+v, %v; want one of digest %s", pending, err, digest)
 	}
 }
 
@@ -373,7 +484,9 @@ func TestServeRequestWithoutRereadServesTheRulesUpArmedWith(t *testing.T) {
 func TestServeRequestWithoutRereadRefusesADamagedArmRecord(t *testing.T) {
 	cfg := printenvConfig(t)
 	cfg.Reread = false
+	cfg.allows = allow.Store{Dir: t.TempDir()}
 	record := activation.Record{RulesDigest: rules.ContentDigest([]byte(editedRules)), Rules: []byte(printenvRules)}
+	allowtest.Allow(t, cfg.allows, servePlace(cfg), allow.NewTarget(cfg.RulesFile, record.RulesDigest, cfg.Settings.AllowedSettings()))
 	f := armedRequestOverPipe(t, cfg, record, protocol.FrameRequest, "printenv", "PATH")
 	requireError(t, f, protocol.ExitHostrunError, "the request process cannot load the rules up armed with (see the daemon log)")
 }

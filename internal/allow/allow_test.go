@@ -576,6 +576,53 @@ func TestPendingWithoutARequestIsNone(t *testing.T) {
 	}
 }
 
+// Requested is true only for the Scope of the request pending for the
+// Place: its digest with its daemon settings, a runtime directory reached
+// through another path included; not for another digest, other settings,
+// another runtime directory, nor for an allow.
+func TestRequestedIsTrueOnlyForTheScopeOfThePendingRequest(t *testing.T) {
+	s := newStore(t)
+	ws := t.TempDir()
+	place := allow.Place{Workspace: ws, RuntimeDir: runA}
+	scope := func(digest string, settings map[string]string) allow.Scope {
+		return allow.Scope{Digest: digest, Settings: settings}
+	}
+	requested := func(p allow.Place, sc allow.Scope) bool {
+		t.Helper()
+		ok, err := s.Requested(p, sc)
+		if err != nil {
+			t.Fatalf("Requested(%+v, %+v): %v", p, sc, err)
+		}
+		return ok
+	}
+	if requested(place, scope("abc123", daemonSettings())) {
+		t.Fatal("Requested in an empty store")
+	}
+	mustAllow(t, s, ws, runA, target("rules.yaml", "allowed", daemonSettings()))
+	if requested(place, scope("allowed", daemonSettings())) {
+		t.Error("an allow is taken for a request")
+	}
+	mustRequest(t, s, ws, runA, target("rules.yaml", "abc123", daemonSettings()))
+	for _, tt := range []struct {
+		name  string
+		place allow.Place
+		scope allow.Scope
+		want  bool
+	}{
+		{"the request", place, scope("abc123", daemonSettings()), true},
+		{"the request through another path", allow.Place{Workspace: ws, RuntimeDir: runA + "/"}, scope("abc123", daemonSettings()), true},
+		{"another digest", place, scope("def456", daemonSettings()), false},
+		{"other settings", place, scope("abc123", map[string]string{"grace": "1m0s"}), false},
+		{"another runtime directory", allow.Place{Workspace: ws, RuntimeDir: runB}, scope("abc123", daemonSettings()), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := requested(tt.place, tt.scope); got != tt.want {
+				t.Errorf("Requested = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestASecondRequestReplacesTheFirst(t *testing.T) {
 	s := newStore(t)
 	ws := t.TempDir()
@@ -1155,6 +1202,38 @@ func TestSameWorkspaceComparesAMissingWorkspaceByItsCleanedPath(t *testing.T) {
 	}
 	if got, err := allow.SameWorkspace(missing, missing+"2"); err != nil || got {
 		t.Errorf("SameWorkspace of two missing paths = %v, %v; want false", got, err)
+	}
+}
+
+// Canonical gives the directory a symbolic link names, so the files that
+// lie beside a runtime directory are named by one base however it is
+// reached; a path that does not exist gives its cleaned absolute path.
+func TestCanonicalFollowsASymbolicLinkAndCleansAMissingPath(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	real := filepath.Join(base, "real")
+	if err := os.Mkdir(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(base, "gone")
+	for _, tt := range []struct {
+		name, path, want string
+	}{
+		{"a symbolic link", link, real},
+		{"a symbolic link with a trailing slash", link + "/", real},
+		{"a missing path", missing + "/sub/..", missing},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got, err := allow.Canonical(tt.path); err != nil || got != tt.want {
+				t.Errorf("Canonical(%q) = %q, %v; want %q", tt.path, got, err, tt.want)
+			}
+		})
 	}
 }
 

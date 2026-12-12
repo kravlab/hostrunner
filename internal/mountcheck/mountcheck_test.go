@@ -1056,3 +1056,64 @@ func TestReadResolvesMountSourcesOnceForBothStages(t *testing.T) {
 		t.Fatalf("read again after the change: Check = %v, want nil", err)
 	}
 }
+
+// wantReachable fails the test unless err is a *ReachableError equal to want
+// whose message names the container, the host path and the container path.
+func wantReachable(t *testing.T, err error, want mountcheck.ReachableError) {
+	t.Helper()
+	got, ok := errors.AsType[*mountcheck.ReachableError](err)
+	if !ok {
+		t.Fatalf("CheckUnreachable = %v, want a *ReachableError", err)
+	}
+	if *got != want {
+		t.Fatalf("CheckUnreachable = %+v, want %+v", *got, want)
+	}
+	for _, s := range []string{want.Container, want.Path, want.ContainerPath} {
+		if !strings.Contains(err.Error(), s) {
+			t.Errorf("message %q does not name %q", err.Error(), s)
+		}
+	}
+}
+
+func TestCheckUnreachableFailsAReadOnlyMountOfAnAncestor(t *testing.T) {
+	tr := newTree(t)
+	err := mountcheck.Read([]watch.Container{container("c1", ro(tr.ws, "/workspaces/ws"))}).CheckUnreachable([]string{tr.dcRules})
+	wantReachable(t, err, mountcheck.ReachableError{
+		Container: "c1", Path: tr.dcRules, Source: tr.ws, ContainerPath: "/workspaces/ws/.devcontainer/hostrunner-rules.yaml",
+	})
+}
+
+func TestCheckUnreachableFailsAWritableMountOfAnAncestor(t *testing.T) {
+	tr := newTree(t)
+	err := mountcheck.Read([]watch.Container{container("c1", rw(tr.ws, "/workspaces/ws"))}).CheckUnreachable([]string{tr.dcRules})
+	wantReachable(t, err, mountcheck.ReachableError{
+		Container: "c1", Path: tr.dcRules, Source: tr.ws, ContainerPath: "/workspaces/ws/.devcontainer/hostrunner-rules.yaml",
+	})
+}
+
+func TestCheckUnreachablePassesWhenNoMountReachesThePath(t *testing.T) {
+	tr := newTree(t)
+	tests := []struct {
+		name   string
+		mounts []watch.Mount
+	}{
+		{"read-only mount of a sibling directory", []watch.Mount{
+			ro(tr.dcSub, "/workspaces/ws/.devcontainer/sub"),
+		}},
+		{"writable mount of the sibling rules file", []watch.Mount{
+			rw(tr.rules, "/rules.yaml"),
+		}},
+		{"shadowed by a deeper mount of something else", []watch.Mount{
+			ro(tr.ws, "/workspaces/ws"),
+			ro(filepath.Join(tr.base, "elsewhere"), "/workspaces/ws/.devcontainer"),
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := mountcheck.Read([]watch.Container{container("c1", tt.mounts...)}).CheckUnreachable([]string{tr.dcRules})
+			if err != nil {
+				t.Fatalf("CheckUnreachable = %v, want nil", err)
+			}
+		})
+	}
+}

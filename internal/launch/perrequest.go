@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kravlab/hostrunner/internal/activation"
+	"github.com/kravlab/hostrunner/internal/allow"
 	"github.com/kravlab/hostrunner/internal/hostterm"
 	"github.com/kravlab/hostrunner/internal/settings"
 )
@@ -43,9 +44,12 @@ func (p *Prepared) refuseServingDaemon(ctx context.Context) error {
 // is started or armed. It installs the client, writes the environment file
 // (cfg.Environ, see Config), the arm record (see activation.Record), which
 // holds the content of the rules validated, and the copy of those rules as
-// the last allowed (see activation.RulesCopyFile) beside cfg.Dir, and the
-// .socket unit file and its template service into the unit
-// directory of the user service manager (see activation.InstallUnits); then
+// the last allowed (see activation.RulesCopyFile) beside cfg.Dir as the
+// allow store keys it (allow.Canonical, so that a cfg.Dir reached through a
+// symbolic link has its files where the request processes and
+// `hostrunner allow` look for them), and the .socket unit file and its
+// template service into the unit directory of the user service manager
+// (see activation.InstallUnits); then
 // it reloads the manager, starts the activation socket and waits until the
 // socket exists, all within one deadline, cfg.ReadyTimeout from when it
 // reloads. It does not look for a daemon serving cfg.Dir: Up refused one
@@ -57,11 +61,15 @@ func (p *Prepared) upPerRequest(ctx context.Context) error {
 	if err := installClient(cfg.Client, cfg.Dir); err != nil {
 		return err
 	}
+	base, err := allow.Canonical(cfg.Dir)
+	if err != nil {
+		return fmt.Errorf("resolve the runtime directory: %w", err)
+	}
 	env := cfg.Environ
 	if env == nil {
 		env = os.Environ()
 	}
-	if err := activation.WriteEnv(activation.EnvFile(cfg.Dir), env); err != nil {
+	if err := activation.WriteEnv(activation.EnvFile(base), env); err != nil {
 		return fmt.Errorf("write the environment file: %w", err)
 	}
 	record := activation.Record{
@@ -71,10 +79,10 @@ func (p *Prepared) upPerRequest(ctx context.Context) error {
 		Settings:    cfg.Settings.ArmSettings(),
 		ServeArgs:   serveArgs(cfg, socket)[1:], // without the subcommand
 	}
-	if err := activation.WriteRecord(activation.RecordFile(cfg.Dir), record); err != nil {
+	if err := activation.WriteRecord(activation.RecordFile(base), record); err != nil {
 		return fmt.Errorf("write the arm record: %w", err)
 	}
-	if err := activation.WriteRulesCopy(activation.RulesCopyFile(cfg.Dir), p.digest, p.content); err != nil {
+	if err := activation.WriteRulesCopy(activation.RulesCopyFile(base), p.digest, p.content); err != nil {
 		return fmt.Errorf("write the copy of the allowed rules: %w", err)
 	}
 	unitDir, err := activation.UnitDir(os.Getenv("XDG_RUNTIME_DIR"))

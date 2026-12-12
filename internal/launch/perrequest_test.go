@@ -123,6 +123,44 @@ func TestUpWithProcessPerRequestWritesTheEnvironmentAndTheArmRecordBesideTheRunt
 	}
 }
 
+// A runtime directory reached through a symbolic link has its environment
+// file, arm record and copy of the allowed rules beside its target, where
+// the allow store keys it, so that the request processes and hostrunner
+// allow, which name the directory so, find them; none lies beside the link.
+func TestUpWithProcessPerRequestWritesTheFilesBesideTheTargetOfALinkedRuntimeDir(t *testing.T) {
+	cfg, _, _ := perRequestConfig(t)
+	target, link := cfg.Dir, cfg.Dir+"-link"
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	real, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Dir = link
+	if err := os.WriteFile(cfg.RulesFile, []byte("rules:\n  - command: date\n    args: none\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	allowCurrent(t, cfg)
+	if err := Up(context.Background(), cfg); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	for _, name := range []string{activation.EnvFile(real), activation.RecordFile(real), activation.RulesCopyFile(real)} {
+		if _, err := os.Lstat(name); err != nil {
+			t.Errorf("beside the target of the runtime directory: %v", err)
+		}
+	}
+	for _, name := range []string{activation.EnvFile(link), activation.RecordFile(link), activation.RulesCopyFile(link)} {
+		if _, err := os.Lstat(name); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("beside the link of the runtime directory, %s: %v; want it missing", name, err)
+		}
+	}
+}
+
 func TestUpWithProcessPerRequestWritesTheUnitsOfTheRuntimeDir(t *testing.T) {
 	cfg, systemctl, unitDir := perRequestConfig(t)
 	if err := Up(context.Background(), cfg); err != nil {

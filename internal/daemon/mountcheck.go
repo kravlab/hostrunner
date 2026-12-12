@@ -29,6 +29,7 @@ const (
 	mountUnreadableMessageForm  = "the daemon cannot read the mounts of %s to check them: every command is refused"
 	mountUncheckableMessageForm = "the daemon cannot check the mounts of %s: every command is refused"
 	mountWritableMessageForm    = "%s can write %s, so it could change the daemon's configuration: every command is refused until it is mounted read-only"
+	mountReachableMessageForm   = "%s can reach %s, which holds the files the request process runs with (its environment, arm record, rules copy): every command is refused until no mount reaches it"
 	// Of a failed mount requirement: the container, the container path,
 	// then the rule.
 	mountNotMountedMessageForm  = "%s does not have %s as a mount point of its own, which rule %q requires: the command is refused until it is mounted"
@@ -244,6 +245,7 @@ type mountFailureKind string
 // Reasons a mount check fails.
 const (
 	mountWritable    mountFailureKind = "writable"      // a container can write a protected path (mountcheck.WritableError)
+	mountReachable   mountFailureKind = "reachable"     // a container can reach a path the request process reads from (mountcheck.ReachableError)
 	mountUnreadable  mountFailureKind = "unreadable"    // a container's mounts cannot be read (mountcheck.UnreadableError)
 	mountNotMounted  mountFailureKind = "not mounted"   // a required path is not a mount of its own (mountcheck.NotMountedError)
 	mountNotReadOnly mountFailureKind = "not read-only" // a container can write a path required read-only (mountcheck.ReadOnlyRequirementError)
@@ -262,6 +264,9 @@ const (
 var mountFailureMessages = map[mountFailureKind]func(key mountFailureKey, subject func() string) string{
 	mountWritable: func(key mountFailureKey, subject func() string) string {
 		return fmt.Sprintf(mountWritableMessageForm, subject(), key.containerPath)
+	},
+	mountReachable: func(key mountFailureKey, subject func() string) string {
+		return fmt.Sprintf(mountReachableMessageForm, subject(), key.containerPath)
 	},
 	mountUnreadable: func(_ mountFailureKey, subject func() string) string {
 		return fmt.Sprintf(mountUnreadableMessageForm, subject())
@@ -296,9 +301,9 @@ const (
 type mountFailureKey struct {
 	stage         mountStage
 	kind          mountFailureKind
-	container     string // the container ID, of a writable, unreadable or uncheckable container or one failing a mount requirement
+	container     string // the container ID, of a writable, reachable, unreadable or uncheckable container or one failing a mount requirement
 	name          string // the name of that container; "" when it has none or the failure names no container
-	containerPath string // where in the container a protected path is writable, or a mount requirement fails
+	containerPath string // where in the container a protected path is writable or a path of the request process is reachable, or a mount requirement fails
 	// rule is the rule whose mount requirements failed, for a failure of
 	// the requirements stage; "" otherwise.
 	rule string
@@ -371,6 +376,9 @@ func failureKey(failure error, stage mountStage, rule string) mountFailureKey {
 	}
 	if w, ok := errors.AsType[*mountcheck.WritableError](failure); ok {
 		return mountFailureKey{kind: mountWritable, container: w.Container, name: w.Name, containerPath: w.ContainerPath}
+	}
+	if r, ok := errors.AsType[*mountcheck.ReachableError](failure); ok {
+		return mountFailureKey{kind: mountReachable, container: r.Container, name: r.Name, containerPath: r.ContainerPath}
 	}
 	if u, ok := errors.AsType[*mountcheck.UnreadableError](failure); ok {
 		return mountFailureKey{kind: mountUnreadable, container: u.Container, name: u.Name}

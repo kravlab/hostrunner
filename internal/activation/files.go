@@ -12,7 +12,11 @@ import (
 )
 
 // EnvFile is the environment file of the runtime directory dir: beside
-// dir, not in it, since the container mounts dir.
+// dir, not in it, since the container mounts dir. The files beside a
+// runtime directory (see RecordFile, RulesCopyFile) are named by one
+// dir, its allow.Canonical path, by every caller (up, a request process and
+// hostrunner allow), so that they agree on them whatever way dir, a
+// symbolic link for one, is reached.
 func EnvFile(dir string) string { return filepath.Clean(dir) + ".env" }
 
 // RecordFile is the arm record of the runtime directory dir, beside it as

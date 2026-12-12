@@ -269,13 +269,21 @@ file, its digest and the daemon settings but `process`, for
 `hostrunner allow` to allow.
 _Avoid_: approval request (one command waiting for a human's answer)
 
+**Copy of the allowed rules**:
+The content of a runtime directory's rules file last allowed, kept
+beside that runtime directory out of the containers' reach, which its
+request processes serve while the rules file holds content not allowed.
+_Avoid_: rules cache, rules snapshot, backup rules
+
 **Mount check**:
 The check, by the daemon on attach and again before each request, or
 by a request process before its request, that the armed containers
 cannot write the files that configure the workspace's devcontainer and
 daemon, through a bind mount or a volume that binds a host directory,
-and that it meets the mount requirements of the rules that start the
-request. A human on the host may turn it off for a workspace
+for a request process also that they cannot reach the files it runs
+with (its environment, the arm, the copy of the allowed rules) even
+read-only, and that it meets the mount requirements of the rules that
+start the request. A human on the host may turn it off for a workspace
 (`mount_check`); the container cannot.
 _Avoid_: read-only check, writable warning
 

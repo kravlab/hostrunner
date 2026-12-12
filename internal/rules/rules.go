@@ -407,11 +407,10 @@ func readContent(path string) (*Policy, []byte, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	p, err := Parse(data)
+	p, err := FromContent(ContentDigest(data), data)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", path, err)
 	}
-	p.digest = ContentDigest(data)
 	return p, data, nil
 }
 

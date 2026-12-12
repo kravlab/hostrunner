@@ -1,7 +1,8 @@
 // Package mountcheck tells whether a devcontainer can write host paths the
-// daemon protects, judging from the container's mounts as its runtime
-// reports them and, where the container's live mount table was read, from
-// that table, which decides what the mounts are now.
+// daemon protects, or reach host paths it hides, judging from the
+// container's mounts as its runtime reports them and, where the
+// container's live mount table was read, from that table, which decides
+// what the mounts are now.
 package mountcheck
 
 import (
@@ -57,6 +58,26 @@ func (e *WritableError) Error() string {
 		watch.DescribeContainer(e.Container, e.Name, e.ConfigFile), e.Path, e.Source, e.ContainerPath)
 }
 
+// ReachableError means a container can reach a host path that must be hidden
+// from it, or a part of it, through a mount, writable or read-only. Its
+// message names the container by ID, Name and ConfigFile (see
+// watch.DescribeContainer).
+type ReachableError struct {
+	Container     string // container ID
+	Name          string // container name; empty when the runtime reported none
+	ConfigFile    string // the container's devcontainer.config_file label; empty when it has none
+	Path          string // the host path, resolved
+	Source        string // the host source of the mount, resolved
+	ContainerPath string // where in the container Path (or a part of it) is reachable
+}
+
+// Error names the container, the host path it can reach, and the host mount
+// that gives it that access.
+func (e *ReachableError) Error() string {
+	return fmt.Sprintf("%s can reach %s: host %s is mounted at %s",
+		watch.DescribeContainer(e.Container, e.Name, e.ConfigFile), e.Path, e.Source, e.ContainerPath)
+}
+
 // UnreadableError means a container's mounts could not be read, so whether it
 // can write a protected path is unknown. Its message names the container by
 // ID, Name and ConfigFile (see watch.DescribeContainer).
@@ -108,8 +129,9 @@ type mount struct {
 }
 
 // Mounts is what Read reads of the mounts of a list of containers, for
-// Check and CheckRequirements to judge: once read, it is judged by both
-// without reading the containers or resolving their mount sources again.
+// Check, CheckUnreachable and CheckRequirements to judge: once read, it is
+// judged by all of them without reading the containers or resolving their
+// mount sources again.
 type Mounts struct {
 	containers []containerMounts
 }
@@ -196,6 +218,14 @@ func readContainer(c watch.Container) containerMounts {
 // the other, unless a deeper mount of the same container covers
 // the container path it would be reached at.
 func (m Mounts) Check(paths []string) error {
+	return m.judge(paths, checkPath)
+}
+
+// judge returns nil when check finds no failure of any container m was read
+// from for any of paths (host paths), else the first failure found, as Check
+// and CheckUnreachable return it: check judges one container, by its ref and
+// resolved mounts, for one resolved path.
+func (m Mounts) judge(paths []string, check func(ref containerRef, mounts []mount, p string) error) error {
 	protected := make([]string, len(paths))
 	for i, p := range paths {
 		r, err := resolve(p)
@@ -209,12 +239,23 @@ func (m Mounts) Check(paths []string) error {
 			return c.err
 		}
 		for _, p := range protected {
-			if err := checkPath(c.ref, c.mounts, p); err != nil {
+			if err := check(c.ref, c.mounts, p); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// CheckUnreachable returns nil when none of the containers m was read from
+// can reach any of paths (host paths), else the first failure found, as
+// Check returns it but a *ReachableError in place of a *WritableError: a
+// mount reaches a path as Check says a writable one does, but read-only
+// mounts count too, so a container that passes it can neither read nor
+// write them through any of its mounts, which implies that it passes Check
+// for them. Everything else Check says holds for it too.
+func (m Mounts) CheckUnreachable(paths []string) error {
+	return m.judge(paths, checkReach)
 }
 
 // liveMounts returns the mounts of ms that the live mount table l holds,
@@ -293,8 +334,32 @@ func volumeSource(m watch.Mount) (string, error) {
 // checkPath returns a *WritableError, naming container ref, for the first of
 // mounts that makes the resolved host path p writable in it, or nil.
 func checkPath(ref containerRef, mounts []mount, p string) error {
+	m, c, ok := firstReach(mounts, p, false)
+	if !ok {
+		return nil
+	}
+	return &WritableError{Container: ref.id, Name: ref.name, ConfigFile: ref.configFile, Path: p, Source: m.source, ContainerPath: c}
+}
+
+// checkReach returns a *ReachableError, naming container ref, for the first
+// of mounts, read-only ones included, that shows the resolved host path p in
+// it, or nil.
+func checkReach(ref containerRef, mounts []mount, p string) error {
+	m, c, ok := firstReach(mounts, p, true)
+	if !ok {
+		return nil
+	}
+	return &ReachableError{Container: ref.id, Name: ref.name, ConfigFile: ref.configFile, Path: p, Source: m.source, ContainerPath: c}
+}
+
+// firstReach returns the first of mounts that makes the resolved host path p,
+// or a part of it, reachable in its container, and the container path where:
+// one whose source is p or one of its ancestors, or lies under p, that no
+// deeper mount of the container covers (see shadowed). A read-only mount
+// counts only when countReadOnly is set.
+func firstReach(mounts []mount, p string, countReadOnly bool) (mount, string, bool) {
 	for i, m := range mounts {
-		if m.readOnly {
+		if m.readOnly && !countReadOnly {
 			continue
 		}
 		c, ok := reachedAt(m, p)
@@ -305,10 +370,10 @@ func checkPath(ref containerRef, mounts []mount, p string) error {
 			c = m.dest
 		}
 		if !shadowed(mounts, i, c) {
-			return &WritableError{Container: ref.id, Name: ref.name, ConfigFile: ref.configFile, Path: p, Source: m.source, ContainerPath: c}
+			return m, c, true
 		}
 	}
-	return nil
+	return mount{}, "", false
 }
 
 // reachedAt returns the container path at which m shows the resolved host

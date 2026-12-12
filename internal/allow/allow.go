@@ -107,8 +107,8 @@ func NewTarget(rulesFile, digest string, settings map[string]string) Target {
 
 // Place is one runtime directory of a workspace, which is one per
 // devcontainer config: where an allow, and the pending request for one,
-// belong. The store keys both paths (see key), so a path named through a
-// symbolic link or with a trailing slash is the same Place.
+// belong. The store keys both paths (see Canonical), so a path named
+// through a symbolic link or with a trailing slash is the same Place.
 type Place struct {
 	// Workspace is the workspace folder on the host.
 	Workspace string `json:"workspace"`
@@ -120,19 +120,21 @@ type Place struct {
 // Entry is one allow, or one pending request: what a human trusted, or is
 // asked to trust, for a Place. Its fields are stored flat: workspace,
 // runtime_dir, rules_file, digest and settings. An Entry the store returns
-// holds its Place by its keys (see key).
+// holds its Place by their Canonical paths (see Canonical).
 type Entry struct {
 	Place
 	Target
 }
 
-// key returns the identity of a workspace or a runtime directory: its path
-// made absolute with symbolic links followed, so a link and its target are
-// the same directory, and a trailing slash makes no difference. A path
+// Canonical returns the identity of a workspace or a runtime directory: its
+// path made absolute with symbolic links followed, so a link and its target
+// are the same directory, and a trailing slash makes no difference. A path
 // that cannot be resolved, because it does not exist, is identified by its
 // cleaned absolute path, so that an allow can still be looked up and
-// removed.
-func key(workspace string) (string, error) {
+// removed. It is exported so that the files beside a runtime directory
+// (see activation.EnvFile) are named by the same base the store keys the
+// directory by, however it is reached.
+func Canonical(workspace string) (string, error) {
 	abs, err := filepath.Abs(workspace)
 	if err != nil {
 		return "", fmt.Errorf("allow store: %w", err)
@@ -144,15 +146,15 @@ func key(workspace string) (string, error) {
 }
 
 // SameWorkspace reports whether the paths a and b name one workspace as
-// the store keys it (see key): with symbolic links followed, so a link and
-// its target are one workspace, and a path that does not exist compared
-// by its cleaned absolute path.
+// the store keys it (see Canonical): with symbolic links followed, so a
+// link and its target are one workspace, and a path that does not exist
+// compared by its cleaned absolute path.
 func SameWorkspace(a, b string) (bool, error) {
-	ka, err := key(a)
+	ka, err := Canonical(a)
 	if err != nil {
 		return false, err
 	}
-	kb, err := key(b)
+	kb, err := Canonical(b)
 	if err != nil {
 		return false, err
 	}
@@ -160,8 +162,8 @@ func SameWorkspace(a, b string) (bool, error) {
 }
 
 // canonical returns the identity of a rules file or a devcontainer config
-// file, as key returns that of a workspace: its path made absolute with
-// symbolic links followed, so a link and its target are the same file. A
+// file, as Canonical returns that of a workspace: its path made absolute
+// with symbolic links followed, so a link and its target are the same file. A
 // path that cannot be resolved, because it does not exist, is identified
 // by its cleaned absolute path. An empty path stays empty: no file is
 // named.
@@ -169,7 +171,7 @@ func canonical(path string) (string, error) {
 	if path == "" {
 		return "", nil
 	}
-	return key(path)
+	return Canonical(path)
 }
 
 // CanonicalSettings returns a clone of the daemon settings whose
@@ -209,8 +211,8 @@ func canonicalTarget(t Target) (Target, error) {
 	return Target{RulesFile: rf, Scope: Scope{Digest: t.Digest, Settings: st}}, nil
 }
 
-// canonicalPlace checks the store and returns p by its keys (see key). An
-// empty runtime directory names none and is an error, so that nothing is
+// canonicalPlace checks the store and returns p by their Canonical paths.
+// An empty runtime directory names none and is an error, so that nothing is
 // ever recorded for the current directory.
 func (s Store) canonicalPlace(p Place) (Place, error) {
 	if err := s.check(); err != nil {
@@ -219,11 +221,11 @@ func (s Store) canonicalPlace(p Place) (Place, error) {
 	if p.RuntimeDir == "" {
 		return Place{}, errors.New("allow store: no runtime directory given")
 	}
-	ws, err := key(p.Workspace)
+	ws, err := Canonical(p.Workspace)
 	if err != nil {
 		return Place{}, err
 	}
-	rd, err := key(p.RuntimeDir)
+	rd, err := Canonical(p.RuntimeDir)
 	if err != nil {
 		return Place{}, err
 	}
@@ -259,8 +261,8 @@ func covers(e Entry, sc Scope) bool {
 // AllowAll allows each of requests, pending requests of runtime
 // directories of workspace as PendingAll returns them, for its Place, and
 // returns the Entries it recorded, in the order of requests. It allows all
-// or none (see writeAll): a request not of workspace (see key) or without
-// a runtime directory, or a failure to write or to move any allow into
+// or none (see writeAll): a request not of workspace (see Canonical) or
+// without a runtime directory, or a failure to write or to move any allow into
 // place, records none, the earlier allows staying as they were. Once all
 // are recorded it removes the requests they answer: a request file that
 // holds another request by then, one recorded since PendingAll read it,
@@ -273,7 +275,7 @@ func (s Store) AllowAll(workspace string, requests []Entry) ([]Entry, error) {
 	if err := s.check(); err != nil {
 		return nil, err
 	}
-	wsKey, err := key(workspace)
+	wsKey, err := Canonical(workspace)
 	if err != nil {
 		return nil, err
 	}
@@ -420,6 +422,27 @@ func (s Store) Request(p Place, t Target) error {
 	return s.write(e, requestSuffix)
 }
 
+// Requested reports whether the request pending for p (see Request) is
+// for sc: the same digest and the same daemon settings, as Allowed
+// compares them; its rules file is not compared. A Place with no request,
+// or one for another Scope, is not requested, and no error. A request file
+// that cannot be read or is not valid is an error naming the file.
+func (s Store) Requested(p Place, sc Scope) (bool, error) {
+	k, err := s.canonicalPlace(p)
+	if err != nil {
+		return false, err
+	}
+	settings, err := CanonicalSettings(sc.Settings)
+	if err != nil {
+		return false, err
+	}
+	e, ok, err := read(s.file(k, requestSuffix), k.Workspace, requestSuffix)
+	if !ok || err != nil {
+		return false, err
+	}
+	return covers(e, Scope{Digest: sc.Digest, Settings: settings}), nil
+}
+
 // Deny removes the allows of every runtime directory of workspace and
 // returns them, sorted by runtime directory; none, with a nil error, when
 // the workspace had none, so denying twice is not a failure. It removes
@@ -433,7 +456,7 @@ func (s Store) Deny(workspace string) (removed []Entry, err error) {
 	if err := s.check(); err != nil {
 		return nil, err
 	}
-	wsKey, err := key(workspace)
+	wsKey, err := Canonical(workspace)
 	if err != nil {
 		return nil, err
 	}
@@ -548,7 +571,7 @@ func (s Store) PendingAll(workspace string) ([]Entry, error) {
 	if err := s.check(); err != nil {
 		return nil, err
 	}
-	wsKey, err := key(workspace)
+	wsKey, err := Canonical(workspace)
 	if err != nil {
 		return nil, err
 	}

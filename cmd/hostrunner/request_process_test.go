@@ -245,12 +245,28 @@ func (p *perRequest) safeMount() containerMount {
 // test when there is none.
 func writablePoint(t *testing.T) string {
 	t.Helper()
+	return topmostPoint(t, false)
+}
+
+// readOnlyPoint returns a mount point of the test process's live mount
+// table whose topmost mount is read-only, where a mount of the fake docker's
+// container counts as read-only; it skips the test when there is none.
+func readOnlyPoint(t *testing.T) string {
+	t.Helper()
+	return topmostPoint(t, true)
+}
+
+// topmostPoint returns a mount point of the test process's live mount table
+// whose topmost mount has the read-only flag readOnly; it skips the test
+// when there is none.
+func topmostPoint(t *testing.T, readOnly bool) string {
+	t.Helper()
 	table, err := watch.CLI{}.MountTable(context.Background(), os.Getpid())
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i, m := range slices.Backward(table) {
-		if m.ReadOnly {
+		if m.ReadOnly != readOnly {
 			continue
 		}
 		// The topmost mount at a point is the last in the table.
@@ -258,7 +274,7 @@ func writablePoint(t *testing.T) string {
 			return m.Path
 		}
 	}
-	t.Skip("no writable mount point in the mount table of the test process")
+	t.Skipf("no mount point with read-only %t in the mount table of the test process", readOnly)
 	return ""
 }
 
@@ -365,6 +381,7 @@ func TestRequestProcessRefusesAContainerThatCanWriteTheRulesItServes(t *testing.
 	for name, file := range map[string]func(dir string) string{
 		"the copy of the allowed rules": activation.RulesCopyFile,
 		"the arm record":                activation.RecordFile,
+		"the environment file":          activation.EnvFile,
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := newPerRequest(t, requestRules)
@@ -379,6 +396,29 @@ func TestRequestProcessRefusesAContainerThatCanWriteTheRulesItServes(t *testing.
 				t.Error("the command ran")
 			}
 		})
+	}
+}
+
+// The files beside the runtime directory a request process reads are
+// hidden from the container, not only protected from its writes: a
+// container that only reads them through a read-only mount of their
+// directory has its request refused with 126 by the mount check, and
+// nothing runs.
+func TestRequestProcessRefusesAContainerThatCanReadTheFilesItReadsFrom(t *testing.T) {
+	point := readOnlyPoint(t)
+	p := newPerRequest(t, requestRules)
+	p.runContainer(containerMount{Type: "bind", Source: p.base, Destination: point})
+	p.up()
+
+	code, _, stderr := p.run("sh", "-c", ": > ran")
+	if code != 126 || !strings.Contains(stderr, "mount_check: false in the host settings file") {
+		t.Errorf("got %d, %q; want 126 from the mount check", code, stderr)
+	}
+	if !strings.Contains(stderr, "which holds the files the request process runs with") || strings.Contains(stderr, "cannot check the mounts") {
+		t.Errorf("got %q; want the refusal to say the container can reach the files", stderr)
+	}
+	if _, err := os.Stat(filepath.Join(p.workspace, "ran")); err == nil {
+		t.Error("the command ran")
 	}
 }
 
@@ -507,6 +547,48 @@ func TestRequestProcessesServeAnEditOnceAllowedAndTheAllowedRulesUntilThen(t *te
 // the edit allowed, not the rules up armed with.
 func TestRequestProcessesServeTheRulesLastAllowedOverAFurtherEdit(t *testing.T) {
 	p := newPerRequest(t, requestRules)
+	p.runContainer(p.safeMount())
+	p.up()
+	allowedEdit := requestRules + "  - command: date\n    args: none\n"
+	p.writeRules(allowedEdit)
+	if code, _, _ := p.run("date"); code != 126 {
+		t.Fatalf("a command only the edit allows, before allow: got %d, want 126", code)
+	}
+	if stdout, stderr, ok := p.hostrunner("allow", p.workspace); !ok {
+		t.Fatalf("allow: %q, %q", stdout, stderr)
+	}
+	p.writeRules(allowedEdit + "  - command: id\n    args: none\n")
+
+	if code, _, stderr := p.run("date"); code != 0 || !strings.Contains(stderr, "the change is not allowed") {
+		t.Errorf("the command of the edit allowed: got %d, %q; want it to run, with the warning of a change not allowed", code, stderr)
+	}
+	if code, _, _ := p.run("id"); code != 126 {
+		t.Errorf("a command only the further edit allows: got %d, want 126", code)
+	}
+}
+
+// reachThroughALink makes the runtime directory of p a symbolic link to a
+// directory beside it, as a human may name it with --dir: p.dir, which up
+// and the client are given, is the link, its last component.
+func (p *perRequest) reachThroughALink() {
+	p.t.Helper()
+	target := p.dir + "-target"
+	if err := os.Mkdir(target, 0o700); err != nil {
+		p.t.Fatal(err)
+	}
+	if err := os.Symlink(target, p.dir); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+// The copy of the allowed rules follows hostrunner allow also when the
+// runtime directory is reached through a symbolic link: up, the request
+// processes and allow name the files beside it by one base, so an edit
+// allowed, and then a further edit not allowed, leave the edit allowed
+// served, not refused.
+func TestRequestProcessesServeTheRulesLastAllowedOverAFurtherEditThroughALinkedRuntimeDir(t *testing.T) {
+	p := newPerRequest(t, requestRules)
+	p.reachThroughALink()
 	p.runContainer(p.safeMount())
 	p.up()
 	allowedEdit := requestRules + "  - command: date\n    args: none\n"
