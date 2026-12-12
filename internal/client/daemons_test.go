@@ -25,7 +25,7 @@ const listWait = 5 * time.Second
 // its runtime directory at base.
 func startEchoDaemon(t *testing.T, log *slog.Logger, base string) harness {
 	t.Helper()
-	return startHarnessAt(t, log, base, func(string) (daemon.Policy, []daemon.Option) {
+	return daemonMode.startHarnessAt(t, log, base, func(string) (daemon.Policy, []daemon.Option) {
 		return policy(t, echoOnly), nil
 	})
 }

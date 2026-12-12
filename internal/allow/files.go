@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/kravlab/hostrunner/internal/atomicfile"
 )
 
 // The store's layout: a directory per workspace, named by the hex SHA-256
@@ -199,26 +202,14 @@ func (s Store) restore(entries []Entry, earlier []earlierFile, kind fileKind) er
 // owner only, and returns its path, for the caller to rename into place.
 // It removes the file when any step fails.
 func writeTemp(dir string, data []byte) (path string, err error) {
-	tmp, err := os.CreateTemp(dir, ".allow-*")
+	path, err = atomicfile.CreateTemp(dir, ".allow-*", 0o600, func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	})
 	if err != nil {
 		return "", fmt.Errorf("allow store: %w", err)
 	}
-	defer func() {
-		if err != nil {
-			_ = tmp.Close()
-			_ = os.Remove(tmp.Name())
-		}
-	}()
-	if _, err = tmp.Write(data); err != nil {
-		return "", fmt.Errorf("allow store: write %s: %w", tmp.Name(), err)
-	}
-	if err = tmp.Chmod(0o600); err != nil {
-		return "", fmt.Errorf("allow store: %w", err)
-	}
-	if err = tmp.Close(); err != nil {
-		return "", fmt.Errorf("allow store: close %s: %w", tmp.Name(), err)
-	}
-	return tmp.Name(), nil
+	return path, nil
 }
 
 // scan returns the entries of the files of kind, the allows or the

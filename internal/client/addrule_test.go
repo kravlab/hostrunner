@@ -44,7 +44,7 @@ func startRulesDaemon(t *testing.T, log *slog.Logger, content string, failReread
 // existing directory, made by prepare.
 func startRulesDaemonWith(t *testing.T, log *slog.Logger, failReread bool, prepare func(rulesFile string), opts ...daemon.Option) harness {
 	t.Helper()
-	return startHarness(t, log, func(rulesFile string) (daemon.Policy, []daemon.Option) {
+	return daemonMode.startHarness(t, log, func(rulesFile string) (daemon.Policy, []daemon.Option) {
 		if err := os.MkdirAll(filepath.Dir(rulesFile), 0o755); err != nil {
 			t.Fatal(err)
 		}

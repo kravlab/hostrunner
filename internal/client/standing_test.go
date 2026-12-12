@@ -59,7 +59,7 @@ func (h harness) grantStanding(t *testing.T, s *session, guarded bool, argv ...s
 // hostrun's own; another argv or directory is refused as before.
 func TestStandingApprovalLetsTheSameCommandThrough(t *testing.T) {
 	var log lockedBuffer
-	h := startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
+	h := daemonMode.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
 	s := h.startSession(t)
 	got := h.grantStanding(t, s, false, "touch", "marker")
 	if want := (result{stderr: waitingNoRule + "hostrun: approved on the host: standing (until the daemon stops)\n"}); got != want {
@@ -99,7 +99,7 @@ func TestStandingApprovalLetsTheSameCommandThrough(t *testing.T) {
 // granted; a dry run reports what lets it through.
 func TestStandingApprovalForAGuardedRefusalConfirmsOnce(t *testing.T) {
 	t.Setenv("TOKEN", testToken)
-	h := startDaemon(t, policy(t, guardedRules))
+	h := daemonMode.startDaemon(t, policy(t, guardedRules))
 	s := h.startSession(t)
 	if got := h.grantStanding(t, s, true, "printf", "other"); got.code != 0 || got.stdout != "other" {
 		t.Fatalf("got %+v, want printf's output", got)
@@ -115,7 +115,7 @@ func TestStandingApprovalForAGuardedRefusalConfirmsOnce(t *testing.T) {
 // A standing approval lives in the daemon: it works with no session and
 // survives an arm that keeps the daemon.
 func TestStandingApprovalWorksWithoutASessionAndSurvivesAnArm(t *testing.T) {
-	h := startDaemonWith(t, slog.New(slog.DiscardHandler), policy(t, echoOnly), daemon.WithArmHandler(func(protocol.Arm, string) bool { return false }))
+	h := daemonMode.startDaemonWith(t, slog.New(slog.DiscardHandler), policy(t, echoOnly), daemon.WithArmHandler(func(protocol.Arm, string) bool { return false }))
 	s := h.startSession(t)
 	h.grantStanding(t, s, false, "touch", "marker")
 	s.cancel()
@@ -133,7 +133,7 @@ func TestStandingApprovalWorksWithoutASessionAndSurvivesAnArm(t *testing.T) {
 // the log records the revocation.
 func TestStandingApprovalsAreListedAndRevoked(t *testing.T) {
 	var log lockedBuffer
-	h := startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, guardedRules))
+	h := daemonMode.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, guardedRules))
 	s := h.startSession(t)
 	h.grantStanding(t, s, true, "touch", "+marker")
 	s.waitFor(t, "> ")
@@ -168,7 +168,7 @@ rules:
 // A standing approval passes as given only the path failure the human saw:
 // the same argument failing for another reason is refused.
 func TestStandingApprovalPassesOnlyThePathFailureSeen(t *testing.T) {
-	h := startDaemon(t, policy(t, pathRules))
+	h := daemonMode.startDaemon(t, policy(t, pathRules))
 	s := h.startSession(t)
 	if got := h.grantStanding(t, s, true, "cat", "-n", "missing"); got.code == 0 {
 		t.Fatalf("got %+v, want cat to fail on the missing file", got)
@@ -189,7 +189,7 @@ func TestStandingApprovalPassesOnlyThePathFailureSeen(t *testing.T) {
 // A command with a standing approval whose path check fails only later is
 // refused with a hint, and --ask asks the human again.
 func TestStandingApprovalWithANewPathFailureIsAskedAgain(t *testing.T) {
-	h := startDaemon(t, policy(t, pathRules))
+	h := daemonMode.startDaemon(t, policy(t, pathRules))
 	inside := filepath.Join(h.hostRoot, "inside")
 	if err := os.WriteFile(inside, []byte("inside\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -221,7 +221,7 @@ func TestStandingApprovalWithANewPathFailureIsAskedAgain(t *testing.T) {
 // Granting a standing approval the daemon holds already keeps the one it
 // has, so revoking it ends it.
 func TestStandingApprovalIsGrantedOnce(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	s := h.startSession(t)
 	first := h.ask(t, "touch", "marker")
 	s.waitFor(t, answerPromptText)
@@ -243,7 +243,7 @@ func TestStandingApprovalIsGrantedOnce(t *testing.T) {
 
 // Revoking a standing approval leaves the command it let through running.
 func TestStandingRevokeLeavesARunningCommand(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	s := h.startSession(t)
 	argv := []string{"sh", "-x", "-c", "sleep 0.5; echo done"}
 	h.grantStanding(t, s, false, argv...)
@@ -281,7 +281,7 @@ func TestACommandsOutcomeWaitsForTheRequestShown(t *testing.T) {
 // A standing approval goes with the daemon: once it steps aside, the next
 // daemon for the devcontainer refuses the command again.
 func TestStandingApprovalIsGoneAfterTheDaemonStepsAside(t *testing.T) {
-	h := startDaemonWith(t, slog.New(slog.DiscardHandler), policy(t, echoOnly), daemon.WithArmHandler(func(protocol.Arm, string) bool { return true }))
+	h := daemonMode.startDaemonWith(t, slog.New(slog.DiscardHandler), policy(t, echoOnly), daemon.WithArmHandler(func(protocol.Arm, string) bool { return true }))
 	s := h.startSession(t)
 	h.grantStanding(t, s, false, "touch", "marker")
 	if err := os.Remove(filepath.Join(h.hostRoot, "marker")); err != nil {
@@ -292,7 +292,7 @@ func TestStandingApprovalIsGoneAfterTheDaemonStepsAside(t *testing.T) {
 	}
 	// Stepping aside, the daemon stops; stop waits for it.
 	h.stop()
-	next := startHarnessAt(t, slog.New(slog.DiscardHandler), h.runtimeDir, func(string) (daemon.Policy, []daemon.Option) {
+	next := daemonMode.startHarnessAt(t, slog.New(slog.DiscardHandler), h.runtimeDir, func(string) (daemon.Policy, []daemon.Option) {
 		return policy(t, echoOnly), nil
 	})
 	if got, want := next.run(t, containerRoot, "", "touch", "marker"), (result{code: protocol.ExitRejected, stderr: "hostrun: no rule allows \"touch marker\"\n"}); got != want {
@@ -304,7 +304,7 @@ func TestStandingApprovalIsGoneAfterTheDaemonStepsAside(t *testing.T) {
 // A session that takes the daemon over sees the standing approvals the
 // one before it granted: they live in the daemon.
 func TestStandingApprovalsAreListedAfterATakeOver(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	first := h.startSession(t)
 	h.grantStanding(t, first, false, "touch", "marker")
 	second := launchSession(t, approval.Config{Socket: h.approvalSocket})

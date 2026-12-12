@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/kravlab/hostrunner/internal/allow"
+	"github.com/kravlab/hostrunner/internal/atomicfile"
 	"github.com/kravlab/hostrunner/internal/daemonlist"
 	"github.com/kravlab/hostrunner/internal/hostterm"
 	"github.com/kravlab/hostrunner/internal/protocol"
@@ -126,7 +127,9 @@ type Config struct {
 // it did not come up. Concurrent calls for the same directory are
 // serialized, so they end up sharing one daemon. With allowed rules and
 // process: per-request it returns once the activation socket exists
-// instead, having started no daemon (see upPerRequest).
+// instead, having started no daemon (see upPerRequest); a daemon answering
+// on the approval socket fails it, under the lock and before the allow
+// decides anything, so that it is never armed (see refuseServingDaemon).
 func Up(ctx context.Context, cfg Config) error {
 	p, err := Prepare(cfg)
 	if err != nil {
@@ -142,6 +145,9 @@ func Up(ctx context.Context, cfg Config) error {
 		return err
 	}
 	defer unlock()
+	if err := p.refuseServingDaemon(ctx); err != nil {
+		return err
+	}
 	if notAllowed != nil {
 		return p.keepAllowed(ctx, notAllowed)
 	}
@@ -155,7 +161,9 @@ func Up(ctx context.Context, cfg Config) error {
 // not allowed, for the daemon to warn hostrun of (see armAllowed).
 // Otherwise it returns notAllowed and starts nothing, a running daemon
 // staying as it is. A store that cannot be read is an
-// error of its own, as in checkAllowed.
+// error of its own, as in checkAllowed. Up does not call it with process:
+// per-request while a daemon answers: that is refused first (see
+// refuseServingDaemon).
 func (p *Prepared) keepAllowed(ctx context.Context, notAllowed *NotAllowedError) error {
 	info, ok, err := p.allowedDaemon(ctx)
 	if err != nil {
@@ -528,23 +536,14 @@ func installClient(src, dir string) error {
 		return fmt.Errorf("open client: %w", err)
 	}
 	defer in.Close()
-	tmp, err := os.CreateTemp(dir, "."+ClientName+"-*")
+	err = atomicfile.Write(filepath.Join(dir, ClientName), 0o755, func(w io.Writer) error {
+		_, err := io.Copy(w, in)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("install client: %w", err)
 	}
-	defer os.Remove(tmp.Name()) // no-op after a successful rename
-	if _, err := io.Copy(tmp, in); err != nil {
-		tmp.Close()
-		return fmt.Errorf("install client: %w", err)
-	}
-	if err := tmp.Chmod(0o755); err != nil {
-		tmp.Close()
-		return fmt.Errorf("install client: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("install client: %w", err)
-	}
-	return os.Rename(tmp.Name(), filepath.Join(dir, ClientName))
+	return nil
 }
 
 // checkStatic fails unless path is a statically linked ELF executable. The

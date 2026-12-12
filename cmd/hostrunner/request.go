@@ -39,10 +39,16 @@ const requestUsage = "usage: hostrunner request --runtime-dir <dir>"
 // as a daemon does, each line marked with its pid (request_pid), and
 // returns once the request is done. Without a connection handed to it, it
 // fails, serving nothing; once it has one, a failure to open the log or
-// to read the arm is answered on it with 125, logged to the log, or to
-// output, and returned. args are the flags after the subcommand; output
-// receives the flag help, and the log while the daemon log is not open.
-func runRequest(ctx context.Context, args []string, output io.Writer, version string) error {
+// to read the arm is answered on it with 125 and returned, for main to
+// print on stderr; the failure to read the arm is also logged to the
+// daemon log, the failure to open it is not, having no log to go to.
+// args are the flags after the subcommand; output receives the flag help.
+func runRequest(
+	ctx context.Context,
+	args []string,
+	output io.Writer,
+	version string,
+) error {
 	dir, err := parseRequest(args, output)
 	if err != nil {
 		return err
@@ -56,17 +62,66 @@ func runRequest(ctx context.Context, args []string, output io.Writer, version st
 	}
 	logFile, err := launch.OpenLog(filepath.Join(dir, launch.LogName))
 	if err != nil {
-		daemon.RefuseRequest(conn, slog.New(slog.NewTextHandler(output, nil)), protocol.ExitHostrunError, "the request process cannot open the daemon log", err)
+		// There is no log to record err in: it goes to the client only in
+		// words that name no path, and to main, which prints it on stderr
+		// once, so the logger of the refusal discards it.
+		daemon.RefuseRequest(
+			conn,
+			slog.New(slog.DiscardHandler),
+			daemon.Refusal{
+				Code:    protocol.ExitHostrunError,
+				Message: "the request process cannot open the daemon log",
+				Err:     err,
+			},
+		)
 		return err
 	}
 	defer logFile.Close()
 	log := slog.New(slog.NewTextHandler(logFile, nil)).With("request_pid", os.Getpid())
 	cfg, runtimes, record, err := prepareRequest(dir, version)
 	if err != nil {
-		daemon.RefuseRequest(conn, log, protocol.ExitHostrunError, "the request process cannot read what hostrunner up left for it (see the daemon log)", err)
-		return err
+		return refuseHostrunError(
+			conn,
+			log,
+			"the request process cannot read what hostrunner up left for it",
+			err,
+		)
 	}
-	return serveRequest(ctx, conn, cfg, runtimes, record.ArmedAt, log)
+	return serveRequest(
+		ctx,
+		conn,
+		cfg,
+		runtimes,
+		record,
+		log,
+	)
+}
+
+// refuseHostrunError refuses the request on conn, which the request
+// process cannot serve, with 125 and message, to which it adds that the
+// cause is in the daemon log, and returns err. err takes two channels, for
+// two readers: RefuseRequest logs it to the daemon log, the record of the
+// workspace, and the caller returns it, for main to print on stderr, the
+// journal of the service manager, and to set the exit status. opts are
+// those of daemon.RefuseRequest.
+func refuseHostrunError(
+	conn net.Conn,
+	log *slog.Logger,
+	message string,
+	err error,
+	opts ...daemon.Option,
+) error {
+	daemon.RefuseRequest(
+		conn,
+		log,
+		daemon.Refusal{
+			Code:    protocol.ExitHostrunError,
+			Message: message + " (see the daemon log)",
+			Err:     err,
+		},
+		opts...,
+	)
+	return err
 }
 
 // parseRequest parses the flags of `hostrunner request` and returns the
@@ -75,7 +130,12 @@ func runRequest(ctx context.Context, args []string, output io.Writer, version st
 func parseRequest(args []string, output io.Writer) (dir string, err error) {
 	fs := flag.NewFlagSet("request", flag.ContinueOnError)
 	fs.SetOutput(output)
-	fs.StringVar(&dir, "runtime-dir", "", "runtime directory of the activation socket whose connection to serve")
+	fs.StringVar(
+		&dir,
+		"runtime-dir",
+		"",
+		"runtime directory of the activation socket whose connection to serve",
+	)
 	if err := parseFlags(fs, args, requestUsage); err != nil {
 		return "", err
 	}
@@ -108,7 +168,13 @@ func checkActivation(getenv func(string) string, pid int) error {
 	case got == "":
 		return fmt.Errorf("%s is not set: %s", listenPIDEnv, notActivated)
 	case got != strconv.Itoa(pid):
-		return fmt.Errorf("%s is %q, not this process (%d): %s", listenPIDEnv, got, pid, notActivated)
+		return fmt.Errorf(
+			"%s is %q, not this process (%d): %s",
+			listenPIDEnv,
+			got,
+			pid,
+			notActivated,
+		)
 	}
 	switch got := getenv(listenFDsEnv); got {
 	case "1":
@@ -116,7 +182,12 @@ func checkActivation(getenv func(string) string, pid int) error {
 	case "":
 		return fmt.Errorf("%s is not set: %s", listenFDsEnv, notActivated)
 	default:
-		return fmt.Errorf("%s is %q, want 1: %s", listenFDsEnv, got, notActivated)
+		return fmt.Errorf(
+			"%s is %q, want 1: %s",
+			listenFDsEnv,
+			got,
+			notActivated,
+		)
 	}
 }
 
@@ -159,7 +230,13 @@ func prepareRequest(dir, version string) (serveConfig, []watch.Runtime, activati
 		return serveConfig{}, nil, activation.Record{}, err
 	}
 	environment := daemon.NewEnvironment(env)
-	cfg, runtimes, err := prepareServe(record.ServeArgs, environment.Getenv, environment, io.Discard, version)
+	cfg, runtimes, err := prepareServe(
+		record.ServeArgs,
+		environment.Getenv,
+		environment,
+		io.Discard,
+		version,
+	)
 	if err != nil {
 		return serveConfig{}, nil, activation.Record{}, fmt.Errorf("the arm record: %w", err)
 	}
@@ -171,18 +248,24 @@ func prepareRequest(dir, version string) (serveConfig, []watch.Runtime, activati
 // the daemon `serve` would serve it for cfg, logging to log: it loads the
 // rules file, checks that its content, with the daemon settings, is
 // allowed as up checks it (see allowRequest), finds the armed containers
-// of the arm at armedAt with runtimes for the mount check (see
+// of the arm of record with runtimes for the mount check (see
 // wireRequestMountCheck), then serves the request with a Server built
 // with the options a daemon has too (see serverOptions). When it cannot,
 // it refuses the request (see daemon.RefuseRequest): rules not allowed
 // with 126, any other failure, which it returns too, with 125. The
 // message of the 126 goes to the container, so it holds no host path (see
 // notAllowedMessage); the full *launch.NotAllowedError goes to log only.
-func serveRequest(ctx context.Context, conn net.Conn, cfg serveConfig, runtimes []watch.Runtime, armedAt time.Time, log *slog.Logger) error {
+func serveRequest(
+	ctx context.Context,
+	conn net.Conn,
+	cfg serveConfig,
+	runtimes []watch.Runtime,
+	record activation.Record,
+	log *slog.Logger,
+) error {
 	opts := serverOptions(cfg)
 	fail := func(message string, err error) error {
-		daemon.RefuseRequest(conn, log, protocol.ExitHostrunError, message+" (see the daemon log)", err, opts...)
-		return err
+		return refuseHostrunError(conn, log, message, err, opts...)
 	}
 	policy, err := rules.Load(cfg.RulesFile)
 	if err != nil {
@@ -192,18 +275,47 @@ func serveRequest(ctx context.Context, conn net.Conn, cfg serveConfig, runtimes 
 	if err != nil {
 		return fail("the request process cannot map the workspace", err)
 	}
-	if notAllowed, err := allowRequest(cfg, policy.Digest()); err != nil {
+	notAllowed, err := allowRequest(cfg, policy.Digest())
+	if err != nil {
 		return fail("the request process cannot check the allow of the rules file", err)
-	} else if notAllowed != nil {
-		daemon.RefuseRequest(conn, log, protocol.ExitRejected, notAllowedMessage(policy.Digest()), notAllowed, opts...)
+	}
+	if notAllowed != nil {
+		daemon.RefuseRequest(
+			conn,
+			log,
+			daemon.Refusal{
+				Code:    protocol.ExitRejected,
+				Message: notAllowedMessage(policy.Digest()),
+				Err:     notAllowed,
+			},
+			opts...,
+		)
 		return nil
 	}
-	mountOpts, attach, err := wireRequestMountCheck(cfg, runtimes, armedAt, log)
+	mountOpts, attach, err := wireRequestMountCheck(
+		cfg,
+		runtimes,
+		record.ArmedAt,
+		log,
+	)
 	if err != nil {
 		return fail("the request process cannot select the containers of the workspace", err)
 	}
-	log.Info("serving a request", "workspace", cfg.workspace, "container_workspace", cfg.containerWorkspace, "rules_file", cfg.RulesFile, "rules_digest", policy.Digest(), "watch", cfg.watch, "mount_check", cfg.MountCheck)
-	srv := daemon.New(mapper, policy, log, append(opts, mountOpts...)...)
+	log.Info(
+		"serving a request",
+		"workspace", cfg.workspace,
+		"container_workspace", cfg.containerWorkspace,
+		"rules_file", cfg.RulesFile,
+		"rules_digest", policy.Digest(),
+		"watch", cfg.watch,
+		"mount_check", cfg.MountCheck,
+	)
+	srv := daemon.New(
+		mapper,
+		policy,
+		log,
+		append(opts, mountOpts...)...,
+	)
 	attach(ctx, srv)
 	srv.ServeConn(ctx, conn)
 	return nil
@@ -254,7 +366,12 @@ func allowRequest(cfg serveConfig, digest string) (*launch.NotAllowedError, erro
 // and the reason is logged. With the check off, or no watch, it returns
 // no option and attach does nothing. It fails when the settings of the
 // container selector pick no container (see watcherConfig).
-func wireRequestMountCheck(cfg serveConfig, runtimes []watch.Runtime, armedAt time.Time, log *slog.Logger) (opts []daemon.Option, attach func(context.Context, *daemon.Server), err error) {
+func wireRequestMountCheck(
+	cfg serveConfig,
+	runtimes []watch.Runtime,
+	armedAt time.Time,
+	log *slog.Logger,
+) (opts []daemon.Option, attach func(context.Context, *daemon.Server), err error) {
 	if !cfg.watch || !cfg.MountCheck {
 		return nil, func(context.Context, *daemon.Server) {}, nil
 	}
@@ -263,7 +380,13 @@ func wireRequestMountCheck(cfg serveConfig, runtimes []watch.Runtime, armedAt ti
 		return nil, nil, err
 	}
 	find := func(ctx context.Context) ([]watch.Container, error) {
-		return watch.FindArmed(ctx, runtimes, wc, armedAt, log)
+		return watch.FindArmed(
+			ctx,
+			runtimes,
+			wc,
+			armedAt,
+			log,
+		)
 	}
 	attach = func(ctx context.Context, srv *daemon.Server) {
 		srv.MountRearmed(armedAt)

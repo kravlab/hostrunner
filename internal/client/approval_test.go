@@ -207,7 +207,7 @@ func awaitResult(t *testing.T, ch <-chan result) result {
 const waitingNoRule = "hostrun: waiting for approval on the host: no rule allows \"touch marker\"\n"
 
 func TestAskRunsACommandApprovedOnce(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	s := h.startSession(t)
 	ch := h.ask(t, "touch", "marker")
 	block := s.waitFor(t, answerPromptText)
@@ -234,7 +234,7 @@ func TestAskReportsAHumansRefusal(t *testing.T) {
 		{"without a note", "", "hostrun: refused on the host\n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			h := startDaemon(t, policy(t, echoOnly))
+			h := daemonMode.startDaemon(t, policy(t, echoOnly))
 			s := h.startSession(t)
 			ch := h.ask(t, "touch", "marker")
 			s.waitFor(t, answerPromptText)
@@ -253,7 +253,7 @@ func TestAskReportsAHumansRefusal(t *testing.T) {
 
 // An invalid line asks again, so a stray key never answers a request.
 func TestAskSessionAsksAgainOnAnInvalidAnswer(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	s := h.startSession(t)
 	ch := h.ask(t, "touch", "marker")
 	s.waitFor(t, answerPromptText)
@@ -266,7 +266,7 @@ func TestAskSessionAsksAgainOnAnInvalidAnswer(t *testing.T) {
 }
 
 func TestAskWithoutASessionIsRefusedAtOnce(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	got := h.run(t, containerRoot, "", "--ask", "touch", "marker")
 	want := result{code: protocol.ExitRejected, stderr: "hostrun: not approved: no approval session serves this devcontainer\n"}
 	if got != want {
@@ -276,7 +276,7 @@ func TestAskWithoutASessionIsRefusedAtOnce(t *testing.T) {
 }
 
 func TestAskRunsAnAllowedCommandWithoutAsking(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	s := h.startSession(t)
 	if got := h.run(t, containerRoot, "", "--ask", "echo", "hi"); got != (result{stdout: "hi\n"}) {
 		t.Fatalf("got %+v, want the allowed command's output alone", got)
@@ -289,7 +289,7 @@ func TestAskRunsAnAllowedCommandWithoutAsking(t *testing.T) {
 // A request that could not run anyway is refused as without --ask, and
 // never reaches the human.
 func TestAskRefusesWhatCannotBeApprovedWithoutAsking(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	s := h.startSession(t)
 	tests := []struct {
 		name string
@@ -318,7 +318,7 @@ func TestAskRefusesWhatCannotBeApprovedWithoutAsking(t *testing.T) {
 // A refusal by a matching rule's allow list is approvable, and not guarded:
 // the rule's name leads the reasons.
 func TestAskAsksForARefusalByAMatchingRule(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	s := h.startSession(t)
 	ch := h.ask(t, "sh", "-x", "script")
 	block := s.waitFor(t, answerPromptText)
@@ -342,7 +342,7 @@ func TestAskAsksForARefusalByAMatchingRule(t *testing.T) {
 // socket no container frames, so the container cannot answer its own
 // requests even if it reached the approval socket.
 func TestSocketsRefuseEachOthersFrames(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	tests := []struct {
 		name   string
 		socket string
@@ -418,7 +418,7 @@ func TestAskAgainstAnOlderDaemonFailsWith125(t *testing.T) {
 // The daemon log records the request, the answer and the run it allowed.
 func TestAskIsLogged(t *testing.T) {
 	var log lockedBuffer
-	h := startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
+	h := daemonMode.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
 	s := h.startSession(t)
 	ch := h.ask(t, "touch", "marker")
 	s.waitFor(t, answerPromptText)
@@ -449,7 +449,7 @@ func TestSessionWithoutADaemonFails(t *testing.T) {
 // A request too large to show the human is refused at once, rather than
 // lost on the way to the session while the agent waits.
 func TestAskTooLargeToShowIsRefused(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	h.startSession(t)
 	got := awaitResult(t, h.ask(t, "touch", strings.Repeat("x", 700*1024)))
 	want := result{code: protocol.ExitRejected, stderr: "hostrun: not approved: the request is too large to show\n"}
@@ -486,7 +486,7 @@ func (h harness) serveRaw(t *testing.T) net.Conn {
 // neither other sessions nor its daemon: the daemon gives up on it and
 // takes it for gone.
 func TestAStalledSessionIsDropped(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	h.serveRaw(t) // never read again
 	// Large enough to fill the socket's buffer, small enough to show.
 	ch := h.ask(t, "touch", strings.Repeat("x", 400*1024))
@@ -513,7 +513,7 @@ func TestAStalledSessionIsDropped(t *testing.T) {
 // and drops it, and a later answer reaches nothing.
 func TestAskWithdrawnWhenTheClientGoesAway(t *testing.T) {
 	var log lockedBuffer
-	h := startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
+	h := daemonMode.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
 	s := h.startSession(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan int, 1)
@@ -549,7 +549,7 @@ func waitForLog(t *testing.T, log *lockedBuffer, text string) {
 // line typed while no request waited, nor one typed with the answer before
 // the note's prompt.
 func TestAskSessionDiscardsInputTypedBeforeThePrompt(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	s := h.startSession(t)
 	s.answer(t, "o") // nothing waits yet
 	time.Sleep(50 * time.Millisecond)
@@ -578,7 +578,7 @@ const (
 // What came from the container is shown escaped, so an argument or a
 // directory name cannot steer the human's terminal.
 func TestAskSessionShowsTerminalEscapesEscaped(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	if err := os.Mkdir(filepath.Join(h.hostRoot, "d\x1b[2J"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -622,7 +622,7 @@ func TestASecondSessionAsksToTakeOver(t *testing.T) {
 		{name: "Ctrl+C", interrupt: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			h := startDaemon(t, policy(t, echoOnly))
+			h := daemonMode.startDaemon(t, policy(t, echoOnly))
 			first := h.startSession(t)
 			second := launchSession(t, approval.Config{Socket: h.approvalSocket})
 			second.waitFor(t, takeOverPromptText)
@@ -653,7 +653,7 @@ func TestASecondSessionAsksToTakeOver(t *testing.T) {
 // A session given a served daemon that takes it over gets the requests
 // waiting, each with the rest of its limit.
 func TestADirSessionTakingOverPassesTheRequestsOn(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	first := h.startSession(t)
 	ch := h.askFor(t, "10m", "touch", "marker")
 	first.waitFor(t, answerPromptText)
@@ -674,7 +674,7 @@ func TestADirSessionTakingOverPassesTheRequestsOn(t *testing.T) {
 // A daemon that ends while the session asks whether to take it over is
 // waited for, as one that ends while served: "y" finds no daemon.
 func TestADirSessionWaitsWhenTheDaemonEndsAtTheQuestion(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	h.startSession(t)
 	second := launchSession(t, approval.Config{Socket: h.approvalSocket})
 	second.waitFor(t, takeOverPromptText)
@@ -686,7 +686,7 @@ func TestADirSessionWaitsWhenTheDaemonEndsAtTheQuestion(t *testing.T) {
 // A daemon the other session left while the session asked is served
 // even on "no": there is nothing to take over.
 func TestADirSessionServesADaemonLeftWhileAsking(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	first := h.startSession(t)
 	second := launchSession(t, approval.Config{Socket: h.approvalSocket})
 	second.waitFor(t, takeOverPromptText)
@@ -742,7 +742,7 @@ func expectNobodyAnswered(t *testing.T, conn net.Conn) {
 
 // The daemon honours the client's limit on the wait.
 func TestAskHonoursTheClientsLimit(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	h.serveRaw(t)
 	expectNobodyAnswered(t, sendAsk(t, h, 200))
 }
@@ -750,7 +750,7 @@ func TestAskHonoursTheClientsLimit(t *testing.T) {
 // A request whose client sets no limit waits as long as the daemon's ask
 // timeout (WithAskTimeout).
 func TestAskWithoutALimitWaitsTheAskTimeout(t *testing.T) {
-	h := startDaemonWith(t, slog.New(slog.DiscardHandler), policy(t, echoOnly), daemon.WithAskTimeout(200*time.Millisecond))
+	h := daemonMode.startDaemonWith(t, slog.New(slog.DiscardHandler), policy(t, echoOnly), daemon.WithAskTimeout(200*time.Millisecond))
 	h.serveRaw(t)
 	expectNobodyAnswered(t, sendAsk(t, h, 0))
 }
@@ -758,7 +758,7 @@ func TestAskWithoutALimitWaitsTheAskTimeout(t *testing.T) {
 // The longest limit a client may set does not bound the ask timeout the
 // host chose: a request without a limit is queued, not refused.
 func TestAnAskTimeoutAboveTheClientsMaximumIsAccepted(t *testing.T) {
-	h := startDaemonWith(t, slog.New(slog.DiscardHandler), policy(t, echoOnly), daemon.WithAskTimeout(2*time.Hour))
+	h := daemonMode.startDaemonWith(t, slog.New(slog.DiscardHandler), policy(t, echoOnly), daemon.WithAskTimeout(2*time.Hour))
 	h.serveRaw(t)
 	sendAsk(t, h, 0)
 }
@@ -767,7 +767,7 @@ func TestAnAskTimeoutAboveTheClientsMaximumIsAccepted(t *testing.T) {
 // leaving.
 func TestAskWithoutASessionAndASessionLeavingAreLogged(t *testing.T) {
 	var log lockedBuffer
-	h := startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
+	h := daemonMode.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
 	h.run(t, containerRoot, "", "--ask", "touch", "marker")
 	waitForLog(t, &log, `msg="approval not answered" reason="no session" argv="[touch marker]"`)
 	conn := h.serveRaw(t)
@@ -817,7 +817,7 @@ func TestAskGuardedRefusalsNeedYes(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			h := startDaemon(t, policy(t, guardedRules))
+			h := daemonMode.startDaemon(t, policy(t, guardedRules))
 			s := h.startSession(t)
 			ch := h.ask(t, tt.argv...)
 			block := s.waitFor(t, guardedPromptText)
@@ -845,7 +845,7 @@ func TestAskGuardedRefusalsNeedYes(t *testing.T) {
 // Typing "yes" approves a guarded refusal; the log records it guarded.
 func TestAskApprovesAGuardedRefusalWithYes(t *testing.T) {
 	var log lockedBuffer
-	h := startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, guardedRules))
+	h := daemonMode.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, guardedRules))
 	s := h.startSession(t)
 	ch := h.ask(t, "touch", "+marker")
 	s.waitFor(t, guardedPromptText)
@@ -878,7 +878,7 @@ func (s *session) approveYes(t *testing.T) {
 func TestAskRunsAnApprovedCommandAsItsRuleWould(t *testing.T) {
 	t.Setenv("TOKEN", testToken)
 	dir := fixedDir(t)
-	h := startDaemon(t, policy(t, `
+	h := daemonMode.startDaemon(t, policy(t, `
 rules:
   - command: sh
     dir: `+dir+`
@@ -903,7 +903,7 @@ rules:
 // Arguments that pass their path check are handed over as the files the
 // check opened; one approved after failing it is passed as given.
 func TestAskHandsPassingPathsOverAndFailingOnesAsGiven(t *testing.T) {
-	h := startDaemon(t, policy(t, `
+	h := daemonMode.startDaemon(t, policy(t, `
 rules:
   - command: echo
     positional:
@@ -936,7 +936,7 @@ func TestAskPathChecksArgumentsTheListsRefuse(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			h := startDaemon(t, policy(t, `
+			h := daemonMode.startDaemon(t, policy(t, `
 rules:
   - command: cat
     flags:
@@ -972,7 +972,7 @@ rules:
 // fails it when the approved command starts, refuses the command: only
 // the failures the human saw are passed as given.
 func TestAskRefusesAPathThatFailsOnlyOnceApproved(t *testing.T) {
-	h := startDaemon(t, policy(t, `
+	h := daemonMode.startDaemon(t, policy(t, `
 rules:
   - command: cat
     flags:
@@ -1042,7 +1042,7 @@ rules:
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			h := startDaemon(t, policy(t, tt.rules))
+			h := daemonMode.startDaemon(t, policy(t, tt.rules))
 			h.startSession(t)
 			want := result{code: protocol.ExitRejected, stderr: tt.stderr}
 			for _, mode := range [][]string{nil, {"--dry-run"}} {
@@ -1059,7 +1059,7 @@ rules:
 
 // Without a session nothing can be approved, so nothing hints at --ask.
 func TestRefusalsDoNotHintWithoutASession(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	want := result{code: protocol.ExitRejected, stderr: "hostrun: no rule allows \"touch marker\"\n"}
 	if got := h.run(t, containerRoot, "", "touch", "marker"); got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
@@ -1069,7 +1069,7 @@ func TestRefusalsDoNotHintWithoutASession(t *testing.T) {
 // A refusal --ask would refuse anyway, before asking anyone, does not hint
 // at it, in a run or a dry run.
 func TestRefusalsAskWouldRefuseAnywayDoNotHint(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly+`
+	h := daemonMode.startDaemon(t, policy(t, echoOnly+`
   - command: touch
     dir: /no-such-dir-hostrunner
     flags:
@@ -1133,7 +1133,7 @@ func TestAskLimitMustBeAPositiveDuration(t *testing.T) {
 // The daemon refuses a limit over 1 hour without asking anyone; 1 hour
 // itself is taken.
 func TestAskLimitOverAnHourIsRefused(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	s := h.startSession(t)
 	want := result{code: protocol.ExitHostrunError, stderr: "hostrun: --ask limit 1h0m1s exceeds 1h0m0s\n"}
 	if got := h.run(t, containerRoot, "", "--ask=1h0m1s", "touch", "marker"); got != want {
@@ -1155,7 +1155,7 @@ func TestAskLimitOverAnHourIsRefused(t *testing.T) {
 // session, which drops it, and logged.
 func TestAskExpiresAtItsLimit(t *testing.T) {
 	var log lockedBuffer
-	h := startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
+	h := daemonMode.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
 	s := h.startSession(t)
 	ch := h.askFor(t, "300ms", "touch", "marker")
 	s.waitFor(t, answerPromptText)
@@ -1172,7 +1172,7 @@ func TestAskExpiresAtItsLimit(t *testing.T) {
 // the bell, prints nothing in the middle of the prompt, and is counted at
 // the next block.
 func TestAskSessionShowsRequestsInTurn(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	s := h.startSession(t)
 	first := h.ask(t, "touch", "first")
 	block := s.waitFor(t, answerPromptText)
@@ -1213,7 +1213,7 @@ func TestAskSessionShowsRequestsInTurn(t *testing.T) {
 // withdrawn is announced, what was typed for it is discarded, and the
 // next is shown.
 func TestAskSessionDropsRequestsThatEnd(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	s := h.startSession(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1255,7 +1255,7 @@ func TestAskSessionDropsRequestsThatEnd(t *testing.T) {
 // many, and the daemon logs why.
 func TestASessionLeavingRefusesWaitingRequests(t *testing.T) {
 	var log lockedBuffer
-	h := startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
+	h := daemonMode.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
 	s := h.startSession(t)
 	first := h.ask(t, "touch", "first")
 	s.waitFor(t, answerPromptText)
@@ -1275,7 +1275,7 @@ func TestASessionLeavingRefusesWaitingRequests(t *testing.T) {
 // A daemon that stops answers every waiting request before it closes.
 func TestAStoppingDaemonAnswersWaitingRequests(t *testing.T) {
 	var log lockedBuffer
-	h := startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
+	h := daemonMode.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
 	s := h.startSession(t)
 	ch := h.ask(t, "touch", "marker")
 	s.waitFor(t, answerPromptText)
@@ -1290,7 +1290,7 @@ func TestAStoppingDaemonAnswersWaitingRequests(t *testing.T) {
 // Ctrl+C in the session refuses the requests still waiting, as leaving
 // does, and says how many.
 func TestASessionInterruptedRefusesWaitingRequests(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	s := h.startSession(t)
 	ch := h.ask(t, "touch", "marker")
 	s.waitFor(t, answerPromptText)
@@ -1304,7 +1304,7 @@ func TestASessionInterruptedRefusesWaitingRequests(t *testing.T) {
 // A daemon that steps aside for a new one answers every waiting request
 // before it closes, as a stopping one does.
 func TestADaemonSteppingAsideAnswersWaitingRequests(t *testing.T) {
-	h := startDaemonWith(t, slog.New(slog.DiscardHandler), policy(t, echoOnly), daemon.WithArmHandler(func(protocol.Arm, string) bool { return true }))
+	h := daemonMode.startDaemonWith(t, slog.New(slog.DiscardHandler), policy(t, echoOnly), daemon.WithArmHandler(func(protocol.Arm, string) bool { return true }))
 	s := h.startSession(t)
 	ch := h.ask(t, "touch", "marker")
 	s.waitFor(t, answerPromptText)
@@ -1317,7 +1317,7 @@ func TestADaemonSteppingAsideAnswersWaitingRequests(t *testing.T) {
 // A limit under a millisecond is a limit of a millisecond, not the
 // daemon's default.
 func TestAskLimitUnderAMillisecondExpiresAtOnce(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	h.startSession(t)
 	if got := awaitResult(t, h.askFor(t, "500us", "touch", "marker")); got != (result{code: protocol.ExitRejected, stderr: waitingNoRule + "hostrun: not approved: nobody answered on the host\n"}) {
 		t.Fatalf("got %+v, want it expired", got)
@@ -1522,7 +1522,7 @@ func TestSessionSaysARuleWasNotRereadWhenTheWriteFails(t *testing.T) {
 // A note too long for a frame is not sent: the session says so and asks
 // for the note again.
 func TestAskNoteTooLongIsAskedAgain(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	s := h.startSession(t)
 	ch := h.ask(t, "touch", "marker")
 	s.waitFor(t, answerPromptText)
@@ -1539,7 +1539,7 @@ func TestAskNoteTooLongIsAskedAgain(t *testing.T) {
 // Run stops reading its input when it returns, a pipe as well: a line
 // typed after it is left for whoever reads the input next.
 func TestRunLeavesItsInputOnceItReturns(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -1588,7 +1588,7 @@ func TestRunLeavesItsInputOnceItReturns(t *testing.T) {
 func TestAskLogsNoSecretValue(t *testing.T) {
 	t.Setenv("TOKEN", testToken)
 	var log lockedBuffer
-	h := startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, `
+	h := daemonMode.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, `
 rules:
   - command: printf
     secrets:
@@ -1617,7 +1617,7 @@ rules:
 // it inherits, as an allowed one does.
 func TestAskRunsAnApprovedCommandInAnInheritedDirectory(t *testing.T) {
 	dir := fixedDir(t)
-	h := startDaemon(t, policy(t, fmt.Sprintf("rules:\n  - command: sh\n    dir: %s\n    args: none\n  - command: sh -c\n    dir: inherit\n    positional:\n      allow: [\"true\"]\n", dir)))
+	h := daemonMode.startDaemon(t, policy(t, fmt.Sprintf("rules:\n  - command: sh\n    dir: %s\n    args: none\n  - command: sh -c\n    dir: inherit\n    positional:\n      allow: [\"true\"]\n", dir)))
 	s := h.startSession(t)
 	ch := make(chan result, 1)
 	go func() { ch <- h.run(t, containerRoot+"/sub", "", "--ask", "sh", "-c", "pwd -P") }()
@@ -1631,7 +1631,7 @@ func TestAskRunsAnApprovedCommandInAnInheritedDirectory(t *testing.T) {
 // An answer of a scope there is not is refused, and the request still
 // waits for an answer.
 func TestAnAnswerOfAnUnknownScopeIsRefused(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	conn := h.serveRaw(t)
 	ch := h.ask(t, "touch", "marker")
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))

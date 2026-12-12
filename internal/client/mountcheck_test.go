@@ -34,7 +34,7 @@ const (
 // to log.
 func startMountCheckingDaemon(t *testing.T, log *lockedBuffer) harness {
 	t.Helper()
-	return startDaemonWith(t, slog.New(slog.NewTextHandler(log, nil)), policy(t, echoOnly), daemon.WithMountCheck(mountCheckOffHint, func(context.Context) (daemon.MountRequirementsCheck, error) { return requirementsPass, nil }))
+	return daemonMode.startDaemonWith(t, slog.New(slog.NewTextHandler(log, nil)), policy(t, echoOnly), daemon.WithMountCheck(mountCheckOffHint, func(context.Context) (daemon.MountRequirementsCheck, error) { return requirementsPass, nil }))
 }
 
 // writableConfig is the failed check of a container that can write the
@@ -254,7 +254,7 @@ func TestMountCheckFailureIsNotSentToAnOlderSession(t *testing.T) {
 
 // A daemon that does not check mounts serves commands before any check.
 func TestWithoutMountCheckCommandsRun(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	if got := h.run(t, containerRoot, "", "echo", "hi"); got != (result{stdout: "hi\n"}) {
 		t.Fatalf("got %+v, want it to run", got)
 	}

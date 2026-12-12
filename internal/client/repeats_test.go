@@ -42,7 +42,7 @@ func TestARepeatIsShownWithItsApproval(t *testing.T) {
 		{"session", sessionAnswer, "by session approval"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			h := startDaemon(t, policy(t, echoAlone))
+			h := daemonMode.startDaemon(t, policy(t, echoAlone))
 			s := h.startSession(t)
 			// The command is shown escaped, as on the cmd line.
 			argv := []string{"sh", "-c", "echo $((6*7))", "\x1b]0;owned\a"}
@@ -69,7 +69,7 @@ func TestARepeatIsShownWithItsApproval(t *testing.T) {
 // of it, and numbers the next repeat as if it had not been. The next
 // repeat's summary follows whatever the dry run would have printed.
 func TestADryRunOfARepeatIsNotShown(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
+	h := daemonMode.startDaemon(t, policy(t, echoAlone))
 	s := h.startSession(t)
 	h.grantStanding(t, s, false, "touch", "marker")
 	if got := h.run(t, containerRoot, "", "--dry-run", "touch", "marker"); got != (result{stderr: "hostrun: dry run: allowed by a standing approval\n"}) {
@@ -115,7 +115,7 @@ func TestARepeatARuleNowAllowsIsNotShown(t *testing.T) {
 // as the approval held for it passes that failure as given: the approval
 // let it through, so the repeat is shown as its approval's.
 func TestARepeatWhoseApprovalPassesAPathFailureIsShown(t *testing.T) {
-	h := startDaemon(t, policy(t, `
+	h := daemonMode.startDaemon(t, policy(t, `
 rules:
   - command: echo
     positional:
@@ -136,7 +136,7 @@ rules:
 // A repeat cancelled because its client went away says so in its summary,
 // after its start line.
 func TestARepeatCancelledForItsClientIsSummarised(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
+	h := daemonMode.startDaemon(t, policy(t, echoAlone))
 	// The grant ends at once; the repeat, once quick is gone, runs on.
 	quick := filepath.Join(h.hostRoot, "quick")
 	if err := os.WriteFile(quick, nil, 0o644); err != nil {

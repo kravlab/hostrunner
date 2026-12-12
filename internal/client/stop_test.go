@@ -95,19 +95,19 @@ func (h harness) startSleeper(t *testing.T) (pid int) {
 }
 
 func TestDaemonInfoSaysTheDaemonStops(t *testing.T) {
-	h := startDaemon(t)
+	h := daemonMode.startDaemon(t)
 	_, info := h.stopper(t, protocol.ApprovalVersion)
 	if !info.Stops || info.ContainerStopped {
 		t.Fatalf("got Stops=%v ContainerStopped=%v, want true and false", info.Stops, info.ContainerStopped)
 	}
-	stopped := startDaemonWith(t, slog.New(slog.DiscardHandler), allowAll{}, daemon.WithContainerStopped(func() bool { return true }))
+	stopped := daemonMode.startDaemonWith(t, slog.New(slog.DiscardHandler), allowAll{}, daemon.WithContainerStopped(func() bool { return true }))
 	if _, info := stopped.stopper(t, protocol.ApprovalVersion); !info.ContainerStopped {
 		t.Fatal("got ContainerStopped=false from a daemon that saw its armed container stopped")
 	}
 }
 
 func TestRunningListsCommandsAndApprovals(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	s := h.startSession(t)
 	h.grantStanding(t, s, false, "touch", "a")
 	h.grantAs(t, s, sessionAnswer, false, "touch", "b")
@@ -117,7 +117,7 @@ func TestRunningListsCommandsAndApprovals(t *testing.T) {
 		t.Fatalf("got %d standing and %d session approvals, want 1 and 2", got.Standing, got.Session)
 	}
 
-	busy := startDaemon(t)
+	busy := daemonMode.startDaemon(t)
 	// A finished command is no longer listed; the others are, oldest first.
 	if got := busy.run(t, containerRoot, "", "true"); got != (result{}) {
 		t.Fatalf("true: got %+v", got)
@@ -138,7 +138,7 @@ func TestRunningListsCommandsAndApprovals(t *testing.T) {
 
 // A daemon of any approval protocol version can be stopped.
 func TestStopFramesIgnoreTheHelloVersion(t *testing.T) {
-	h := startDaemon(t)
+	h := daemonMode.startDaemon(t)
 	c, _ := h.stopper(t, protocol.ApprovalVersion+1)
 	if got := c.running(t); len(got.Commands) != 0 {
 		t.Fatalf("got commands %+v, want none", got.Commands)
@@ -146,7 +146,7 @@ func TestStopFramesIgnoreTheHelloVersion(t *testing.T) {
 }
 
 func TestStopKillsRunningCommands(t *testing.T) {
-	h := startDaemon(t)
+	h := daemonMode.startDaemon(t)
 	pid := h.startSleeper(t)
 	c, _ := h.stopper(t, protocol.ApprovalVersion)
 	c.stop(t, false, true)
@@ -156,7 +156,7 @@ func TestStopKillsRunningCommands(t *testing.T) {
 }
 
 func TestDrainLetsRunningCommandsFinish(t *testing.T) {
-	h := startDaemon(t)
+	h := daemonMode.startDaemon(t)
 	conn := h.startRaw(t, "sh", "-c", "echo go; read line; echo got $line")
 	if got := readStdoutLine(t, conn); got != "go" {
 		t.Fatalf("got %q, want go", got)
@@ -185,7 +185,7 @@ func TestDrainLetsRunningCommandsFinish(t *testing.T) {
 }
 
 func TestDrainOfAnIdleDaemonStopsIt(t *testing.T) {
-	h := startDaemon(t)
+	h := daemonMode.startDaemon(t)
 	c, _ := h.stopper(t, protocol.ApprovalVersion)
 	c.stop(t, true, true)
 	c.expectClosed(t)
@@ -193,7 +193,7 @@ func TestDrainOfAnIdleDaemonStopsIt(t *testing.T) {
 }
 
 func TestDrainAnswersWaitingApprovalRequests(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	h.startSleeper(t) // keeps the drain going
 	s := h.startSession(t)
 	ch := h.ask(t, "touch", "marker")
@@ -214,7 +214,7 @@ func TestDrainAnswersWaitingApprovalRequests(t *testing.T) {
 // Ctrl+C and k while draining: a Stop without Drain kills what still runs,
 // and gets no second FrameStopping.
 func TestStopWhileDrainingKills(t *testing.T) {
-	h := startDaemon(t)
+	h := daemonMode.startDaemon(t)
 	pid := h.startSleeper(t)
 	c, _ := h.stopper(t, protocol.ApprovalVersion)
 	c.stop(t, true, true)
@@ -241,7 +241,7 @@ func statusFrameOf(t *testing.T, conn io.Reader) protocol.Frame {
 // A request accepted before a drain whose command has not started yet is
 // refused: a draining daemon starts nothing new.
 func TestDrainRefusesCommandsNotStartedYet(t *testing.T) {
-	h := startDaemon(t)
+	h := daemonMode.startDaemon(t)
 	h.startSleeper(t) // keeps the drain going
 	conn, err := h.transport.Dial(context.Background())
 	if err != nil {

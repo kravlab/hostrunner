@@ -45,7 +45,7 @@ func (h *heldWarnings) current() []daemon.Warning {
 // hold now are held's.
 func startWarningDaemon(t *testing.T, held *heldWarnings) harness {
 	t.Helper()
-	return startDaemonWith(t, slog.New(slog.DiscardHandler), policy(t, echoOnly), daemon.WithWarnings(held.current))
+	return daemonMode.startDaemonWith(t, slog.New(slog.DiscardHandler), policy(t, echoOnly), daemon.WithWarnings(held.current))
 }
 
 // A warning that comes after a session's hello, before it serves the

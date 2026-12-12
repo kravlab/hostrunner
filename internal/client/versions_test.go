@@ -16,7 +16,7 @@ import (
 // runtime directory at base, reporting the build version version.
 func startVersionedDaemon(t *testing.T, base, version string) harness {
 	t.Helper()
-	return startHarnessAt(t, slog.New(slog.DiscardHandler), base, func(string) (daemon.Policy, []daemon.Option) {
+	return daemonMode.startHarnessAt(t, slog.New(slog.DiscardHandler), base, func(string) (daemon.Policy, []daemon.Option) {
 		return policy(t, echoOnly), []daemon.Option{daemon.WithBuildVersion(version)}
 	})
 }

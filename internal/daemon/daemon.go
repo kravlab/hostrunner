@@ -270,19 +270,31 @@ func New(mapper *workspace.Mapper, policy Policy, log *slog.Logger, opts ...Opti
 	if policy == nil {
 		panic("daemon: nil Policy")
 	}
+	// No Option reads or sets mapper or policy, so they may be set after
+	// the options are applied.
+	s := newServer(log, opts)
+	s.mapper, s.policy = mapper, policy
+	// After the options, so that WithMountCheck, WithApprovals and
+	// WithWarnings work in any order.
+	if s.mountOffHint != nil {
+		s.mount = &mountState{log: s.log, approvals: s.approvals, offHint: *s.mountOffHint, warnings: s.warnings, liveCheck: s.mountLiveCheck}
+	}
+	return s
+}
+
+// newServer returns a Server that logs to log, with the defaults every
+// Server starts with (timeouts, no running commands, not draining, no mount
+// check, the process environment), and applies opts to it. It sets neither
+// the mapper nor the policy: New requires them, RefuseRequest serves none.
+func newServer(log *slog.Logger, opts []Option) *Server {
 	s := &Server{
-		mapper: mapper, policy: policy, log: log,
+		log:            log,
 		requestTimeout: defaultRequestTimeout, askTimeout: defaultAskTimeout,
 		running: map[uint64]protocol.RunningCommand{}, draining: make(chan struct{}),
 		mount: noMountCheck{}, environment: ProcessEnvironment(),
 	}
 	for _, opt := range opts {
 		opt(s)
-	}
-	// After the options, so that WithMountCheck, WithApprovals and
-	// WithWarnings work in any order.
-	if s.mountOffHint != nil {
-		s.mount = &mountState{log: s.log, approvals: s.approvals, offHint: *s.mountOffHint, warnings: s.warnings, liveCheck: s.mountLiveCheck}
 	}
 	return s
 }
@@ -367,7 +379,8 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 // returns once the request is done, its command finished and the
 // goroutines it started for it ended. Serve serves each connection it
 // accepts with it; a request process, which serves the one connection its
-// activation socket handed it, does so through ServeRequest. ctx is the
+// activation socket handed it, calls ServeConn on a Server it builds with
+// New for that connection. ctx is the
 // daemon's: cancelling it, or the client going away, kills the command
 // without reporting a result. A panic in the calling goroutine is
 // recovered and reported to the client as an internal error; one in a
@@ -430,15 +443,16 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) {
 	s.run(ctx, x, req)
 }
 
-// ServeRequest serves conn, the one connection an activation socket
-// handed a request process, with a new Server of mapper, policy, log and
-// opts (see New), as ServeConn does, and returns once it is done. A request
-// process calls it once, for its one connection, so no state of the Server
-// (the running commands, a reread's rules, the pending refusals) outlives
-// the request. ctx is the request process's: cancelling it kills the
-// command without reporting a result.
-func ServeRequest(ctx context.Context, conn net.Conn, mapper *workspace.Mapper, policy Policy, log *slog.Logger, opts ...Option) {
-	New(mapper, policy, log, opts...).ServeConn(ctx, conn)
+// Refusal is how RefuseRequest refuses a request: the client is told Code
+// and Message, the log is told Err.
+type Refusal struct {
+	// Code is the exit code the client gets (see protocol.Error).
+	Code int
+	// Message is the reason the client is told, which must not reveal
+	// host paths.
+	Message string
+	// Err is the cause, which goes to the log only; it may be nil.
+	Err error
 }
 
 // RefuseRequest answers conn, the one connection an activation socket
@@ -446,14 +460,11 @@ func ServeRequest(ctx context.Context, conn net.Conn, mapper *workspace.Mapper, 
 // ServeConn refuses a request: it reads the opening frame within the
 // request timeout (see WithRequestTimeout; the other options, those of
 // New, change nothing here), and answers one it cannot take with why, as
-// ServeConn does; otherwise it refuses the run, dry run or --ask with code
-// and message, which must not reveal host paths, and logs err to log, a
-// dry run marked. It closes conn before it returns.
-func RefuseRequest(conn net.Conn, log *slog.Logger, code int, message string, err error, opts ...Option) {
-	s := &Server{log: log, requestTimeout: defaultRequestTimeout}
-	for _, opt := range opts {
-		opt(s)
-	}
+// ServeConn does; otherwise it refuses the run, dry run or --ask with the
+// Code and Message of r and logs its Err to log, a dry run marked. It
+// closes conn before it returns.
+func RefuseRequest(conn net.Conn, log *slog.Logger, r Refusal, opts ...Option) {
+	s := newServer(log, opts)
 	defer conn.Close()
 	out := &frameWriter{conn: conn}
 	_ = conn.SetReadDeadline(time.Now().Add(s.requestTimeout))
@@ -467,7 +478,7 @@ func RefuseRequest(conn net.Conn, log *slog.Logger, code int, message string, er
 	if f.Type == protocol.FrameDryRun {
 		logArgs = dryRunLogArgs
 	}
-	s.reject(out, code, message, err, logArgs...)
+	s.reject(out, r.Code, r.Message, r.Err, logArgs...)
 }
 
 // dryRunLogArgs mark a dry run's lines in the daemon log.

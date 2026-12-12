@@ -35,7 +35,7 @@ const durationPattern = `(\d+\.\ds|\d+m\d\ds|\d+h\d\dm)`
 // session, and the daemon log gains none of the output.
 func TestAnApprovedRunIsSummarised(t *testing.T) {
 	var log lockedBuffer
-	h := startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoAlone))
+	h := daemonMode.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoAlone))
 	s := h.startSession(t)
 	// The output is not in the argv, which the log holds.
 	ch := h.ask(t, "sh", "-c", "echo out$((6*7)); echo out$((6*7)); echo err$((6*7)) >&2; exit 3")
@@ -63,7 +63,7 @@ func summaryPattern(n int, argvLine, outcome, lines string) string {
 // Runs are numbered 1, 2, 3… apart from requests: a refused request gets
 // no run.
 func TestRunNumbersAreApartFromRequestNumbers(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
+	h := daemonMode.startDaemon(t, policy(t, echoAlone))
 	s := h.startSession(t)
 	ch := h.ask(t, "touch", "refused")
 	s.waitFor(t, "── request 1 ──")
@@ -199,7 +199,7 @@ func TestASessionSaysADaemonWithoutRunsSendsNoRunOutput(t *testing.T) {
 // A daemon that reports approved runs says so; the session says nothing
 // of run output.
 func TestASessionOfADaemonWithRunsSaysNothingOfThem(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
+	h := daemonMode.startDaemon(t, policy(t, echoAlone))
 	s := h.startSession(t)
 	if out := s.out.String(); strings.Contains(out, "no run output") {
 		t.Fatalf("the session printed %q", out)
@@ -210,7 +210,7 @@ func TestASessionOfADaemonWithRunsSaysNothingOfThem(t *testing.T) {
 // gets no run frames: the next frame after an answer's answers what it
 // asks next, and none follows.
 func TestRunFramesAreNotSentToAnOlderSession(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
+	h := daemonMode.startDaemon(t, policy(t, echoAlone))
 	conn := h.serveRaw(t)
 	ch := h.ask(t, "sh", "-c", "echo hi")
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -242,7 +242,7 @@ func TestRunFramesAreNotSentToAnOlderSession(t *testing.T) {
 // approved runs: the session shows none of them, and numbers the next
 // approved run 1.
 func TestOnlyApprovedRunsAreShown(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
+	h := daemonMode.startDaemon(t, policy(t, echoAlone))
 	s := h.startSession(t)
 	for _, argv := range [][]string{{"echo", "plain"}, {"--ask", "echo", "asked"}, {"--dry-run", "echo", "probed"}, {"--dry-run", "touch", "probed"}} {
 		h.run(t, containerRoot, "", argv...)
@@ -304,7 +304,7 @@ func TestARunThatNeverStartsIsSummarised(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			h := startDaemon(t, policy(t, echoAlone))
+			h := daemonMode.startDaemon(t, policy(t, echoAlone))
 			path := filepath.Join(h.hostRoot, tt.remove)
 			if err := os.Mkdir(path, 0o755); err != nil {
 				t.Fatal(err)
@@ -352,7 +352,7 @@ func (h harness) askStreaming(t *testing.T, ctx context.Context, argv ...string)
 // An approved run cancelled because its client went away says so in its
 // summary; the client exits as when interrupted.
 func TestARunCancelledForItsClientIsSummarised(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
+	h := daemonMode.startDaemon(t, policy(t, echoAlone))
 	s := h.startSession(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -371,7 +371,7 @@ func TestARunCancelledForItsClientIsSummarised(t *testing.T) {
 // An approved run cancelled because the daemon stops says so in its
 // summary, before the session says the daemon ended.
 func TestARunCancelledForTheDaemonStoppingIsSummarised(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
+	h := daemonMode.startDaemon(t, policy(t, echoAlone))
 	s := h.startSession(t)
 	line, ch := h.askStreaming(t, context.Background(), "sh", "-c", "echo started; exec sleep 60")
 	s.waitFor(t, answerPromptText)
@@ -435,7 +435,7 @@ func (o *pausedOutput) pause() (blocked <-chan struct{}, resume func()) {
 // than a session is given for other frames, and the run's container gets
 // all of its output at full speed.
 func TestASessionFallingBehindLosesOutputNotItsConnection(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
+	h := daemonMode.startDaemon(t, policy(t, echoAlone))
 	out := &pausedOutput{lockedBuffer: &lockedBuffer{}}
 	s := launchSessionTo(t, approval.Config{Socket: h.approvalSocket}, out.lockedBuffer, out)
 	s.waitFor(t, "waiting for requests")

@@ -67,7 +67,7 @@ func (c *requestCheck) count() int {
 // and logging to log; its attach-time check has passed.
 func startRequestCheckingDaemon(t *testing.T, log *lockedBuffer, check *requestCheck) harness {
 	t.Helper()
-	h := startDaemonWith(t, slog.New(slog.NewTextHandler(log, nil)), policy(t, echoOnly), daemon.WithMountCheck(mountCheckOffHint, check.check))
+	h := daemonMode.startDaemonWith(t, slog.New(slog.NewTextHandler(log, nil)), policy(t, echoOnly), daemon.WithMountCheck(mountCheckOffHint, check.check))
 	h.srv.MountChecked(time.Time{}, nil)
 	return h
 }

@@ -553,9 +553,10 @@ type Hello struct {
 // that `hostrunner up` can tell whether what it serves is allowed; a daemon
 // older than the field reports none, and an older session ignores it.
 // Process is the kind of process the daemon actually runs in, "own" or
-// "shared" (the values of settings.Process; not the process setting,
-// which may name another); a daemon older than the field reports none,
-// and an older session ignores it.
+// "shared", or "per-request" for a request process (the values of
+// settings.Process; not the process setting, which may name another); a
+// daemon older than the field reports none, and an older session ignores
+// it.
 // Warnings are the texts of the warnings about the daemon's containers
 // that hold now, those of its latest arm, as the daemon logged them, for
 // a session that starts serving after they were sent (see

@@ -3,8 +3,10 @@ package launch
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -13,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kravlab/hostrunner/internal/activation"
 	"github.com/kravlab/hostrunner/internal/activation/activationtest"
 	"github.com/kravlab/hostrunner/internal/settings"
 )
@@ -139,7 +142,7 @@ func TestUpWithProcessPerRequestWritesTheUnitsOfTheRuntimeDir(t *testing.T) {
 		"SocketMode=0600\n" +
 		"RemoveOnStop=yes\n"
 	if string(socketUnit) != wantSocket {
-		t.Errorf("socket unit:\n%s\nwant:\n%s", socketUnit, wantSocket)
+		t.Errorf(".socket unit file:\n%s\nwant:\n%s", socketUnit, wantSocket)
 	}
 	service, err := os.ReadFile(filepath.Join(unitDir, strings.TrimSuffix(start, ".socket")+"@.service"))
 	if err != nil {
@@ -179,11 +182,26 @@ func TestUpWithProcessPerRequestFailsWithinTheReadyTimeoutWhenTheStartHangs(t *t
 func TestUpWithProcessPerRequestReportsEachFailingStepAndStartsNoDaemon(t *testing.T) {
 	for _, c := range []struct {
 		name  string
-		setup func(t *testing.T, s *activationtest.Systemctl, unitDir string)
+		setup func(t *testing.T, s *activationtest.Systemctl, unitDir string, cfg Config)
 		calls int      // how many systemctl calls up made
 		want  []string // what the error says
 	}{
-		{"the unit directory cannot be written", func(t *testing.T, _ *activationtest.Systemctl, unitDir string) {
+		{"the client cannot be installed", func(t *testing.T, _ *activationtest.Systemctl, _ string, cfg Config) {
+			if err := os.MkdirAll(filepath.Join(cfg.Dir, ClientName), 0o700); err != nil { // a directory where the client belongs
+				t.Fatal(err)
+			}
+		}, 0, []string{"install client"}},
+		{"the environment file cannot be written", func(t *testing.T, _ *activationtest.Systemctl, _ string, cfg Config) {
+			if err := os.MkdirAll(activation.EnvFile(cfg.Dir), 0o700); err != nil { // a directory where the file belongs
+				t.Fatal(err)
+			}
+		}, 0, []string{"write the environment file"}},
+		{"the arm record cannot be written", func(t *testing.T, _ *activationtest.Systemctl, _ string, cfg Config) {
+			if err := os.MkdirAll(activation.RecordFile(cfg.Dir), 0o700); err != nil { // a directory where the file belongs
+				t.Fatal(err)
+			}
+		}, 0, []string{"write the arm record"}},
+		{"the unit directory cannot be written", func(t *testing.T, _ *activationtest.Systemctl, unitDir string, _ Config) {
 			if err := os.MkdirAll(filepath.Dir(unitDir), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -191,23 +209,23 @@ func TestUpWithProcessPerRequestReportsEachFailingStepAndStartsNoDaemon(t *testi
 				t.Fatal(err)
 			}
 		}, 0, []string{"write the units into " + "UNITDIR", "create the unit directory"}},
-		{"XDG_RUNTIME_DIR is unset", func(t *testing.T, _ *activationtest.Systemctl, _ string) {
+		{"XDG_RUNTIME_DIR is unset", func(t *testing.T, _ *activationtest.Systemctl, _ string, _ Config) {
 			t.Setenv("XDG_RUNTIME_DIR", "")
 		}, 0, []string{"write the units", "XDG_RUNTIME_DIR is not set"}},
-		{"the reload fails", func(t *testing.T, s *activationtest.Systemctl, _ string) {
+		{"the reload fails", func(t *testing.T, s *activationtest.Systemctl, _ string, _ Config) {
 			s.FailReload("Failed to connect to bus: No medium found")
 		}, 1, []string{"reload the user service manager", "systemctl --user daemon-reload", "Failed to connect to bus: No medium found"}},
-		{"the start fails", func(t *testing.T, s *activationtest.Systemctl, _ string) {
+		{"the start fails", func(t *testing.T, s *activationtest.Systemctl, _ string, _ Config) {
 			s.FailStart("Job failed. See journalctl --user -xe for details.")
 		}, 2, []string{"start the activation socket", "systemctl --user start hostrunner-", "Job failed. See journalctl --user -xe for details."}},
-		{"the socket never appears", func(t *testing.T, s *activationtest.Systemctl, _ string) {
+		{"the socket never appears", func(t *testing.T, s *activationtest.Systemctl, _ string, _ Config) {
 			s.NeverListen()
 		}, 2, []string{"the activation socket " + "SOCKET" + " did not appear within the ready timeout 500ms"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			cfg, systemctl, unitDir := perRequestConfig(t)
 			cfg.ReadyTimeout = 500 * time.Millisecond
-			c.setup(t, systemctl, unitDir)
+			c.setup(t, systemctl, unitDir, cfg)
 			err := Up(context.Background(), cfg)
 			if err == nil {
 				t.Fatal("Up succeeded")
@@ -223,6 +241,16 @@ func TestUpWithProcessPerRequestReportsEachFailingStepAndStartsNoDaemon(t *testi
 			}
 			assertNoDaemon(t, cfg)
 		})
+	}
+}
+
+func TestUpWithProcessPerRequestKeepsTheExitErrorOfAFailingSystemctlInspectable(t *testing.T) {
+	cfg, systemctl, _ := perRequestConfig(t)
+	systemctl.FailReload("Failed to connect to bus: No medium found")
+	err := Up(context.Background(), cfg)
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("Up: %v, want an error wrapping the *exec.ExitError of systemctl", err)
 	}
 }
 
@@ -250,6 +278,41 @@ func TestUpWithProcessPerRequestFailsWhileADaemonServesTheRuntimeDir(t *testing.
 	}
 	if calls := systemctl.Calls(); len(calls) != 0 {
 		t.Errorf("systemctl calls %q, want none", calls)
+	}
+	if onlyPid(t, cfg.Dir) != pid || !alivePid(pid) {
+		t.Error("the daemon did not keep running")
+	}
+}
+
+// The refusal does not depend on the allow: with rules not allowed, a daemon
+// serving allowed rules is neither armed (and so kept) nor does the up
+// succeed; it fails as with allowed rules.
+func TestUpWithProcessPerRequestFailsWhileADaemonServesTheRuntimeDirAlsoForRulesNotAllowed(t *testing.T) {
+	cfg, systemctl, unitDir := perRequestConfig(t)
+	own := cfg
+	own.Process = settings.ProcessOwn
+	if err := Up(context.Background(), own); err != nil {
+		t.Fatalf("Up with process own: %v", err)
+	}
+	pid := onlyPid(t, cfg.Dir)
+	armsBefore := lines(t, filepath.Join(cfg.Dir, "fake.armed"))
+	if err := os.WriteFile(cfg.RulesFile, []byte(gitStatusRules), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := Up(context.Background(), cfg)
+	want := "a daemon serves the runtime directory " + cfg.Dir + ": stop it first (hostrunner stop --dir " + cfg.Dir + ")"
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("Up: %v, want it to say %q", err, want)
+	}
+	if got := lines(t, filepath.Join(cfg.Dir, "fake.armed")); !slices.Equal(got, armsBefore) {
+		t.Errorf("arms %q, want %q: the daemon must not be armed", got, armsBefore)
+	}
+	if calls := systemctl.Calls(); len(calls) != 0 {
+		t.Errorf("systemctl calls %q, want none", calls)
+	}
+	if _, err := os.Lstat(unitDir); !os.IsNotExist(err) {
+		t.Errorf("unit directory: %v, want none written", err)
 	}
 	if onlyPid(t, cfg.Dir) != pid || !alivePid(pid) {
 		t.Error("the daemon did not keep running")

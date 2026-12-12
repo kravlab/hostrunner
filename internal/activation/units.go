@@ -22,23 +22,23 @@ import (
 // unitPrefix starts the name of every unit of a runtime directory.
 const unitPrefix = "hostrunner-"
 
-// hash names the units of the runtime directory dir: the first 16 hex
-// digits of the SHA-256 of its clean path, so every spelling of one
-// directory names the same units.
-func hash(dir string) string {
+// unitDigest returns the digest that names the units of the runtime
+// directory dir: the first 16 hex digits of the SHA-256 of its clean path,
+// so every spelling of one directory names the same units.
+func unitDigest(dir string) string {
 	sum := sha256.Sum256([]byte(filepath.Clean(dir)))
 	return hex.EncodeToString(sum[:])[:16]
 }
 
-// SocketUnit is the name of the socket unit that holds the activation
+// SocketUnit is the name of the .socket unit file of the activation
 // socket of the runtime directory dir.
-func SocketUnit(dir string) string { return unitPrefix + hash(dir) + ".socket" }
+func SocketUnit(dir string) string { return unitPrefix + unitDigest(dir) + ".socket" }
 
 // ServiceUnit is the name of the template service whose instances the
-// socket unit of dir starts, one per connection (Accept=yes).
-func ServiceUnit(dir string) string { return unitPrefix + hash(dir) + "@.service" }
+// activation socket of dir starts, one per connection (Accept=yes).
+func ServiceUnit(dir string) string { return unitPrefix + unitDigest(dir) + "@.service" }
 
-// RenderSocket is the text of the socket unit of the runtime directory
+// RenderSocket is the text of the .socket unit file of the runtime directory
 // dir, listening on socket, the path the container's hostrun connects to:
 // it accepts each connection itself and starts an instance of the template
 // service (see RenderService) for it (Accept=yes), the socket owner-only,
@@ -148,7 +148,7 @@ func UnitDir(xdgRuntimeDir string) (string, error) {
 	return filepath.Join(xdgRuntimeDir, "systemd", "user"), nil
 }
 
-// InstallUnits writes the socket unit of the runtime directory dir,
+// InstallUnits writes the .socket unit file of the runtime directory dir,
 // listening on socket, and its template service, running the hostrunner at
 // exe (see RenderSocket, RenderService), into unitDir, which it creates
 // owner-only when missing. Each file is replaced atomically, owner-only

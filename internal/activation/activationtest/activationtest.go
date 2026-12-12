@@ -1,6 +1,6 @@
 // Package activationtest is for tests only: a fake `systemctl --user`
 // that stands in for the user service manager `hostrunner up` drives with
-// process: per-request, and the activator it starts for a socket unit.
+// process: per-request, and the activator it starts for an activation socket.
 //
 // The fake is the test binary itself, reached through a symbolic link
 // named systemctl that Install puts first on PATH: a test binary that uses
@@ -215,10 +215,10 @@ func appendLine(path string, v any) error {
 	return appendText(path, string(line)+"\n")
 }
 
-// startActivator starts the activator of the socket unit named unit, in
+// startActivator starts the activator of the .socket unit file named unit, in
 // $XDG_RUNTIME_DIR/systemd/user, detached in its own session, records its
 // pid in the pids file of the fake, and returns once it listens, as
-// `systemctl start` returns once the socket unit is active.
+// `systemctl start` returns once the activation socket is active.
 func startActivator(unit string) error {
 	exe, err := os.Executable()
 	if err != nil {
@@ -258,17 +258,17 @@ func appendText(path, text string) error {
 	return err
 }
 
-// runActivator is the activator of the socket unit file args[0]: it
+// runActivator is the activator of the .socket unit file args[0]: it
 // sets the variables of SetManagerEnv in its own environment, listens on
 // the unit's ListenStream= path with its SocketMode=, as the service
-// manager does for an active socket unit (replacing a stale socket file
+// manager does for an active activation socket (replacing a stale socket file
 // there), says "listening" on stdout and closes it, then accepts
 // connections until it is killed, or maxLifetime passes, starting the
 // request process of each as its template service would (see
 // startRequest).
 func runActivator(args []string) int {
 	if len(args) != 1 {
-		fmt.Fprintln(os.Stderr, "fake activator: want the socket unit file")
+		fmt.Fprintln(os.Stderr, "fake activator: want the .socket unit file")
 		return 2
 	}
 	if err := setManagerEnv(os.Getenv(managerEnvEnv)); err != nil {
@@ -316,7 +316,7 @@ func setManagerEnv(vars string) error {
 	return nil
 }
 
-// serviceUnitOf is the template service unit file beside the socket unit
+// serviceUnitOf is the template service unit file beside the .socket unit file
 // file socketUnit: <name>@.service for <name>.socket.
 func serviceUnitOf(socketUnit string) string {
 	return strings.TrimSuffix(socketUnit, ".socket") + "@.service"
@@ -385,7 +385,7 @@ func logRequest(format string, args ...any) {
 }
 
 // readSocketUnit returns the ListenStream= path and the SocketMode= of the
-// socket unit file at path, %% read as %, the only specifier escape up
+// .socket unit file at path, %% read as %, the only specifier escape up
 // writes.
 func readSocketUnit(path string) (listen string, mode os.FileMode, err error) {
 	data, err := os.ReadFile(path)

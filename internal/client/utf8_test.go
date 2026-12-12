@@ -169,7 +169,7 @@ func TestDaemonRefusesARequestThatIsNotUTF8(t *testing.T) {
 }
 
 func TestDaemonAsksNoApprovalForARequestThatIsNotUTF8(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	s := h.startSession(t)
 	f, _ := h.rawFrame(t, protocol.FrameAsk, requestJSON(`"touch"`, `"marker"`, `"`+esc(0xd800)+`"`))
 	expectError(t, f, protocol.Error{Code: protocol.ExitHostrunError, Message: notUTF8Message})

@@ -16,18 +16,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kravlab/hostrunner/internal/activation"
 	"github.com/kravlab/hostrunner/internal/activation/activationtest"
 	"github.com/kravlab/hostrunner/internal/allow"
 	"github.com/kravlab/hostrunner/internal/client"
 	"github.com/kravlab/hostrunner/internal/launch"
 	"github.com/kravlab/hostrunner/internal/rules"
 	"github.com/kravlab/hostrunner/internal/selector"
+	"github.com/kravlab/hostrunner/internal/testbin"
 	"github.com/kravlab/hostrunner/internal/transport"
 	"github.com/kravlab/hostrunner/internal/watch"
 )
 
-// binariesDir holds the hostrunner and hostrun binaries built them for
-// the tests of a request process; removeBinaries removes it.
+// binariesDir holds the hostrunner and hostrun binaries built for the
+// tests of a request process; removeBinaries removes it.
 var binariesDir string
 
 // binaries builds hostrunner and hostrun once per test run, statically, as
@@ -39,11 +41,11 @@ var binaries = sync.OnceValues(func() (string, error) {
 		return "", err
 	}
 	binariesDir = dir
-	cmd := exec.Command("go", "build", "-o", dir+string(os.PathSeparator),
-		"github.com/kravlab/hostrunner/cmd/hostrunner", "github.com/kravlab/hostrunner/cmd/hostrun")
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return "", errors.New(string(out))
+	if err := testbin.Build(dir, []string{
+		"github.com/kravlab/hostrunner/cmd/hostrunner",
+		"github.com/kravlab/hostrunner/cmd/hostrun",
+	}); err != nil {
+		return "", err
 	}
 	return dir, nil
 })
@@ -523,6 +525,42 @@ func TestRequestProcessesLogToTheDaemonLogWithoutSecretsOrTheEnvironment(t *test
 	}
 }
 
+// A request process that cannot open the daemon log answers its request
+// with 125 and fails with the error once on its stderr, the journal of the
+// service manager: the error is returned for main to print, not logged to
+// stderr as well.
+func TestRequestProcessWithAnUnopenableDaemonLogPrintsTheErrorOnceOnStderr(t *testing.T) {
+	p := newPerRequest(t, requestRules)
+	p.runContainer(p.safeMount())
+	p.up()
+	logPath := filepath.Join(p.dir, launch.LogName)
+	if err := os.RemoveAll(logPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(logPath, 0o700); err != nil { // a directory cannot be opened as the log
+		t.Fatal(err)
+	}
+
+	code, stdout, stderr := p.run("sh", "-c", "echo ran")
+	if code != 125 || stdout != "" || !strings.Contains(stderr, "the request process cannot open the daemon log") {
+		t.Errorf("got %d, %q, %q; want 125 saying the request process cannot open the daemon log", code, stdout, stderr)
+	}
+	var got string
+	for deadline := time.Now().Add(requestStepTimeout); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		data, err := os.ReadFile(p.systemctl.RequestLog())
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		// main prints the error last, so the process wrote all it would.
+		if got = string(data); strings.Contains(got, "hostrunner: ") {
+			break
+		}
+	}
+	if n := strings.Count(got, "is a directory"); n != 1 {
+		t.Errorf("the error is on the stderr of the request process %d times, want once:\n%s", n, got)
+	}
+}
+
 // hostrunner request run by hand, without a connection socket activation
 // handed it, fails, saying why, and serves nothing.
 func TestRequestWithoutSocketActivationFails(t *testing.T) {
@@ -530,5 +568,34 @@ func TestRequestWithoutSocketActivationFails(t *testing.T) {
 	_, stderr, ok := p.hostrunner("request", "--runtime-dir", p.dir)
 	if ok || !strings.Contains(stderr, "LISTEN_PID is not set") || !strings.Contains(stderr, "socket activation") {
 		t.Errorf("got ok %v, %q; want a failure saying socket activation handed it no connection", ok, stderr)
+	}
+}
+
+func TestUpPerRequestServiceRunsTheResolvedExecutableWhenUpRunsThroughASymlink(t *testing.T) {
+	p := newPerRequest(t, "rules: []\n")
+	real := filepath.Join(p.bin, "hostrunner")
+	linkDir := filepath.Join(p.base, "current")
+	if err := os.MkdirAll(linkDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"hostrunner", "hostrun"} {
+		if err := os.Symlink(filepath.Join(p.bin, name), filepath.Join(linkDir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.bin = linkDir
+
+	p.up()
+
+	unit, err := os.ReadFile(filepath.Join(p.base, "xdg", "systemd", "user", activation.ServiceUnit(p.dir)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := filepath.EvalSymlinks(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "ExecStart=" + strconv.Quote(resolved) + " request"; !strings.Contains(string(unit), want) {
+		t.Errorf("service unit does not run the resolved executable, want %q in:\n%s", want, unit)
 	}
 }

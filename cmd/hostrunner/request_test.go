@@ -65,6 +65,10 @@ func TestActivatedConnTakesTheDescriptorAndTheVariables(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Non-blocking, so that the peer's reads take a deadline.
+	if err := syscall.SetNonblock(fds[1], true); err != nil {
+		t.Fatal(err)
+	}
 	peer := os.NewFile(uintptr(fds[1]), "peer")
 	defer peer.Close()
 	for _, name := range []string{"LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"} {
@@ -83,8 +87,16 @@ func TestActivatedConnTakesTheDescriptorAndTheVariables(t *testing.T) {
 	if _, err := io.ReadFull(conn, got); err != nil || string(got) != "ping" {
 		t.Errorf("read %q, %v from the connection; want what the peer wrote", got, err)
 	}
-	if _, err := syscall.Getpeername(fds[0]); err != syscall.EBADF {
-		t.Errorf("the handed descriptor is still open: %v", err)
+	// The peer sees the end of the stream once conn is closed only if no
+	// other descriptor of the socket stays open: the handed one is closed.
+	// Unlike a check of the descriptor number, which another descriptor may
+	// reuse, this cannot pass by chance.
+	conn.Close()
+	if err := peer.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := peer.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+		t.Errorf("the peer read %d bytes, %v after the connection was closed; want the end of the stream, the handed descriptor closed", n, err)
 	}
 	for _, name := range []string{"LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"} {
 		if v, ok := os.LookupEnv(name); ok {
@@ -164,7 +176,14 @@ func requestOverPipe(t *testing.T, cfg serveConfig, ft protocol.FrameType, argv 
 	defer client.Close()
 	done := make(chan struct{})
 	go func() {
-		serveRequest(context.Background(), server, cfg, nil, time.Time{}, slog.New(slog.DiscardHandler))
+		serveRequest(
+			context.Background(),
+			server,
+			cfg,
+			nil,
+			activation.Record{},
+			slog.New(slog.DiscardHandler),
+		)
 		close(done)
 	}()
 	defer func() { <-done }()

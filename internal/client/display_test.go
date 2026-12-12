@@ -14,7 +14,7 @@ import (
 // An argument holding non-ASCII is shown as it is, readable, and marked
 // with its ASCII form, so a look-alike letter in a flag stands out.
 func TestAskSessionMarksNonASCIIArguments(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	s := h.startSession(t)
 	ch := h.ask(t, "touch", "-а", "привет")
 	block := s.waitFor(t, answerPromptText)
@@ -38,7 +38,7 @@ func TestAskSessionMarksNonASCIIArguments(t *testing.T) {
 // argument whole, one numbered per line, and asks again, and the request
 // can still be answered.
 func TestAskSessionCutsLongArgvAndShowsItAll(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	s := h.startSession(t)
 	long := strings.Repeat("x", 250)
 	argv := []string{"touch", long}
@@ -74,7 +74,7 @@ func TestAskSessionCutsLongArgvAndShowsItAll(t *testing.T) {
 
 // A note with control characters reaches the agent escaped, never raw.
 func TestAskNoteReachesTheAgentEscaped(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	s := h.startSession(t)
 	ch := h.ask(t, "touch", "marker")
 	s.waitFor(t, answerPromptText)
@@ -90,7 +90,7 @@ func TestAskNoteReachesTheAgentEscaped(t *testing.T) {
 // A long argument holding non-ASCII is cut in its ASCII form too, so a
 // megabyte argument never floods the block; `c` shows both whole.
 func TestAskSessionCutsTheASCIIFormOfALongArgument(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	s := h.startSession(t)
 	ch := h.ask(t, "touch", strings.Repeat("я", 250))
 	block := s.waitFor(t, answerPromptText)
@@ -143,7 +143,7 @@ func TestAskSessionCutsAtTheBoundaries(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			h := startDaemon(t, policy(t, echoOnly))
+			h := daemonMode.startDaemon(t, policy(t, echoOnly))
 			s := h.startSession(t)
 			ch := h.ask(t, tt.argv...)
 			block := s.waitFor(t, answerPromptText)
@@ -162,7 +162,7 @@ func TestAskSessionCutsAtTheBoundaries(t *testing.T) {
 // `c` shows all of a guarded request too, and asks the guarded answer
 // again.
 func TestAskSessionShowsAllOfAGuardedRequest(t *testing.T) {
-	h := startDaemon(t, policy(t, guardedRules))
+	h := daemonMode.startDaemon(t, policy(t, guardedRules))
 	s := h.startSession(t)
 	ch := h.ask(t, "touch", "+marker")
 	s.waitFor(t, guardedPromptText)
@@ -212,7 +212,7 @@ func TestAskSessionHelpDescribesTheAnswersOffered(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			h := startDaemon(t, policy(t, tt.rules))
+			h := daemonMode.startDaemon(t, policy(t, tt.rules))
 			s := h.startSession(t)
 			ch := h.ask(t, "touch", tt.arg)
 			s.waitFor(t, tt.prompt)
@@ -229,7 +229,7 @@ func TestAskSessionHelpDescribesTheAnswersOffered(t *testing.T) {
 // Reasons and guards naming an argument with a terminal escape show it
 // escaped: nothing from the container steers the terminal.
 func TestAskSessionEscapesReasonsAndGuards(t *testing.T) {
-	h := startDaemon(t, policy(t, guardedRules))
+	h := daemonMode.startDaemon(t, policy(t, guardedRules))
 	s := h.startSession(t)
 	ch := h.ask(t, "touch", "+\x1b[2J")
 	block := s.waitFor(t, guardedPromptText)
@@ -252,7 +252,7 @@ func TestAskSessionEscapesReasonsAndGuards(t *testing.T) {
 // A bidi control or a zero-width character in an argument shows escaped,
 // so an argument cannot reorder or hide what the block shows.
 func TestAskSessionEscapesInvisibleCharacters(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	s := h.startSession(t)
 	ch := h.ask(t, "touch", "a\xe2\x80\xaeb\xe2\x80\x8bc")
 	block := s.waitFor(t, answerPromptText)
@@ -297,7 +297,7 @@ func TestAskSessionShowsTheCommandAsBashQuotesIt(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			h := startDaemon(t, policy(t, echoOnly))
+			h := daemonMode.startDaemon(t, policy(t, echoOnly))
 			s := h.startSession(t)
 			ch := h.ask(t, "touch", tt.arg)
 			block := s.waitFor(t, answerPromptText)
@@ -313,7 +313,7 @@ func TestAskSessionShowsTheCommandAsBashQuotesIt(t *testing.T) {
 // The ASCII form of an argument holding non-ASCII is in ANSI-C quotes, a
 // character above U+FFFF escaped with \U; `c` shows the same forms.
 func TestAskSessionShowsTheASCIIFormInANSICQuotes(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	s := h.startSession(t)
 	ch := h.ask(t, "touch", "😀", "я\n'", "\xef\xbf\xbd")
 	block := s.waitFor(t, answerPromptText)
@@ -343,7 +343,7 @@ func TestAskSessionShowsTheASCIIFormInANSICQuotes(t *testing.T) {
 // The list of standing approvals shows an argv as a request's block does:
 // cut, and an argument holding non-ASCII marked.
 func TestStandingListCutsAndMarksArgv(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	s := h.startSession(t)
 	argv := []string{"touch", strings.Repeat("я", 250)}
 	for i := 1; i <= 20; i++ {
@@ -374,7 +374,7 @@ func TestSessionEscapesTheServedWorkspace(t *testing.T) {
 	if err := os.Mkdir(base, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	h := startHarnessAt(t, slog.New(slog.DiscardHandler), base, func(string) (daemon.Policy, []daemon.Option) {
+	h := daemonMode.startHarnessAt(t, slog.New(slog.DiscardHandler), base, func(string) (daemon.Policy, []daemon.Option) {
 		return policy(t, echoOnly), nil
 	})
 	s := h.startSession(t)

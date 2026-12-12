@@ -25,7 +25,7 @@ const approvedSession = "hostrun: approved on the host: session (until the appro
 // the log and a dry run say what let it through.
 func TestSessionApprovalLetsTheSameCommandThrough(t *testing.T) {
 	var log lockedBuffer
-	h := startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
+	h := daemonMode.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
 	s := h.startSession(t)
 	if got, want := h.grantSession(t, s, false, "touch", "marker"), (result{stderr: waitingNoRule + approvedSession}); got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
@@ -54,7 +54,7 @@ func TestSessionApprovalLetsTheSameCommandThrough(t *testing.T) {
 // A guarded refusal gets a session approval after one "yes", when it is
 // granted.
 func TestSessionApprovalForAGuardedRefusalConfirmsOnce(t *testing.T) {
-	h := startDaemon(t, policy(t, guardedRules))
+	h := daemonMode.startDaemon(t, policy(t, guardedRules))
 	s := h.startSession(t)
 	if got := h.grantSession(t, s, true, "touch", "+marker"); got.code != 0 {
 		t.Fatalf("got %+v, want it approved", got)
@@ -78,7 +78,7 @@ func TestApprovalGrantedAgainTakesTheNewKind(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			h := startDaemon(t, policy(t, echoOnly))
+			h := daemonMode.startDaemon(t, policy(t, echoOnly))
 			s := h.startSession(t)
 			first := h.ask(t, "touch", "marker")
 			s.waitFor(t, answerPromptText)
@@ -104,7 +104,7 @@ func TestApprovalGrantedAgainTakesTheNewKind(t *testing.T) {
 // refused with a hint, and --ask asks the human again, as for a standing
 // approval.
 func TestSessionApprovalWithANewPathFailureIsAskedAgain(t *testing.T) {
-	h := startDaemon(t, policy(t, pathRules))
+	h := daemonMode.startDaemon(t, policy(t, pathRules))
 	inside := filepath.Join(h.hostRoot, "inside")
 	if err := os.WriteFile(inside, []byte("inside\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -134,7 +134,7 @@ func TestSessionApprovalWithANewPathFailureIsAskedAgain(t *testing.T) {
 // a session approval marked, and `revoke` ends either.
 func TestSessionAndStandingApprovalsAreListedTogether(t *testing.T) {
 	var log lockedBuffer
-	h := startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
+	h := daemonMode.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
 	s := h.startSession(t)
 	h.grantStanding(t, s, false, "touch", "a")
 	s.waitFor(t, "> ")
@@ -162,7 +162,7 @@ func TestSessionAndStandingApprovalsAreListedTogether(t *testing.T) {
 // those: a standing approval stays.
 func TestSessionApprovalEndsWhenTheSessionLeaves(t *testing.T) {
 	var log lockedBuffer
-	h := startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
+	h := daemonMode.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
 	s := h.startSession(t)
 	h.grantSession(t, s, false, "touch", "marker")
 	s.waitFor(t, "> ")
@@ -207,7 +207,7 @@ func TestSessionApprovalEndsWithDaemons(t *testing.T) {
 // that took over starts with none.
 func TestSessionApprovalEndsOnATakeOver(t *testing.T) {
 	var log lockedBuffer
-	h := startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
+	h := daemonMode.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
 	first := h.startSession(t)
 	h.grantSession(t, first, false, "touch", "marker")
 	second := launchSession(t, approval.Config{Socket: h.approvalSocket})
@@ -227,7 +227,7 @@ func TestSessionApprovalEndsOnATakeOver(t *testing.T) {
 // approvals it granted.
 func TestSessionApprovalEndsWhenTheSessionIsDropped(t *testing.T) {
 	var log lockedBuffer
-	h := startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
+	h := daemonMode.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
 	conn := h.serveRaw(t)
 	ch := h.ask(t, "touch", "marker")
 	f, err := protocol.ReadFrame(conn)

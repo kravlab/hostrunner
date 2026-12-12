@@ -12,6 +12,7 @@ import (
 
 	"github.com/kravlab/hostrunner/internal/activation"
 	"github.com/kravlab/hostrunner/internal/hostterm"
+	"github.com/kravlab/hostrunner/internal/settings"
 )
 
 // systemctlWaitDelay bounds how long a systemctl killed at the deadline
@@ -22,23 +23,35 @@ const systemctlWaitDelay = 200 * time.Millisecond
 // socket.
 const socketPollInterval = 20 * time.Millisecond
 
+// refuseServingDaemon is the check Up makes, under the lock and before it
+// looks at the allow, for process: per-request (ADR 0014): a daemon answering
+// on the approval socket of cfg.Dir fails the up, telling to stop that daemon
+// first, whether or not the rules and settings are allowed, so that it is
+// never armed to keep serving. Other processes, and no daemon answering, give
+// nil. It lives here, not in upPerRequest, which UpLocked's other callers
+// (restart) reach only once the daemon they replaced has stopped.
+func (p *Prepared) refuseServingDaemon(ctx context.Context) error {
+	cfg := p.cfg
+	if cfg.Process != settings.ProcessPerRequest || !listening(ctx, ApprovalSocket(cfg.Dir)) {
+		return nil
+	}
+	dir := hostterm.Display(cfg.Dir)
+	return fmt.Errorf("a daemon serves the runtime directory %s: stop it first (hostrunner stop --dir %s), then run up with process: per-request again", dir, dir)
+}
+
 // upPerRequest is UpLocked with process: per-request (ADR 0014): no daemon
-// is started or armed. A daemon answering on the approval socket of cfg.Dir
-// fails it, telling to stop that daemon first. Otherwise it installs the
-// client, writes the environment file (cfg.Environ, see Config) and the arm
-// record (see activation.Record) beside cfg.Dir, and the socket unit and
-// its template service into the unit directory of the user service manager
-// (see activation.InstallUnits); then it reloads the manager, starts the
-// socket unit and waits until the socket exists, all within one deadline,
-// cfg.ReadyTimeout from when it reloads. It makes no connection to the
-// socket, which would start a request process. Each step that fails fails
-// it, named in the error; it never falls back to a daemon.
+// is started or armed. It installs the client, writes the environment file
+// (cfg.Environ, see Config) and the arm record (see activation.Record) beside
+// cfg.Dir, and the .socket unit file and its template service into the unit
+// directory of the user service manager (see activation.InstallUnits); then
+// it reloads the manager, starts the activation socket and waits until the
+// socket exists, all within one deadline, cfg.ReadyTimeout from when it
+// reloads. It does not look for a daemon serving cfg.Dir: Up refused one
+// before (see refuseServingDaemon), and restart stopped it. It makes no
+// connection to the socket, which would start a request process. Each step
+// that fails fails it, named in the error; it never falls back to a daemon.
 func (p *Prepared) upPerRequest(ctx context.Context) error {
 	cfg, socket := p.cfg, p.socket
-	if listening(ctx, ApprovalSocket(cfg.Dir)) {
-		dir := hostterm.Display(cfg.Dir)
-		return fmt.Errorf("a daemon serves the runtime directory %s: stop it first (hostrunner stop --dir %s), then run up with process: per-request again", dir, dir)
-	}
 	if err := installClient(cfg.Client, cfg.Dir); err != nil {
 		return err
 	}
@@ -96,7 +109,7 @@ func systemctl(ctx context.Context, timeout time.Duration, args ...string) error
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	return fmt.Errorf("%s: %v: %s", name, err, hostterm.Display(strings.TrimSpace(stderr.String())))
+	return fmt.Errorf("%s: %w: %s", name, err, hostterm.Display(strings.TrimSpace(stderr.String())))
 }
 
 // waitSocket waits until socket exists and is a socket, until ctx ends: a

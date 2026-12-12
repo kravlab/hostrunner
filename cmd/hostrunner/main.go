@@ -210,6 +210,11 @@ func run(args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
+		// The service must run the version directory's executable, not the
+		// current link; same as runUpdate.
+		if exe, err = filepath.EvalSymlinks(exe); err != nil {
+			return err
+		}
 		cfg, err := parseUp(args[1:], exe, os.Getenv, stderr)
 		if err != nil {
 			return err

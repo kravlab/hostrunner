@@ -59,7 +59,7 @@ func chunks(lines []string) []protocol.RunOutput {
 
 // The idle prompt's command list names out and runs.
 func TestTheIdlePromptNamesOutAndRuns(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
+	h := daemonMode.startDaemon(t, policy(t, echoAlone))
 	s := h.startSession(t)
 	want := "waiting for requests · commands: standing, revoke <n>, out [n], runs, daemons, quit\n"
 	if out := s.out.String(); !strings.Contains(out, want) {
@@ -71,7 +71,7 @@ func TestTheIdlePromptNamesOutAndRuns(t *testing.T) {
 // that is not a number prints its usage, and out N for a run never given
 // says there is no such run.
 func TestOutAndRunsBeforeAnyRun(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
+	h := daemonMode.startDaemon(t, policy(t, echoAlone))
 	s := h.startSession(t)
 	s.waitFor(t, idlePromptText)
 	for _, tt := range []struct{ line, want string }{
@@ -93,7 +93,7 @@ func TestOutAndRunsBeforeAnyRun(t *testing.T) {
 // A command that takes no argument, given one, prints its usage and
 // does nothing.
 func TestACommandWithoutArgumentsRefusesOne(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
+	h := daemonMode.startDaemon(t, policy(t, echoAlone))
 	s := h.startSession(t)
 	s.waitFor(t, idlePromptText)
 	for _, name := range []string{"standing", "runs", "daemons", "quit"} {
@@ -106,7 +106,7 @@ func TestACommandWithoutArgumentsRefusesOne(t *testing.T) {
 // out prints an approved run's output, as the container got it, below
 // its summary line.
 func TestOutPrintsAnApprovedRunsOutput(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
+	h := daemonMode.startDaemon(t, policy(t, echoAlone))
 	s := h.startSession(t)
 	ch := h.ask(t, "sh", "-c", "echo one; echo two")
 	s.waitFor(t, answerPromptText)

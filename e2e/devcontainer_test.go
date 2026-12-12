@@ -27,6 +27,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path"
@@ -40,6 +41,8 @@ import (
 	"time"
 
 	"github.com/kravlab/hostrunner/internal/activation"
+	"github.com/kravlab/hostrunner/internal/launch"
+	"github.com/kravlab/hostrunner/internal/testbin"
 	"github.com/kravlab/hostrunner/internal/transport"
 )
 
@@ -119,11 +122,8 @@ func shellQuote(s string) string {
 func buildBinaries(t *testing.T) string {
 	t.Helper()
 	bin := shortTemp(t, "hrbin")
-	cmd := exec.Command("go", "build", "-trimpath", "-o", bin+"/", "./cmd/...")
-	cmd.Dir = ".."
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
+	if err := testbin.Build(bin, []string{"./cmd/..."}, "-trimpath"); err != nil {
+		t.Fatalf("build: %v", err)
 	}
 	return bin
 }
@@ -711,14 +711,14 @@ func requireUserSystemd(t *testing.T) {
 }
 
 // removeActivation undoes what a per-request `hostrunner up` left for the
-// runtime directory runtimeDir: it stops the socket unit, removes the unit
+// runtime directory runtimeDir: it stops the activation socket, removes the unit
 // files from unitDir and the environment and arm record files beside the
 // runtime directory, and reloads the user service manager. Each failure is
 // reported, and the steps after it still run.
 func removeActivation(t *testing.T, unitDir, runtimeDir string) {
 	t.Helper()
 	if _, err := run(t, os.Environ(), "systemctl", "--user", "stop", activation.SocketUnit(runtimeDir)); err != nil {
-		t.Errorf("stop the socket unit: %v", err)
+		t.Errorf("stop the activation socket: %v", err)
 	}
 	for _, file := range []string{
 		filepath.Join(unitDir, activation.SocketUnit(runtimeDir)),
@@ -1220,7 +1220,7 @@ func testTwoConfigs(t *testing.T, e env, refused bool) {
 // testPerRequest brings the container up with e.extra holding
 // HOSTRUNNER_PROCESS=per-request and checks what the mode promises: hostrun
 // runs host commands, returning their output and exit code, with no daemon,
-// and `up` left the socket unit, active, and its template service in the
+// and `up` left the activation socket, active, and its template service in the
 // user unit directory.
 func testPerRequest(t *testing.T, e env) {
 	t.Cleanup(func() { e.cleanUp(t) })
@@ -1234,6 +1234,7 @@ func testPerRequest(t *testing.T, e env) {
 	// Registered once the runtime directory, which names the units, is
 	// known, and after cleanUp's, so it runs before the container is removed.
 	t.Cleanup(func() { removeActivation(t, unitDir, runtimeDir) })
+	expectNoDaemon(t, runtimeDir)
 
 	t.Run("hostrun runs in the host workspace", func(t *testing.T) {
 		e.expectHostrunWorks(t)
@@ -1250,16 +1251,33 @@ func testPerRequest(t *testing.T, e env) {
 		}
 	})
 
-	t.Run("up leaves the socket unit and the template service", func(t *testing.T) {
+	t.Run("up leaves the activation socket and the template service", func(t *testing.T) {
 		for _, unit := range []string{activation.SocketUnit(runtimeDir), activation.ServiceUnit(runtimeDir)} {
 			if _, err := os.Stat(filepath.Join(unitDir, unit)); err != nil {
 				t.Errorf("unit file: %v", err)
 			}
 		}
 		if out, err := run(t, os.Environ(), "systemctl", "--user", "is-active", activation.SocketUnit(runtimeDir)); err != nil || strings.TrimSpace(out) != "active" {
-			t.Errorf("socket unit state = %q, %v, want active", strings.TrimSpace(out), err)
+			t.Errorf("activation socket state = %q, %v, want active", strings.TrimSpace(out), err)
 		}
 	})
+
+	t.Run("no daemon serves the runtime directory after the commands", func(t *testing.T) {
+		expectNoDaemon(t, runtimeDir)
+	})
+}
+
+// expectNoDaemon fails the test when anything accepts connections on the
+// approval socket of runtimeDir, which only a daemon listens on: in
+// per-request mode none runs.
+func expectNoDaemon(t *testing.T, runtimeDir string) {
+	t.Helper()
+	socket := launch.ApprovalSocket(runtimeDir)
+	conn, err := net.DialTimeout("unix", socket, time.Second)
+	if err == nil {
+		conn.Close()
+		t.Errorf("a daemon answers on the approval socket %s; want none in per-request mode", socket)
+	}
 }
 
 // stopAndExpectDaemonExit stops the container and waits for the daemon

@@ -154,7 +154,7 @@ func TestARunsTailIsSanitised(t *testing.T) {
 // and the container gets the output as without a session.
 func TestARunsTailShowsSecretsMasked(t *testing.T) {
 	t.Setenv("TOKEN", testToken)
-	h := startDaemon(t, policy(t, `
+	h := daemonMode.startDaemon(t, policy(t, `
 rules:
   - command: printf
     secrets:

@@ -38,10 +38,7 @@ var ErrNoArmedContainer = errors.New("no armed container runs")
 // returns ErrNoArmedContainer. It reads only Workspace, Selector and
 // QueryTimeout of cfg, and log only for a process found gone.
 func FindArmed(ctx context.Context, runtimes []Runtime, cfg Config, armedAt time.Time, log *slog.Logger) ([]Container, error) {
-	if cfg.Selector == nil {
-		cfg.Selector = workspaceSelector(cfg.Workspace)
-	}
-	in := &inspector{runtimes: runtimes, cfg: cfg, log: log}
+	in := &inspector{runtimes: runtimes, cfg: cfg.withDefaultSelector(), log: log}
 	inspected := merge(time.Now(), in.pollRuntimes(ctx))
 	if !inspected.answered {
 		return nil, inspected.err

@@ -164,7 +164,7 @@ func TestATakeOverPicksUpTheApprovedRunGoing(t *testing.T) {
 // approval, and is picked up too.
 func TestServingADaemonPicksUpTheApprovedRunsGoing(t *testing.T) {
 	t.Run("a repeat nobody served", func(t *testing.T) {
-		h := startDaemon(t, policy(t, echoAlone))
+		h := daemonMode.startDaemon(t, policy(t, echoAlone))
 		first := h.startSession(t)
 		h.letGo(t)
 		h.grantStanding(t, first, false, "sh", "-c", goingScript)
@@ -183,7 +183,7 @@ func TestServingADaemonPicksUpTheApprovedRunsGoing(t *testing.T) {
 
 	t.Run("a run of its own after daemons", func(t *testing.T) {
 		base, root := newBase(t)
-		h := startHarnessAt(t, slog.New(slog.DiscardHandler), base, func(string) (daemon.Policy, []daemon.Option) {
+		h := daemonMode.startHarnessAt(t, slog.New(slog.DiscardHandler), base, func(string) (daemon.Policy, []daemon.Option) {
 			return policy(t, echoAlone), nil
 		})
 		s := startSessionWith(t, approval.Config{Root: root, Cwd: h.hostRoot, TailLines: settings.DefaultApproveTailLines})
@@ -212,7 +212,7 @@ func TestServingADaemonPicksUpTheApprovedRunsGoing(t *testing.T) {
 	})
 
 	t.Run("a session approval's repeat after a take over", func(t *testing.T) {
-		h := startDaemon(t, policy(t, echoAlone))
+		h := daemonMode.startDaemon(t, policy(t, echoAlone))
 		first := h.startSession(t)
 		h.letGo(t)
 		h.grantAs(t, first, sessionAnswer, false, "sh", "-c", goingScript)
@@ -236,7 +236,7 @@ func TestServingADaemonPicksUpTheApprovedRunsGoing(t *testing.T) {
 // over while one goes picks up nothing, and numbers the next approved run
 // 1.
 func TestATakeOverDoesNotPickUpARunTheRulesAllow(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	h.startSession(t)
 	line, going := h.startGoing(t)
 	waitStarted(t, line)

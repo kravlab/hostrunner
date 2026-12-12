@@ -51,7 +51,8 @@ const (
 	// a daemon does, with an approval socket.
 	daemonMode mode = "daemon"
 	// perRequestMode serves each connection with a new Server, as the
-	// request processes of an activation socket do (daemon.ServeRequest),
+	// request processes of an activation socket do (daemon.New, then
+	// ServeConn),
 	// without an approval socket.
 	perRequestMode mode = "per-request"
 )
@@ -70,26 +71,14 @@ type allowAll struct{}
 
 func (allowAll) Check([]string) (rules.Allowed, error) { return rules.Allowed{}, nil }
 
-// startDaemon starts a daemon with the given policy, or one allowing every
-// command.
-func startDaemon(t *testing.T, policies ...daemon.Policy) harness {
-	t.Helper()
-	return daemonMode.startDaemon(t, policies...)
-}
-
-// startDaemon is the package's startDaemon in mode m.
+// startDaemon starts, in mode m, a daemon with the given policy, or one
+// allowing every command.
 func (m mode) startDaemon(t *testing.T, policies ...daemon.Policy) harness {
 	t.Helper()
 	return m.startLoggingDaemon(t, slog.New(slog.DiscardHandler), policies...)
 }
 
 // startLoggingDaemon is startDaemon with the daemon logging to log.
-func startLoggingDaemon(t *testing.T, log *slog.Logger, policies ...daemon.Policy) harness {
-	t.Helper()
-	return daemonMode.startLoggingDaemon(t, log, policies...)
-}
-
-// startLoggingDaemon is the package's startLoggingDaemon in mode m.
 func (m mode) startLoggingDaemon(t *testing.T, log *slog.Logger, policies ...daemon.Policy) harness {
 	t.Helper()
 	var p daemon.Policy = allowAll{}
@@ -101,27 +90,15 @@ func (m mode) startLoggingDaemon(t *testing.T, log *slog.Logger, policies ...dae
 
 // startDaemonWith is startLoggingDaemon with policy p and the Server
 // options opts besides its approval socket.
-func startDaemonWith(t *testing.T, log *slog.Logger, p daemon.Policy, opts ...daemon.Option) harness {
-	t.Helper()
-	return daemonMode.startDaemonWith(t, log, p, opts...)
-}
-
-// startDaemonWith is the package's startDaemonWith in mode m.
 func (m mode) startDaemonWith(t *testing.T, log *slog.Logger, p daemon.Policy, opts ...daemon.Option) harness {
 	t.Helper()
 	return m.startHarness(t, log, func(string) (daemon.Policy, []daemon.Option) { return p, opts })
 }
 
-// startHarness starts a daemon on a new host workspace, whose rules file
-// lies at its .devcontainer/hostrun.yaml; setup returns, for that path,
-// the policy the daemon serves and the Server options besides its approval
-// socket.
-func startHarness(t *testing.T, log *slog.Logger, setup func(rulesFile string) (daemon.Policy, []daemon.Option)) harness {
-	t.Helper()
-	return daemonMode.startHarness(t, log, setup)
-}
-
-// startHarness is the package's startHarness in mode m.
+// startHarness starts, in mode m, a daemon on a new host workspace, whose
+// rules file lies at its .devcontainer/hostrun.yaml; setup returns, for that
+// path, the policy the daemon serves and the Server options besides its
+// approval socket.
 func (m mode) startHarness(t *testing.T, log *slog.Logger, setup func(rulesFile string) (daemon.Policy, []daemon.Option)) harness {
 	t.Helper()
 	return m.startHarnessAt(t, log, realTempDir(t), setup)
@@ -144,12 +121,6 @@ func appRoot(base string) string { return filepath.Join(base, "app") }
 // startHarnessAt is startHarness with the daemon's runtime directory, its
 // socket's, at base, the host workspace in it: a daemon started again at
 // the same base serves the same sockets.
-func startHarnessAt(t *testing.T, log *slog.Logger, base string, setup func(rulesFile string) (daemon.Policy, []daemon.Option)) harness {
-	t.Helper()
-	return daemonMode.startHarnessAt(t, log, base, setup)
-}
-
-// startHarnessAt is the package's startHarnessAt in mode m.
 func (m mode) startHarnessAt(t *testing.T, log *slog.Logger, base string, setup func(rulesFile string) (daemon.Policy, []daemon.Option)) harness {
 	t.Helper()
 	return m.startHarnessGiving(t, log, base, appRoot(base), setup)
@@ -158,12 +129,6 @@ func (m mode) startHarnessAt(t *testing.T, log *slog.Logger, base string, setup 
 // startSymlinkedDaemon starts a daemon serving policy p on a new host
 // workspace that it is handed through a symlink, base/link, to the
 // workspace's real path.
-func startSymlinkedDaemon(t *testing.T, p daemon.Policy) harness {
-	t.Helper()
-	return daemonMode.startSymlinkedDaemon(t, p)
-}
-
-// startSymlinkedDaemon is the package's startSymlinkedDaemon in mode m.
 func (m mode) startSymlinkedDaemon(t *testing.T, p daemon.Policy) harness {
 	t.Helper()
 	base := realTempDir(t)
@@ -175,14 +140,8 @@ func (m mode) startSymlinkedDaemon(t *testing.T, p daemon.Policy) harness {
 }
 
 // startHarnessGiving is startHarnessAt with the workspace, appRoot(base),
-// handed to the daemon as given, which may be a path leading to it
-// through a symlink.
-func startHarnessGiving(t *testing.T, log *slog.Logger, base, given string, setup func(rulesFile string) (daemon.Policy, []daemon.Option)) harness {
-	t.Helper()
-	return daemonMode.startHarnessGiving(t, log, base, given, setup)
-}
-
-// startHarnessGiving is the package's startHarnessGiving in mode m. In
+// handed to the daemon as given, which may be a path leading to it through
+// a symlink. In
 // perRequestMode the options setup returns go to the new Server of each
 // request, and no approval socket is served.
 func (m mode) startHarnessGiving(t *testing.T, log *slog.Logger, base, given string, setup func(rulesFile string) (daemon.Policy, []daemon.Option)) harness {
@@ -241,9 +200,9 @@ func (m mode) startHarnessGiving(t *testing.T, log *slog.Logger, base, given str
 }
 
 // serveRequests serves l as an activation socket does: it hands each
-// connection it accepts, in a goroutine of its own, to daemon.ServeRequest,
-// which serves it with a new Server of mapper, p, log and opts, so that no
-// Server state outlives a request. Once ctx is cancelled it closes l and
+// connection it accepts, in a goroutine of its own, to the ServeConn of a new
+// Server of mapper, p, log and opts (daemon.New), so that no Server state
+// outlives a request. Once ctx is cancelled it closes l and
 // returns nil after every request it handed over is done; an accept error
 // before then it returns, after those requests are done too.
 func serveRequests(ctx context.Context, l net.Listener, mapper *workspace.Mapper, p daemon.Policy, log *slog.Logger, opts []daemon.Option) error {
@@ -260,7 +219,7 @@ func serveRequests(ctx context.Context, l net.Listener, mapper *workspace.Mapper
 			}
 			return err
 		}
-		requests.Go(func() { daemon.ServeRequest(ctx, conn, mapper, p, log, opts...) })
+		requests.Go(func() { daemon.New(mapper, p, log, opts...).ServeConn(ctx, conn) })
 	}
 }
 
@@ -738,7 +697,7 @@ func TestRunFinishesWhenBackgroundChildHoldsOutputOpen(t *testing.T) {
 }
 
 func TestRunReportsDaemonGoingAwayMidCommand(t *testing.T) {
-	h := startDaemon(t)
+	h := daemonMode.startDaemon(t)
 	stdout := &firstLineWriter{line: make(chan string, 1)}
 	var stderr bytes.Buffer
 	codeCh := make(chan int, 1)

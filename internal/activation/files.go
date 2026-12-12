@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/kravlab/hostrunner/internal/atomicfile"
 	"github.com/kravlab/hostrunner/internal/hostterm"
 )
 
@@ -22,27 +23,12 @@ func RecordFile(dir string) string { return filepath.Clean(dir) + ".arm.json" }
 // atomically: it writes a temporary file in the same directory and renames
 // it over path, which replaces a symbolic link there rather than following
 // it, so a reader sees the old content or the new, never a part.
-func writeFile(path string, data []byte) (err error) {
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
+func writeFile(path string, data []byte) error {
+	err := atomicfile.Write(path, 0o600, func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	})
 	if err != nil {
-		return fmt.Errorf("write %s: %w", hostterm.Display(path), err)
-	}
-	defer func() {
-		if err != nil {
-			_ = tmp.Close()
-			_ = os.Remove(tmp.Name())
-		}
-	}()
-	if _, err = tmp.Write(data); err != nil {
-		return fmt.Errorf("write %s: %w", hostterm.Display(path), err)
-	}
-	if err = tmp.Chmod(0o600); err != nil {
-		return fmt.Errorf("write %s: %w", hostterm.Display(path), err)
-	}
-	if err = tmp.Close(); err != nil {
-		return fmt.Errorf("write %s: %w", hostterm.Display(path), err)
-	}
-	if err = os.Rename(tmp.Name(), path); err != nil {
 		return fmt.Errorf("write %s: %w", hostterm.Display(path), err)
 	}
 	return nil
@@ -57,7 +43,11 @@ func readFile(path string) ([]byte, error) {
 		return nil, fmt.Errorf("read %s: %w", hostterm.Display(path), err)
 	}
 	defer f.Close()
-	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", hostterm.Display(path), err)
+	}
+	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("read %s: not a regular file", hostterm.Display(path))
 	}
 	data, err := io.ReadAll(f)

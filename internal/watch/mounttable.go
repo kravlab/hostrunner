@@ -197,13 +197,13 @@ type armedRead struct {
 // process is gone and those that do not run for which mode.stale returns
 // true. It passes mode.noProcessID on to refresh, and reports whether it
 // inspected any container again.
-func (w *inspector) readArmed(ctx context.Context, armed []tracked, mode armedRead) (refreshed bool) {
+func (in *inspector) readArmed(ctx context.Context, armed []tracked, mode armedRead) (refreshed bool) {
 	var again []int
 	for i := range armed {
 		t := &armed[i]
 		var needsInspection bool
 		if t.Runs() {
-			needsInspection = w.readTable(ctx, t)
+			needsInspection = in.readTable(ctx, t)
 		} else {
 			needsInspection = mode.stale != nil && mode.stale(t)
 		}
@@ -214,17 +214,17 @@ func (w *inspector) readArmed(ctx context.Context, armed []tracked, mode armedRe
 	if len(again) == 0 {
 		return false
 	}
-	w.refresh(ctx, armed, again, mode.noProcessID)
+	in.refresh(ctx, armed, again, mode.noProcessID)
 	return true
 }
 
 // readTable sets t's Live to its live mount table (see mountTable) and
 // reports whether its process is gone, so that t must be inspected again.
-func (w *inspector) readTable(ctx context.Context, t *tracked) (gone bool) {
-	t.Live = w.mountTable(ctx, *t)
+func (in *inspector) readTable(ctx context.Context, t *tracked) (gone bool) {
+	t.Live = in.mountTable(ctx, *t)
 	if !errors.Is(t.Live.Err, ErrProcessGone) {
 		return false
 	}
-	w.log.Info("armed container's process is gone: inspecting again", "container", t.ID)
+	in.log.Info("armed container's process is gone: inspecting again", "container", t.ID)
 	return true
 }

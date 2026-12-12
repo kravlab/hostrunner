@@ -425,7 +425,11 @@ func TestRefuseRequestRefusesARunAndADryRunWithTheGivenRefusal(t *testing.T) {
 		client, server := net.Pipe()
 		done := make(chan struct{})
 		go func() {
-			daemon.RefuseRequest(server, slog.New(slog.NewTextHandler(&log, nil)), 126, "not allowed here", errors.New("the host's reason"))
+			daemon.RefuseRequest(
+				server,
+				slog.New(slog.NewTextHandler(&log, nil)),
+				daemon.Refusal{Code: 126, Message: "not allowed here", Err: errors.New("the host's reason")},
+			)
 			close(done)
 		}()
 		client.SetDeadline(time.Now().Add(5 * time.Second))
@@ -457,7 +461,12 @@ func TestRefuseRequestRefusesARunAndADryRunWithTheGivenRefusal(t *testing.T) {
 func TestRefuseRequestAnswersAFailedOpeningAsServeConnDoes(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
-	go daemon.RefuseRequest(server, slog.New(slog.DiscardHandler), 126, "not allowed here", nil, daemon.WithRequestTimeout(50*time.Millisecond))
+	go daemon.RefuseRequest(
+		server,
+		slog.New(slog.DiscardHandler),
+		daemon.Refusal{Code: 126, Message: "not allowed here"},
+		daemon.WithRequestTimeout(50*time.Millisecond),
+	)
 	client.SetDeadline(time.Now().Add(5 * time.Second))
 	f := statusFrame(t, client)
 	var e protocol.Error
