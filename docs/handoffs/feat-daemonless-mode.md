@@ -197,4 +197,18 @@ for any failure the live e2e shows.
 - Fixed point: `f5004d5`
 - Reviewed commit: `63106b6`
 - Fix decision: Fix all confirmed findings
-- Fix commits: `0b4a1f8`
+- Fix commits: `0b4a1f8`, `7b6dc53`
+
+## Open after the review
+
+- The live `TestDevcontainerPerRequest` e2e test has never run: it skips
+  without `XDG_RUNTIME_DIR` and a user service manager. Run it on a host
+  with user systemd
+  (`go test -tags e2e -count=1 -run TestDevcontainerPerRequest -v ./e2e/`)
+  before #179 counts its end-to-end check as done.
+- `Up` records the pending request of rules that are not allowed
+  (`checkAllowed`) before it takes the lock and before
+  `refuseServingDaemon`, so a per-request `up` refused because a daemon
+  serves the runtime directory still leaves a request for
+  `hostrunner allow`. The spec does not say whether it should; decide it
+  in #177, with stop and the mode change.
