@@ -3,6 +3,7 @@ package settings_test
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -59,7 +60,7 @@ func TestNoDefaultHostFileWithoutXDGOrHome(t *testing.T) {
 	writeHostFile(t, filepath.Join(dir, ".config"), "4m")
 	t.Chdir(dir)
 	got, err := parse(t).Resolve(env(nil), noWorkspace)
-	if err != nil || got.Settings != defaults {
+	if err != nil || !reflect.DeepEqual(got.Settings, defaults) {
 		t.Fatalf("got %+v, %v; want the defaults", got, err)
 	}
 }
@@ -86,6 +87,7 @@ startup_timeout: 1h
 grace: 1m30s
 reread: false
 poll_interval: 5s
+stopped_inspection_max_age: 7s
 ask_timeout: 20m
 request_timeout: 30s
 ready_timeout: 1m
@@ -103,7 +105,8 @@ mount_check: false
 		ReadyTimeout:   time.Minute,
 		Process:        settings.ProcessShared,
 	}
-	if err != nil || got.Settings != want {
+	want.StoppedInspectionMaxAge = 7 * time.Second
+	if err != nil || !reflect.DeepEqual(got.Settings, want) {
 		t.Fatalf("got %+v, %v; want %+v", got, err, want)
 	}
 }
@@ -111,7 +114,7 @@ mount_check: false
 func TestHostFileWithoutSettingsSetsNothing(t *testing.T) {
 	for _, content := range []string{"", "# nothing set\n"} {
 		got, err := parse(t, "--settings", writeFile(t, content)).Resolve(env(nil), noWorkspace)
-		if err != nil || got.Settings != defaults {
+		if err != nil || !reflect.DeepEqual(got.Settings, defaults) {
 			t.Errorf("%q: got %+v, %v; want the defaults", content, got, err)
 		}
 	}

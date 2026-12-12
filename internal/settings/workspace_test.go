@@ -5,6 +5,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -75,8 +76,35 @@ func TestResolveTakesEachKeyFromTheHighestOfFiveSources(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got.Settings != tt.want {
+			if !reflect.DeepEqual(got.Settings, tt.want) {
 				t.Fatalf("got %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+// stopped_inspection_max_age, like the other timings, is one of the keys
+// that the workspace's section of the host settings file and the
+// workspace settings file may set.
+func TestWorkspaceSourcesSetTheStoppedInspectionMaxAge(t *testing.T) {
+	ws := t.TempDir()
+	host := "stopped_inspection_max_age: 6s\n" + section(ws, "stopped_inspection_max_age: 7s")
+	tests := []struct {
+		name, wsFile string
+		want         time.Duration
+	}{
+		{"section over common part", "", 7 * time.Second},
+		{"workspace file over section", "stopped_inspection_max_age: 8s\n", 8 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vars := map[string]string{"HOSTRUNNER_SETTINGS": writeFile(t, host)}
+			if tt.wsFile != "" {
+				vars["HOSTRUNNER_WORKSPACE_SETTINGS"] = writeFile(t, tt.wsFile)
+			}
+			got, err := parse(t).Resolve(env(vars), ws)
+			if err != nil || got.StoppedInspectionMaxAge != tt.want {
+				t.Fatalf("got %v, %v; want %v", got.StoppedInspectionMaxAge, err, tt.want)
 			}
 		})
 	}
@@ -146,7 +174,7 @@ func TestNoSectionAppliesToAMissingWorkspace(t *testing.T) {
 	got, err := parse(t, "--settings", path).Resolve(env(nil), ws)
 	want := defaults
 	want.RulesFile = rulesIn(ws)
-	if err != nil || got.Settings != want {
+	if err != nil || !reflect.DeepEqual(got.Settings, want) {
 		t.Fatalf("got %+v, %v; want the defaults", got, err)
 	}
 }
@@ -257,7 +285,7 @@ func TestMissingDefaultWorkspaceFileSetsNothing(t *testing.T) {
 	got, err := parse(t).Resolve(env(nil), ws)
 	want := defaults
 	want.RulesFile = rulesIn(ws)
-	if err != nil || got.Settings != want {
+	if err != nil || !reflect.DeepEqual(got.Settings, want) {
 		t.Fatalf("got %+v, %v; want the defaults", got, err)
 	}
 }
@@ -355,7 +383,7 @@ func TestResolveAsGivenReadsNoWorkspaceFileWhenFlagsSetEveryKey(t *testing.T) {
 	ws := newWorkspace(t, "grase: [\n")
 	got, err := parse(t, everyKey...).ResolveAsGiven(env(nil), ws)
 	want := givenTimings(givenRules)
-	if err != nil || got != want {
+	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, %v; want %+v", got, err, want)
 	}
 	if _, err := parse(t, everyKey...).Resolve(env(nil), ws); err == nil {

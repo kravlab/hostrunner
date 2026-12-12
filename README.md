@@ -13,10 +13,43 @@ container stops. Linux hosts; Docker and Podman.
 > **Rules restrict argv only.** A host tool that reads configuration or
 > hooks from the workspace — git (`.git/config`, `.git/hooks`), fakehost
 > (`fakehost.json` predeploy scripts), … — can be steered by the container,
-> which can write the workspace. Read-only mounts of such files do not help
-> (the container can rename the directory around them or create a nested
-> repository). Allowing such a tool against an agent you do not trust is a
-> conscious risk of code execution on the host.
+> which can write the workspace. A rule's mount requirements (`mounts:`, see
+> [Rules](#rules)) promise only that the devcontainer's protection is in
+> place. For git, as in [the example](examples/devcontainer/.devcontainer),
+> that is `.git` a mount of its own and `.git/config` and `.git/hooks`
+> read-only, checked before every request (see [Mount check](#mount-check)).
+> A host command that replaces such a file removes the container's
+> read-only mount of it: host git writes `.git/config.lock` and renames it
+> over `.git/config`. From then on the container can write the file, and
+> the check refuses the rule's commands.
+>
+> A requirement does not make the tool safe. It names paths from the
+> workspace root, so a nested repository the container creates
+> (`git init sub`, then `hostrun git …` from `sub/`) passes it while git
+> reads that repository's config and hooks. For git, a rule can pin the
+> common directory to the workspace's own `.git`, so that git takes its
+> config, hooks and `info/` from there whatever a nested repository, a
+> `.git` file or a `commondir` file says:
+>
+> ```yaml
+> rules:
+>   - command: git
+>     args: any
+>     inject:
+>       env:
+>         GIT_COMMON_DIR: "${host.workspace}/.git"
+>     mounts:
+>       .git: mounted
+>       .git/config: read-only
+>       .git/hooks: read-only
+> ```
+>
+> The recipe protects only together with those mounts, checked before
+> every request (see [Mount check](#mount-check)). `args: any` only keeps
+> it short: restrict git's flags with `allow` lists, as the example does.
+> hostrunner does not touch a tool's config or hooks either. Allowing
+> such a tool against an agent you do not trust stays a conscious risk of
+> code execution on the host.
 
 ## Install
 
@@ -126,10 +159,23 @@ Add to `.devcontainer/devcontainer.json`
 ],
 "mounts": [
   "source=${localEnv:XDG_RUNTIME_DIR}/hostrunner/${devcontainerId},target=/run/hostrunner,type=bind,readonly",
-  "source=${localWorkspaceFolder}/.devcontainer,target=${containerWorkspaceFolder}/.devcontainer,type=bind,readonly"
+  "source=${localWorkspaceFolder}/.devcontainer,target=${containerWorkspaceFolder}/.devcontainer,type=bind,readonly",
+  "source=${localWorkspaceFolder}/.git,target=${containerWorkspaceFolder}/.git,type=bind",
+  "source=${localWorkspaceFolder}/.git/config,target=${containerWorkspaceFolder}/.git/config,type=bind,readonly",
+  "source=${localWorkspaceFolder}/.git/hooks,target=${containerWorkspaceFolder}/.git/hooks,type=bind,readonly"
 ],
 "remoteEnv": { "PATH": "${containerEnv:PATH}:/run/hostrunner" }
 ```
+
+The last three mounts are what the example's git rules require (their
+`mounts:`, see [Rules](#rules)): `.git` mounted onto itself, so the
+container cannot rename it away, with `.git/config` and `.git/hooks`
+read-only inside it. Without them the daemon refuses git and still runs
+the other commands. They need a workspace whose `.git` is a directory
+holding `hooks/`, not a worktree's `.git` file. The example's `git push`
+takes no `-u`/`--set-upstream` and runs with
+`-c push.autoSetupRemote=false`, so the container cannot make host git
+rewrite `.git/config` during a request.
 
 Keep `initializeCommand` in the array form: it runs without a shell, so
 workspace paths with spaces work. `XDG_RUNTIME_DIR` must be set for the
@@ -176,8 +222,11 @@ rules, the working directory and the path checks, then looks the program
 up as starting it would (127 when the host lacks it, 126 when it cannot
 execute it) and answers. It exits 0
 with the allowing rule, the rule's `dir` when it has one
-(`allowed by rule "tix issues", runs in /`) and the names of the secrets
-it would inject (`, injects secrets: token`), or with the code and
+(`allowed by rule "tix issues", runs in /`), the names of the secrets
+it would inject (`, injects secrets: token`) and the mounts the rule
+requires, those of the shorter rules it inherits included, sorted by path
+(`, requires mounts: .git mounted, .git/config read-only`; one of a
+shorter rule names it: `.git mounted (rule "git")`), or with the code and
 message the run would get. It checks a secret's source without obtaining
 the value: a `command` source's program is looked up but not run, an
 `env` variable must be set, a `file` must open.
@@ -210,11 +259,28 @@ pointing to it.
 A daemon that watches its container (`hostrunner up`, that is
 `serve --watch`) checks the container's mounts, so that the container
 cannot rewrite the configuration it is served by. Once the daemon attaches
-to the armed container, and again whenever a new container joins the armed
-ones (a Compose recreate, say), it checks that the container cannot write
-`.devcontainer/`, the rules file or the workspace settings file. These are
-host paths with symlinks followed, and a deeper mount shadows a shallower
-one, so the read-only `.devcontainer` mount in the example above passes.
+to the armed container, again whenever a new container joins the armed
+ones (a Compose recreate, say), and before every request, it checks that
+the container cannot write `.devcontainer/`, the rules file or the
+workspace settings file. These are host paths with symlinks followed, and
+a deeper mount shadows a shallower one, so the read-only `.devcontainer`
+mount in the example above passes.
+
+The mounts come from `docker inspect` (`podman inspect`), which can be
+stale: a mount can be unmounted, mounted over or remounted after the
+container started. So for a running container the daemon also reads the
+live mount table of its init process (`/proc/<pid>/mountinfo` on the
+host): a host command that replaces a file under a read-only bind mount
+of it (an editor's atomic save, host git renaming `config.lock` over
+`.git/config`) removes that mount from the container, while the
+inspection still lists it. A mount from the inspection counts only when
+the live table has a mount at its destination, and its read-only flag is
+that of the topmost live entry there. Host sources are still compared
+from the inspection, so
+a second read-write mount of a protected directory elsewhere is refused
+too. A container that is stopped when the daemon attaches is judged by
+the inspection alone.
+
 A named volume is judged by what `docker volume inspect` (`podman volume
 inspect`) reports of it: a `local` volume whose `device` option is an
 absolute path (one created with `--opt type=none --opt o=bind --opt
@@ -236,9 +302,55 @@ check as unreadable mounts do.
   125 (retry) for up to the grace period (about 15 s).
 - If the container can write any of them, or its mounts cannot be read,
   every request is refused with 126. The message names the container path
-  only, never a host path. Waiting `--ask` requests are withdrawn. The
+  and the failing container (see [Diagnostics](#diagnostics)), never a
+  host path. Waiting `--ask` requests are withdrawn. The
   daemon log and the approval session report the failure, the log with the
   host path.
+- The check before a request makes the same refusal, but does not
+  withdraw waiting `--ask` requests, and the approval session is told of
+  a failure once, again only when the failure changes or after a check
+  passed. A live mount table that cannot be read refuses every command. A
+  table whose process is gone is read again after one more inspection, at
+  once. An armed container that did not run at its last inspection cannot
+  write and is skipped; it is inspected again at most once per
+  `stopped_inspection_max_age` (by default the poll interval), and the
+  daemon's own polls refresh what the check sees. Each armed container
+  is checked against its own table.
+- A run is checked when it arrives and again right before the process
+  starts, after the other checks and the secrets. A dry run starts
+  nothing and is checked like a run: when it arrives, before the rules'
+  checks, so a failure refuses even a dry run the rules would refuse,
+  and again after the rules' checks, right before it answers. An
+  `--ask` is checked when it arrives, before it is queued, and once more
+  after the human's answer, right before the approved run starts; a
+  standing or session approval is granted only once that check has
+  passed. A repeat under a standing or session approval is checked like
+  any run.
+- A rule may require mounts of the workspace (`mounts:`, see
+  [Rules](#rules)), such as `.git` for git. The check before a request
+  adds the requirements of every rule whose command starts that request's
+  argv, allowing or refusing it (a longer rule inherits those of the
+  shorter ones), in every armed container, at the same two points as the
+  rest of it, not at attach. `mounted` holds when, for every mount of
+  the container that reaches the path (the mount of the workspace root,
+  of a parent of it or of a directory between the root and the path),
+  the live mount table has a mount point at exactly the container path
+  the path is reached at, read-only or not; a mount that a deeper mount
+  of the same container covers there does not reach it, and a container
+  with no mount that reaches the path passes. A container that mounts a
+  parent of the workspace without a mount of `.git` onto itself
+  therefore fails `.git: mounted`. `read-only` is judged as a protected
+  path is: any writable mount reaching the path fails it, a writable
+  mount of an ancestor of the workspace included, and a container that
+  does not mount the workspace root can still fail it that way. A failed
+  requirement refuses only the commands of the rule that declares it,
+  those it starts, with 126 and no approval to get past it; the refusal
+  names the container path and that rule, which is a shorter rule when a
+  longer one selects the command (`git commit amend` is refused for a
+  requirement of `git`). The approval session's notice and the daemon's
+  log name that rule too.
+- A request checked as the daemon stops is refused with 125 `the
+  hostrunner daemon is stopping`, not as a failed check.
 - The next check that passes serves requests again.
 
 A devcontainer that cannot mount `.devcontainer/` read-only can have
@@ -246,7 +358,8 @@ the check turned off by a human on the host: `mount_check: false` in
 the host settings file (its common part or the workspace's section),
 `HOSTRUNNER_MOUNT_CHECK=false` or `--no-mount-check` for `up`,
 `restart` and `serve` (see [Settings](#settings)). The refusals of a
-failed check say so. The container cannot turn it off: the workspace
+failed check say so; it turns the requirements of rules off too. The
+container cannot turn it off: the workspace
 settings file refuses `mount_check`. Like the other daemon settings it
 is part of what an allow covers and what an arm compares, so turning it
 off needs a new `hostrunner allow` and applies on the next `up`. With
@@ -255,6 +368,200 @@ an agent in the container that rewrites the rules file or the
 workspace settings file changes what the daemon allows, held back only
 by the allow (a rewrite takes effect only once a human allows it) and
 by what the human reads before allowing.
+
+### Container selector
+
+A daemon follows, and mount-checks, only the containers its container
+selector picks. By default that is the containers of the workspace, the
+ones labelled `devcontainer.local_folder=<workspace>`. A workspace with
+two devcontainer configs has containers of both under that label, so
+the daemon of one would follow the other's container too, and a
+container of the other config that can write `.devcontainer/` would make
+the mount check refuse every command. The selector settings (all
+optional) tell the daemons apart; a container must meet every one that
+is set:
+
+- `id_label` is a list of `name=value` labels, as the devcontainer
+  tooling's `--id-label` takes them (repeat the flag for each). A
+  container must carry all of them, and they replace the default
+  `devcontainer.local_folder` label, as `--id-label` replaces the
+  default id labels in the devcontainer tooling. Two values for one
+  name, or an entry with no `=`, an empty name or bytes that are not
+  valid UTF-8, are an error.
+  Each entry must be a YAML string, so one that YAML would read
+  otherwise (it contains `: `, or starts with `@`, `[`, `{`, `*`, `&` or
+  `!`) must be quoted; such an entry is refused.
+- `config_file` adds the label `devcontainer.config_file=<path>`, the
+  path of the config a container was made from. A relative path is read
+  against the workspace from every source, the flag included. The label
+  matches literally or through symbolic links (both paths resolve to the
+  same file).
+- `devcontainer_id` keeps only the container whose devcontainer id is
+  that value. The daemon computes the id of a container from its id
+  labels the way the devcontainer tooling does (the labels named in
+  `id_label` when given, else the workspace folder and the config file
+  labels). It is the `${devcontainerId}` of a config, 52 characters of
+  `0-9a-v`; in YAML an id of digits alone must be quoted, or it is read
+  as a number and refused.
+
+`config_file` together with an `id_label` that names another config is
+refused, naming the source of each. An empty `id_label: []` is the same
+as none: the default label applies. Without any of the three, the daemon
+picks by the default label alone.
+
+The selector decides which containers the mount check covers, so its
+settings are part of an allow and of an arm: a changed selector needs a
+new `hostrunner allow` (which prints the selector settings it allows,
+see [Allow](#allow)), and a running daemon started with another selector
+steps aside for a new one on the next `up`, as for changed rules.
+
+#### Diagnostics
+
+The daemon warns of two situations in which its selector is probably not
+what was meant. Each warning is raised once per arm (`hostrunner up`),
+written to `daemon.log` and shown to the approval session as a notice,
+also at its start for a warning that already holds; a session is shown
+each warning once.
+
+- Several configs: no selector setting is set and the armed containers
+  belong to more than one devcontainer config (their
+  `devcontainer.config_file` labels name more than one file, paths that
+  are the same file counting as one; a container without the label counts
+  as a config of its own):
+
+  ```text
+  the armed containers belong to more than one devcontainer config and no container selector is set: container c0ffee "app-1" (config file /home/u/app/.devcontainer/devcontainer.json), container c0ffed "app-2" (config file /home/u/app/.devcontainer/agent/devcontainer.json); --config-file or --devcontainer-id on hostrunner up selects one config
+  ```
+
+- Picks nothing: a selector setting is set, the grace period has passed
+  since the arm and the selector picks none of the containers, while the
+  workspace has containers (those labelled
+  `devcontainer.local_folder=<workspace>`, which the warning lists with
+  the ID, name, config file and computed devcontainer id of each, so the
+  setting can be compared with them). The daemon keeps waiting for a
+  container the selector picks:
+
+  ```text
+  the container selector picks none of the workspace's containers: container c0ffee "app-1" (config file /home/u/app/.devcontainer/devcontainer.json) with devcontainer id <52 characters>; the daemon keeps waiting for a container it picks
+  ```
+
+  A container with no name is listed without the quoted name, one with no
+  `devcontainer.config_file` label as `(no config file label)`.
+
+A refusal of a failed [mount check](#mount-check) names the failing
+container, by its name in quotes, or by its ID when the runtime reports
+no name, but never by its config file, a host path:
+
+```text
+the container "app-1" can write /workspace/.devcontainer, so it could change the daemon's configuration: every command is refused until it is mounted read-only; a human on the host can turn the mount check off: <how>
+```
+
+A refusal for a failure of a mount requirement of a rule names the
+container the same way, before the container path and the rule, also
+when a mount cannot be read or resolved. A failure that names no
+container says "the container", never "another". When the request is
+identified as coming from another armed container than the
+failing one, the container is worded `another container ("app-2")`
+instead of `the container "app-2"`, so a client knows the failure is not
+its own container's. The daemon identifies the client from the
+connection's peer credentials: the container whose init process shares
+the client's mount namespace is the client's (the
+`/proc/<pid>/ns/mnt` links are compared first and, when the daemon cannot
+read them, as for a root-owned container process, the mount ID of the
+root mount in `/proc/<pid>/mountinfo`). When it cannot tell, or no armed
+container matches the containers as last inspected, the daemon
+re-inspects those whose init process is gone, reading no mount table,
+and compares again (a recorded pid reused by another live process counts
+as alive); when none matches then, the request is not identified and
+the refusal does not say "another". A dry run gets the same message as a
+run.
+
+While the several-configs warning holds, a refusal of a failed mount
+check says so, before the way to turn the check off:
+
+```text
+…; another devcontainer config's container is armed: --config-file or --devcontainer-id on hostrunner up selects one config; a human on the host can turn the mount check off: <how>
+```
+
+The daemon log, the approval session's notice and the mount check's
+failure told at its start name the container by ID, name and config file.
+
+Example: one workspace with `.devcontainer/devcontainer.json` and
+`.devcontainer/agent/devcontainer.json`. Each config's
+`initializeCommand` names its own containers. The devcontainer tooling
+has no variable for the path of the config file, so `--config-file`
+writes it out, relative to the workspace. In
+`.devcontainer/devcontainer.json`:
+
+```jsonc
+"initializeCommand": [
+  "hostrunner", "up",
+  "--dir", "${localEnv:XDG_RUNTIME_DIR}/hostrunner/${devcontainerId}",
+  "--workspace", "${localWorkspaceFolder}",
+  "--container-workspace", "${containerWorkspaceFolder}",
+  "--config-file", ".devcontainer/devcontainer.json"
+]
+```
+
+In `.devcontainer/agent/devcontainer.json`, by the path of its config:
+
+```jsonc
+"initializeCommand": [
+  "hostrunner", "up",
+  "--dir", "${localEnv:XDG_RUNTIME_DIR}/hostrunner/${devcontainerId}",
+  "--workspace", "${localWorkspaceFolder}",
+  "--container-workspace", "${containerWorkspaceFolder}",
+  "--config-file", ".devcontainer/agent/devcontainer.json"
+]
+```
+
+or by the devcontainer id, with no path to write:
+
+```jsonc
+"initializeCommand": [
+  "hostrunner", "up",
+  "--dir", "${localEnv:XDG_RUNTIME_DIR}/hostrunner/${devcontainerId}",
+  "--workspace", "${localWorkspaceFolder}",
+  "--container-workspace", "${containerWorkspaceFolder}",
+  "--devcontainer-id", "${devcontainerId}"
+]
+```
+
+or by labels of your own, which the config puts on its container with
+`runArgs`:
+
+```jsonc
+"runArgs": ["--label", "example.app=agent"],
+"initializeCommand": [
+  "hostrunner", "up",
+  "--dir", "${localEnv:XDG_RUNTIME_DIR}/hostrunner/${devcontainerId}",
+  "--workspace", "${localWorkspaceFolder}",
+  "--container-workspace", "${containerWorkspaceFolder}",
+  "--id-label", "example.app=agent"
+]
+```
+
+The everyday config needs no `hostrunner up` at all: only the agent's
+config arms a daemon, and its selector keeps that daemon to the agent's
+container, so the everyday container, even one that can write
+`.devcontainer/` and that starts after the daemon's arm, is neither
+followed nor mount-checked. Without the selector the daemon follows it
+too, and every command is refused with
+`another container ("<name>")` naming it (see Diagnostics above). To
+change the selector of a running daemon without rebuilding the
+container, restart it from a host terminal with the new value:
+
+```sh
+hostrunner restart --config-file .devcontainer/agent/devcontainer.json
+hostrunner restart --devcontainer-id <52 characters>
+```
+
+`restart` keeps the selector the running daemon has unless one of its
+flags `--id-label`, `--config-file` or `--devcontainer-id` replaces it
+(see [Stop and restart](#stop-and-restart)). A selector the daemon has
+not got stays unset on restart, whatever a settings file or a variable
+says: give it as a flag, or set it for the next `up`. Either way the
+new selector needs a `hostrunner allow`, as on `up`.
 
 ### Allow
 
@@ -395,9 +702,13 @@ Besides its rules, a daemon has settings:
 | `grace` | `HOSTRUNNER_GRACE` | `--grace` | `15s` | how long its container may be gone before it exits |
 | `reread` | `HOSTRUNNER_REREAD` | `--reread`, `--no-reread` | `true` | whether it rereads the rules file by itself once it changes |
 | `poll_interval` | `HOSTRUNNER_POLL_INTERVAL` | `--poll-interval` | `2s` | how often it asks the container runtimes about its container and looks at the rules file |
+| `stopped_inspection_max_age` | `HOSTRUNNER_STOPPED_INSPECTION_MAX_AGE` | `--stopped-inspection-max-age` | `0` | with the mount check, how old an inspection that found its container stopped may be before the check of a request inspects it again; `0` (also unset) means `poll_interval` |
 | `ask_timeout` | `HOSTRUNNER_ASK_TIMEOUT` | `--ask-timeout` | `10m` | how long an `--ask` request waits for an answer when hostrun sets no limit |
 | `request_timeout` | `HOSTRUNNER_REQUEST_TIMEOUT` | `--request-timeout` | `10s` | how long a new connection may take to send its request |
 | `mount_check` | `HOSTRUNNER_MOUNT_CHECK` | `--mount-check`, `--no-mount-check` | `true` | whether it checks that its container cannot write its configuration (see [Mount check](#mount-check)); not in the workspace settings file |
+| `id_label` | `HOSTRUNNER_ID_LABEL` | `--id-label <name=value>`, repeatable (also `restart`) | none | a label its containers must carry, as the devcontainer tooling's `--id-label`; replaces the default `devcontainer.local_folder` label (see [Container selector](#container-selector)); a list: a YAML sequence of strings in a settings file, a YAML flow sequence in the variable (`[example.app=agent, "a=b,c"]`) |
+| `config_file` | `HOSTRUNNER_CONFIG_FILE` | `--config-file` (also `restart`) | none | the devcontainer config whose containers it follows: the label `devcontainer.config_file=<path>` its containers must carry; a relative path is read against the workspace (see [Container selector](#container-selector)) |
+| `devcontainer_id` | `HOSTRUNNER_DEVCONTAINER_ID` | `--devcontainer-id` (also `restart`) | none | the devcontainer id (`${devcontainerId}`) its containers must have (see [Container selector](#container-selector)) |
 | `ready_timeout` | `HOSTRUNNER_READY_TIMEOUT` | `--ready-timeout` (`up` only) | `10s` | how long `up` waits for the daemon it starts to listen; with `process: shared`, for the whole add to the shared process; a shared process `up` starts waits for its first daemon for what remains of it |
 | `process` | `HOSTRUNNER_PROCESS` | `--process` | `shared` | whether `up` adds the daemon to the shared process of its build (`shared`, see [Shared process](#shared-process)) or starts it in a process of its own (`own`); in the arm, outside the allow |
 
@@ -486,7 +797,13 @@ A duration is written with a unit (`90s`, `1m30s`, `2h`) and must be
 above zero; a bool is `true` or `false` (`1`, `0` and the like in a
 variable); an integer is written in decimal (`3`), unquoted in a
 settings file, and must not be negative: a fraction (`2.5`) or a quoted
-number (`"3"`) is refused. An unknown key or an invalid value fails
+number (`"3"`) is refused. A list (`id_label`) is a YAML sequence of
+strings in a settings file and a YAML flow sequence in a variable
+(`HOSTRUNNER_ID_LABEL='[example.app=agent, "a=b,c"]'`: quote an entry
+that holds a comma, or that YAML would not read as a string); an empty
+variable is unset, and a value that is not a sequence of strings, a
+comment alone included, is refused. A flag is repeated for each entry. An
+unknown key or an invalid value fails
 `hostrunner up`, and with it `devcontainer up`, naming the source and the key
 (`settings file /home/u/.config/hostrunner/settings.yaml: grase: unknown
 key`, `settings file /home/u/.config/hostrunner/settings.yaml:
@@ -503,7 +820,11 @@ others steps aside for a new one, as for changed rules; it compares only
 the settings the arm carries.
 `hostrunner restart` applies a settings edit at once: it resolves the
 new daemon's settings the same way, for the workspace of the daemon it
-replaces (see [Stop and restart](#stop-and-restart)). `--reread` and
+replaces (see [Stop and restart](#stop-and-restart)), except for the
+container selector keys (`id_label`, `config_file`, `devcontainer_id`):
+it keeps the running daemon's and takes no value of them from a settings
+file or a variable, so give them as restart's flags, or the next `up`
+applies them. `--reread` and
 `--no-reread` exclude each other, as do `--mount-check` and
 `--no-mount-check`.
 
@@ -740,7 +1061,8 @@ the variables of the terminal it runs in and its own flags
 (`--workspace-settings`, and `--rules-file` or `--config`, both read
 against the current directory and refused with `--all`, as they name one
 workspace's files, `--mount-check` or `--no-mount-check`, and
-`--process`; the other daemon settings have no flag here). It
+`--process`, and the container selector flags below; the other daemon
+settings have no flag here). It
 checks them and reads and checks the rules file before stopping anything
 (an invalid setting or invalid rules leave the daemon running, the error
 naming the source, and so do rules or settings not allowed, see
@@ -757,6 +1079,26 @@ about to exit, is only stopped (`hostrunner: stopped <dir>; its
 container is not running`), its settings and rules unchecked: the next
 `hostrunner up` starts a new one. Stop, restart and `up` take the
 runtime directory's lock, so they run one after the other.
+
+The new daemon keeps the container selector (`id_label`, `config_file`,
+`devcontainer_id`, see [Container selector](#container-selector)) the
+running daemon reports, unless restart's own `--id-label` (repeatable),
+`--config-file` or `--devcontainer-id` is given; each flag replaces only
+the key it names (`--config-file` leaves the daemon's `id_label` and
+`devcontainer_id` as they are). A key the running daemon does not
+report, because it is unset or the daemon is of an older hostrunner that
+reports no settings, stays unset: on restart the settings files and the
+`HOSTRUNNER_*` variables do not set the selector, only restart's flags
+do; restart warns of each such value it ignores. An invalid selector
+value in a settings file or a variable still fails the restart, as every
+source is read as for `up`, though restart does not use it. The three flags are allowed with `--all`: each replaces
+its key for every daemon restarted, and a relative `--config-file` is
+read against each daemon's workspace. The allow check sees the resulting
+selector, so a changed selector needs a `hostrunner allow`, as on `up`.
+A selector that can pick nothing leaves the daemon running, the error
+naming its source (`--config-file and the running daemon: id_label:
+config file … and id label … name different devcontainer configs; the
+daemon keeps running`).
 
 `hostrunner up --restart [--kill | --wait]` replaces a running daemon at
 a container start: in `initializeCommand` (no terminal), a daemon
@@ -825,7 +1167,7 @@ rules:
     args: none                 # the bare command only
   - command: git push
     flags:
-      allow: [-u, --set-upstream, --tags]   # or deny: [...], never both
+      allow: [--tags, --follow-tags]   # or deny: [...], never both
       values:                  # flags that take a value, with a value filter
         -o: { allow: [ci.skip] }
         --repo: {}             # any value
@@ -852,6 +1194,12 @@ rules:
   - command: tix issues
     dir: /                     # run in / on the host, not where the container stands
     args: any
+  - command: git commit
+    args: any
+    mounts:                    # the container must have these mounted
+      .git: mounted            # a mount point of its own
+      .git/config: read-only   # not writable
+      .git/hooks: read-only
 ```
 
 - A command no rule matches is denied, and so is everything when the file
@@ -907,6 +1255,25 @@ rules:
   shorter rule whose command starts the same way (`tix issues` for
   `tix issues list`), following further `inherit`s; it is an error when
   there is no such rule or it has no `dir`.
+- `mounts:` makes a rule require mounts of the container: a map from a
+  path relative to the workspace root to `mounted` (a mount point of its
+  own) or `read-only` (not writable), checked before each request (see
+  [Mount check](#mount-check)). Every rule whose command starts the
+  request's argv contributes, whether the rules allow or refuse it, so a
+  longer rule inherits the requirements of the shorter ones (a `git`
+  rule's `mounts:` also bind `git commit amend` when a longer `git commit
+  amend` rule selects it); a path two rules name with different modes
+  must meet both, and an argv no rule starts is held to the protected
+  paths alone. A path that is absolute, has a `..` component, is not
+  clean (`.`, `.git/`, `./.git`), is given twice, or a mode other than
+  the two, makes the file invalid, with the line, and so does `mounts:`
+  with no value (null); `mounts: {}` means none. Rules can share one
+  block through a YAML anchor: `mounts: &git-mounts {…}` on one rule and
+  `mounts: *git-mounts` on the others, as in the example; an alias is
+  checked as the map it refers to. `hostrunner
+  test` and the dry run report them (`, requires mounts: …`) without
+  checking them. They are part of the rules file: its digest, allow and
+  reread cover them.
 - Arguments are parsed like getopt, unless the rule says `flag_style: go`
   (below): `--flag=value`, `--flag value`, `-abc` (= `-a -b -c`),
   `-ovalue`, and `--` ending the flags. Only flags
@@ -1060,12 +1427,23 @@ goes; the container cannot move it.
   variable is its path (`curl -K ${file.cfg}` runs as
   `curl -K /proc/self/fd/4`). The file is read-only, can be read again and
   sought in, and lives in memory only (a sealed memfd), never on a disk.
-  Its content may refer to secrets, not to files.
+  Its content may refer to secrets and `${host.workspace}`, not to files.
 - Their strings are templates: `${token}` is the secret's value,
-  `${file.cfg}` an injected file's path, `$$` a literal `$`; any other `$`,
-  an unknown name, or a secret or file no template uses makes the rules
-  file invalid. A `path: open` argument is still replaced
+  `${file.cfg}` an injected file's path, `${host.workspace}` the
+  workspace's real path on the host (symlinks resolved), `$$` a literal
+  `$`; any other `$`, an unknown name (a `${host.…}` other than
+  `${host.workspace}` included), or a secret or file no template uses makes
+  the rules file invalid. A `path: open` argument is still replaced
   where it moved to.
+- `${host.workspace}` is plain text, not a secret: in `program_args`,
+  `command_args`, `trailing_args`, `env` values and the content of
+  `inject.files` it is the workspace's root whichever directory the
+  command runs from, it is not masked, and a rule that uses only it needs
+  no strict lists. A secret named `workspace`
+  is still `${workspace}`. Secret sources (`command`, `env`, `file`) are
+  not templates: a `$` there is literal text. The note at the
+  [top](#hostrunner) gives a recipe with it: git pinned to the
+  workspace's own `.git` through `GIT_COMMON_DIR`.
 - The rule's lists check the container's arguments only, as without an
   injection; the added ones are not checked, so the rule need not allow the
   container the flags it adds itself.
@@ -1092,7 +1470,7 @@ To see whether a rules file allows a command before restarting the
 container, run the Rules test on the host, in the project root:
 
 ```sh
-hostrunner test git push -u origin main   # hostrunner: allowed by rule "git push"
+hostrunner test git push origin main      # hostrunner: allowed by rule "git push"
 hostrunner test git push --force          # hostrunner: denied by rule "git push": flag --force is not allowed (approvable)
 hostrunner test --rules-file draft.yaml -- tix pr list
 ```
@@ -1165,8 +1543,8 @@ How it works:
 | command's own | the command ran |
 | 0 | `--dry-run`: the command would run |
 | 128+N | the command was killed by signal N |
-| 125 | hostrun failed: daemon unreachable, protocol error, no command given, `--dry-run` and `--ask` combined, or an argument or the current directory not valid UTF-8; also, the [mount check](#mount-check) has not run yet (retry) |
-| 126 | refused: denied by the rules, an argument not a workspace file, current directory outside the workspace, a rule's `dir` missing, not a directory or inside the workspace, or not executable; every command while the [mount check](#mount-check) finds the container able to write the configuration or cannot read its mounts; with `--ask`, not approved on the host (refused, unanswered, no approval session, too large to show, the daemon stopping) |
+| 125 | hostrun failed: daemon unreachable, protocol error, no command given, `--dry-run` and `--ask` combined, or an argument or the current directory not valid UTF-8; also, the [mount check](#mount-check) has not run yet (retry), or the daemon is stopping (`the hostrunner daemon is stopping`) |
+| 126 | refused: denied by the rules, an argument not a workspace file, current directory outside the workspace, a rule's `dir` missing, not a directory or inside the workspace, or not executable; every command while the [mount check](#mount-check) finds the container able to write the configuration or cannot read its mounts; the commands of a rule whose mount requirements the container does not meet; with `--ask`, not approved on the host (refused, unanswered, no approval session, too large to show, the daemon stopping) |
 | 127 | command not found on the host |
 | 130 | interrupted (Ctrl+C); the host command is killed |
 

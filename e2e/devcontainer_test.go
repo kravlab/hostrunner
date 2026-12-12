@@ -10,6 +10,12 @@
 // live in the shared process, the default, but for that last scenario's,
 // which starts in a process of its own (process: own) and moves to the
 // shared process when the process setting is dropped, with no new allow.
+// Finally it brings up two devcontainer configs of one workspace, an
+// everyday one without hostrunner, whose container can write .devcontainer/,
+// and an agent one that runs `hostrunner up`: without a container selector
+// the agent's daemon refuses every command naming the everyday container,
+// with `--config-file` or `--devcontainer-id` it follows its own container
+// alone and runs them.
 package e2e
 
 import (
@@ -62,6 +68,7 @@ type env struct {
 	ws      string   // host workspace
 	data    string   // XDG_DATA_HOME, which holds the allow store
 	extra   []string // more variables, NAME=value, for every command the test runs on the host
+	config  string   // devcontainer config file the CLI is given as --config; empty for the default one
 }
 
 // shortTemp makes a temp dir with a short path.
@@ -130,20 +137,33 @@ const testRules = `
 // it.
 var readOnlyMount = regexp.MustCompile(`,\s*//[^\n]*\n\s*"source=\$\{localWorkspaceFolder\}/\.devcontainer,[^"]*"`)
 
+// gitMounts are the example's three mounts that the git rules require (.git,
+// then .git/config and .git/hooks read-only inside it), with the comment block
+// that precedes them and the comma that separates them from the mount before
+// them. They follow the .devcontainer mount and end the mounts list, so
+// dropping them leaves the list valid.
+var gitMounts = regexp.MustCompile(`,(?:\s*//[^\n]*)+\s*"source=\$\{localWorkspaceFolder\}/\.git,[^"]*",\s*"source=\$\{localWorkspaceFolder\}/\.git/config,[^"]*",\s*"source=\$\{localWorkspaceFolder\}/\.git/hooks,[^"]*"`)
+
 // newWorkspace copies the example devcontainer into a fresh git workspace
 // whose path contains a space, adding testRules to the example rules. With
-// writable false it switches the example from a prebuilt image to a slow
-// build; with writable true it drops the read-only .devcontainer mount, so
-// the container can write the daemon's configuration.
+// writable false it is the example with a slow image build; with writable
+// true it is the example with the prebuilt image and without the read-only
+// .devcontainer mount, so the container can write the daemon's
+// configuration.
 func newWorkspace(t *testing.T, writable bool) string {
 	t.Helper()
-	return newWorkspaceWith(t, writable, nil)
+	if writable {
+		return newWorkspaceWith(t, false, withoutReadOnlyMount(t))
+	}
+	return newWorkspaceWith(t, true, nil)
 }
 
-// newWorkspaceWith is newWorkspace whose writable variant, with edit not
-// nil, has its devcontainer.json edited by edit, given the workspace,
-// instead of the read-only .devcontainer mount dropped.
-func newWorkspaceWith(t *testing.T, writable bool, edit func(ws string, cfg []byte) []byte) string {
+// newWorkspaceWith copies the example devcontainer into a fresh git workspace
+// whose path contains a space, adding testRules to the example rules. With
+// slow it switches the example from its prebuilt image to a slow build; with
+// slow false it keeps the prebuilt image, so the workspace is the example as
+// it is. A non-nil edit then changes devcontainer.json, given the workspace.
+func newWorkspaceWith(t *testing.T, slow bool, edit func(ws string, cfg []byte) []byte) string {
 	t.Helper()
 	ws := filepath.Join(shortTemp(t, "hrws"), "my app")
 	if err := os.MkdirAll(filepath.Join(ws, ".devcontainer"), 0o755); err != nil {
@@ -162,22 +182,16 @@ func newWorkspaceWith(t *testing.T, writable bool, edit func(ws string, cfg []by
 		t.Fatal(err)
 	}
 	files := map[string][]byte{"hostrunner-rules.yaml": rules}
-	if writable {
-		if !readOnlyMount.Match(cfg) {
-			t.Fatal("example devcontainer.json no longer contains the read-only .devcontainer mount")
-		}
-		if edit != nil {
-			cfg = edit(ws, cfg)
-		} else if cfg = readOnlyMount.ReplaceAll(cfg, nil); bytes.Contains(cfg, []byte("/.devcontainer,")) {
-			t.Fatal("the variant still mounts .devcontainer")
-		}
-	} else {
+	if slow {
 		const image = `"image": "docker.io/library/alpine:3",`
 		if !bytes.Contains(cfg, []byte(image)) {
 			t.Fatalf("example devcontainer.json no longer contains %s", image)
 		}
 		cfg = bytes.Replace(cfg, []byte(image), []byte(`"build": { "dockerfile": "Dockerfile" },`), 1)
 		files["Dockerfile"] = []byte(slowBuild)
+	}
+	if edit != nil {
+		cfg = edit(ws, cfg)
 	}
 	files["devcontainer.json"] = cfg
 	for name, data := range files {
@@ -186,6 +200,45 @@ func newWorkspaceWith(t *testing.T, writable bool, edit func(ws string, cfg []by
 		}
 	}
 	return ws
+}
+
+// requireReadOnlyMount fails the test unless the example's cfg still
+// contains the read-only .devcontainer mount (see readOnlyMount), which the
+// variants that replace or drop it rely on.
+func requireReadOnlyMount(t *testing.T, cfg []byte) {
+	t.Helper()
+	if !readOnlyMount.Match(cfg) {
+		t.Fatal("example devcontainer.json no longer contains the read-only .devcontainer mount")
+	}
+}
+
+// withoutReadOnlyMount returns the edit of a devcontainer.json that drops the
+// read-only .devcontainer mount (see readOnlyMount), for newWorkspaceWith.
+func withoutReadOnlyMount(t *testing.T) func(ws string, cfg []byte) []byte {
+	return func(_ string, cfg []byte) []byte {
+		t.Helper()
+		requireReadOnlyMount(t, cfg)
+		if cfg = readOnlyMount.ReplaceAll(cfg, nil); bytes.Contains(cfg, []byte("/.devcontainer,")) {
+			t.Fatal("the variant still mounts .devcontainer")
+		}
+		return cfg
+	}
+}
+
+// withoutGitMounts returns the edit of a devcontainer.json that drops the
+// git mounts (see gitMounts), for newWorkspaceWith.
+func withoutGitMounts(t *testing.T) func(ws string, cfg []byte) []byte {
+	return func(_ string, cfg []byte) []byte {
+		t.Helper()
+		if !gitMounts.Match(cfg) {
+			t.Fatal("example devcontainer.json no longer contains the git mounts")
+		}
+		cfg = gitMounts.ReplaceAll(cfg, nil)
+		if bytes.Contains(cfg, []byte("${localWorkspaceFolder}/.git")) {
+			t.Fatal("the variant still mounts .git")
+		}
+		return cfg
+	}
 }
 
 // run executes a command with a timeout and returns its stdout; stderr is
@@ -238,6 +291,22 @@ func (e env) vars() []string {
 	return append(out, e.extra...)
 }
 
+// configFlags returns the devcontainer CLI flags that name the config the
+// test works with: --config and its path, or none for the default config.
+func (e env) configFlags() []string {
+	if e.config == "" {
+		return nil
+	}
+	return []string{"--config", e.config}
+}
+
+// containerPath returns the path in the container of rel inside the
+// workspace. devcontainer's default workspace mount puts the workspace at
+// /workspaces/<its directory name>.
+func (e env) containerPath(rel ...string) string {
+	return path.Join(append([]string{"/workspaces", filepath.Base(e.ws)}, rel...)...)
+}
+
 // allowPoll and allowWait bound the retry of `hostrunner allow` while a
 // daemon that rereads by itself (every 2 s) has not yet recorded its
 // request.
@@ -273,7 +342,7 @@ func (e env) allow(t *testing.T) {
 // its output names `hostrunner allow`.
 func (e env) expectUpRefused(t *testing.T) {
 	t.Helper()
-	args := []string{"up", "--workspace-folder", e.ws, "--docker-path", e.runtime}
+	args := append([]string{"up", "--workspace-folder", e.ws, "--docker-path", e.runtime}, e.configFlags()...)
 	out, err := run(t, e.vars(), "devcontainer", args...)
 	if err == nil {
 		t.Fatalf("devcontainer up succeeded with the rules not allowed: %q", out)
@@ -295,7 +364,8 @@ func (e env) allowAfterRefusedUp(t *testing.T) {
 // up runs `devcontainer up` with extra flags and returns the container ID.
 func (e env) up(t *testing.T, flags ...string) string {
 	t.Helper()
-	args := append([]string{"up", "--workspace-folder", e.ws, "--docker-path", e.runtime}, flags...)
+	args := append([]string{"up", "--workspace-folder", e.ws, "--docker-path", e.runtime}, e.configFlags()...)
+	args = append(args, flags...)
 	out, err := run(t, e.vars(), "devcontainer", args...)
 	if err != nil {
 		t.Fatalf("devcontainer up %v: %v", flags, err)
@@ -328,7 +398,8 @@ const (
 // started before the daemon attached to it.
 func (e env) exec(t *testing.T, args ...string) (string, error) {
 	t.Helper()
-	full := append([]string{"exec", "--workspace-folder", e.ws, "--docker-path", e.runtime}, args...)
+	full := append([]string{"exec", "--workspace-folder", e.ws, "--docker-path", e.runtime}, e.configFlags()...)
+	full = append(full, args...)
 	deadline := time.Now().Add(pendingWait)
 	for {
 		out, err := run(t, e.vars(), "devcontainer", full...)
@@ -349,6 +420,27 @@ func (e env) expectHostrunWorks(t *testing.T) {
 	}
 	if strings.TrimSpace(got) != e.ws {
 		t.Fatalf("hostrun pwd = %q, want %q", strings.TrimSpace(got), e.ws)
+	}
+}
+
+// expectMountRefused checks that `hostrun args…` is refused by the daemon's
+// mount check: exit 126 with a message that contains want, names no host
+// path (the workspace's temp directory), and says how to turn the check off.
+func (e env) expectMountRefused(t *testing.T, want string, args ...string) {
+	t.Helper()
+	_, err := e.exec(t, append([]string{"hostrun"}, args...)...)
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 126 {
+		t.Fatalf("hostrun %v = %v, want exit 126", args, err)
+	}
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("hostrun %v = %v, want a refusal containing %q", args, err, want)
+	}
+	if strings.Contains(err.Error(), filepath.Dir(e.ws)) {
+		t.Fatalf("hostrun %v = %v, want no host path", args, err)
+	}
+	if off := "mount_check: false in the host settings file, HOSTRUNNER_MOUNT_CHECK=false or --no-mount-check"; !strings.Contains(err.Error(), off) {
+		t.Fatalf("hostrun %v = %v, want a refusal saying how to turn the check off", args, err)
 	}
 }
 
@@ -479,7 +571,7 @@ func TestDevcontainerWritableMount(t *testing.T) {
 // daemon's configuration, so the daemon must tell it from the volume's
 // options and refuse every command as for a writable bind mount.
 func TestDevcontainerWritableVolumeMount(t *testing.T) {
-	eachRuntime(t, func(t *testing.T) string { return newWorkspaceWith(t, true, volumeConfig(t)) }, func(t *testing.T, e env) {
+	eachRuntime(t, func(t *testing.T) string { return newWorkspaceWith(t, false, volumeConfig(t)) }, func(t *testing.T, e env) {
 		vol := volumeName(e.ws)
 		// In the storage devcontainer runs the runtime with, the host's:
 		// rootless podman keeps its volumes under XDG_DATA_HOME, and would
@@ -506,6 +598,7 @@ func TestDevcontainerWritableVolumeMount(t *testing.T) {
 // /workspaces/<its directory name>.
 func volumeConfig(t *testing.T) func(ws string, cfg []byte) []byte {
 	return func(ws string, cfg []byte) []byte {
+		requireReadOnlyMount(t, cfg)
 		mount := "source=" + volumeName(ws) + ",target=${containerWorkspaceFolder}/.devcontainer,type=volume"
 		cfg = readOnlyMount.ReplaceAllLiteral(cfg, []byte(",\n    "+strconv.Quote(mount)))
 		const mounts = `"mounts": [`
@@ -537,6 +630,47 @@ func TestDevcontainerWritableMountWithTheCheckOff(t *testing.T) {
 		e.extra = []string{"HOSTRUNNER_MOUNT_CHECK=false", "HOSTRUNNER_PROCESS=own"}
 		testWritableMountWithTheCheckOff(t, e)
 	})
+}
+
+// TestDevcontainerGitMounts brings up the example with its git mounts: git
+// runs while they hold, and the daemon refuses it, naming the container path
+// only, once the host replaces .git/config by a rename (as git itself does
+// to write its configuration), which removes the container's read-only mount
+// of it. Commands of rules without mount requirements keep running.
+func TestDevcontainerGitMounts(t *testing.T) {
+	eachRuntime(t, func(t *testing.T) string { return newWorkspaceWith(t, false, nil) }, testGitMounts)
+}
+
+// TestDevcontainerWithoutGitMounts brings up the example without its git
+// mounts: the daemon refuses git, naming the container path only, and keeps
+// running the commands of rules without mount requirements.
+func TestDevcontainerWithoutGitMounts(t *testing.T) {
+	eachRuntime(t, func(t *testing.T) string { return newWorkspaceWith(t, false, withoutGitMounts(t)) }, testWithoutGitMounts)
+}
+
+// TestDevcontainerTwoConfigs brings up two devcontainer configs of one
+// workspace: an everyday one without hostrunner, whose container mounts the
+// workspace read-write and so can write .devcontainer/, and the agent's, the
+// example, whose `hostrunner up` may carry a container selector. Without a
+// selector the agent's daemon follows the everyday container too, so it
+// refuses every command, saying another container's mounts are at fault and
+// naming it; with `--config-file` or with `--devcontainer-id` it follows the
+// agent's container alone and runs them while the everyday container runs.
+func TestDevcontainerTwoConfigs(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		selector []string // flags added to the agent's `hostrunner up`
+		refused  bool     // whether the daemon refuses the agent's commands
+	}{
+		{name: "no selector", refused: true},
+		{name: "config file", selector: []string{"--config-file", agentConfigRel}},
+		{name: "devcontainer id", selector: []string{"--devcontainer-id", "${devcontainerId}"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			eachRuntime(t, func(t *testing.T) string { return newTwoConfigsWorkspace(t, tt.selector...) },
+				func(t *testing.T, e env) { testTwoConfigs(t, e, tt.refused) })
+		})
+	}
 }
 
 // cleanUp removes everything a run left behind for the workspace, whether
@@ -799,28 +933,11 @@ func testWritableMount(t *testing.T, e env) {
 	e.allowAfterRefusedUp(t)
 	container := e.up(t)
 
-	// devcontainer's default workspace mount puts the workspace at
-	// /workspaces/<its directory name>.
-	want := "the container can write " + path.Join("/workspaces", filepath.Base(e.ws), ".devcontainer") + ","
+	want := `the container "` + e.containerName(t, container) + `" can write ` + e.containerPath(".devcontainer") + ","
 	// --ask is refused by the same mount gate, before the daemon looks for an
 	// approval session.
 	for _, args := range [][]string{{"pwd"}, {"--dry-run", "pwd"}, {"--ask", "pwd"}} {
-		_, err := e.exec(t, append([]string{"hostrun"}, args...)...)
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 126 {
-			t.Fatalf("hostrun %v = %v, want exit 126", args, err)
-		}
-		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("hostrun %v = %v, want a refusal containing %q", args, err, want)
-		}
-		// The refusal names container paths only: nothing of the host's
-		// workspace path, which holds the test's temp directory.
-		if strings.Contains(err.Error(), filepath.Dir(e.ws)) {
-			t.Fatalf("hostrun %v = %v, want no host path", args, err)
-		}
-		if off := "mount_check: false in the host settings file, HOSTRUNNER_MOUNT_CHECK=false or --no-mount-check"; !strings.Contains(err.Error(), off) {
-			t.Fatalf("hostrun %v = %v, want a refusal saying how to turn the check off", args, err)
-		}
+		e.expectMountRefused(t, want, args...)
 	}
 	expectServedBy(t, filepath.Join(e.runtimeDirOf(t, container), "hostrunner.sock"), sharedSubcommand)
 }
@@ -846,6 +963,196 @@ func testWritableMountWithTheCheckOff(t *testing.T, e env) {
 	e.up(t)
 	e.expectHostrunWorks(t)
 	expectServedBy(t, socket, sharedSubcommand)
+}
+
+// testGitMounts brings the container up with the example's git mounts and
+// checks that `hostrun git status` runs, then replaces .git/config on the
+// host the way git does, by writing .git/config.lock and renaming it over
+// config: the rename removes the container's read-only mount of the file, so
+// .git/config is writable through the .git mount and the daemon must refuse
+// git from then on, while `hostrun pwd` (a rule without requirements) works.
+func testGitMounts(t *testing.T, e env) {
+	t.Cleanup(func() { e.cleanUp(t) })
+	e.allowAfterRefusedUp(t)
+	e.up(t)
+
+	if _, err := e.exec(t, "hostrun", "git", "status"); err != nil {
+		t.Fatalf("hostrun git status with the git mounts: %v", err)
+	}
+
+	config := filepath.Join(e.ws, ".git", "config")
+	data, err := os.ReadFile(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config+".lock", data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(config+".lock", config); err != nil {
+		t.Fatal(err)
+	}
+
+	e.expectMountRefused(t, e.containerPath(".git", "config"), "git", "status")
+	e.expectHostrunWorks(t)
+}
+
+// testWithoutGitMounts brings the container up without the git mounts and
+// checks that the daemon refuses `hostrun git status` because .git is not a
+// mount point of its own, while `hostrun pwd` (a rule without requirements)
+// works.
+func testWithoutGitMounts(t *testing.T, e env) {
+	t.Cleanup(func() { e.cleanUp(t) })
+	e.allowAfterRefusedUp(t)
+	container := e.up(t)
+
+	want := `the container "` + e.containerName(t, container) + `" does not have ` + e.containerPath(".git") + " as a mount point of its own"
+	e.expectMountRefused(t, want, "git", "status")
+	e.expectHostrunWorks(t)
+}
+
+const (
+	// everydayConfig is the everyday devcontainer config of the two-config
+	// scenarios: no hostrunner, and the default workspace mount, which is
+	// read-write, so its container can write .devcontainer/.
+	everydayConfig = `{
+  "name": "everyday",
+  "image": "docker.io/library/alpine:3"
+}
+`
+	// agentConfigRel is the agent config's path in the workspace, as the
+	// README's two-config example gives it to --config-file.
+	agentConfigRel = ".devcontainer/agent/devcontainer.json"
+	// lastUpArgs is the last argument of the example's initializeCommand,
+	// after which a selector flag can follow.
+	lastUpArgs = `"--container-workspace", "${containerWorkspaceFolder}"`
+)
+
+// withSelectorFlags returns cfg, the example's devcontainer.json, with flags
+// added to the arguments of its `hostrunner up`; cfg as it is for no flags.
+func withSelectorFlags(t *testing.T, cfg []byte, flags []string) []byte {
+	t.Helper()
+	if !bytes.Contains(cfg, []byte(lastUpArgs)) {
+		t.Fatalf("example devcontainer.json no longer contains %s", lastUpArgs)
+	}
+	if len(flags) == 0 {
+		return cfg
+	}
+	quoted := make([]string, len(flags))
+	for i, flag := range flags {
+		quoted[i] = strconv.Quote(flag)
+	}
+	return bytes.Replace(cfg, []byte(lastUpArgs), []byte(lastUpArgs+",\n    "+strings.Join(quoted, ", ")), 1)
+}
+
+// newTwoConfigsWorkspace makes the workspace of the two-config scenarios,
+// from newWorkspaceWith's: .devcontainer/devcontainer.json is the everyday
+// config (see everydayConfig), the example's rules stay in .devcontainer/,
+// and agentConfigRel is the example's config with the selector flags added
+// to its `hostrunner up`.
+func newTwoConfigsWorkspace(t *testing.T, selector ...string) string {
+	t.Helper()
+	var agent []byte
+	ws := newWorkspaceWith(t, false, func(_ string, cfg []byte) []byte {
+		agent = withSelectorFlags(t, cfg, selector)
+		return []byte(everydayConfig)
+	})
+	file := filepath.Join(ws, agentConfigRel)
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, agent, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return ws
+}
+
+// containerName returns the runtime's name of the container, without the
+// leading slash docker reports.
+func (e env) containerName(t *testing.T, container string) string {
+	t.Helper()
+	out, err := run(t, os.Environ(), e.runtime, "inspect", "-f", "{{.Name}}", container)
+	name := strings.TrimPrefix(strings.TrimSpace(out), "/")
+	if err != nil || name == "" {
+		t.Fatalf("find the name of %s: %v %s", container, err, out)
+	}
+	return name
+}
+
+// expectRunning fails the test unless the runtime reports the container as
+// running.
+func (e env) expectRunning(t *testing.T, container string) {
+	t.Helper()
+	out, err := run(t, os.Environ(), e.runtime, "inspect", "-f", "{{.State.Running}}", container)
+	if err != nil || strings.TrimSpace(out) != "true" {
+		t.Fatalf("container %s is not running: %v %q", container, err, out)
+	}
+}
+
+// selectorPoll is the poll interval of the agent's daemon in the selector
+// cases, given as HOSTRUNNER_POLL_INTERVAL, which up, allow and restart
+// all read: poll_interval is in the allow, and restart does not take it
+// from the running daemon, so an up flag would leave the restarted daemon
+// another interval than the one allowed.
+const selectorPoll = 500 * time.Millisecond
+
+// settle is how long a daemon that does not pick a container is given to
+// notice it: a dozen of its polls (see selectorPoll).
+const settle = 12 * selectorPoll
+
+// testTwoConfigs brings up the agent's container with its `hostrunner up`
+// (see newTwoConfigsWorkspace) and then the everyday container, which starts
+// after the daemon's arm and so, unless the selector excludes it, joins the
+// armed containers. With refused the daemon follows the everyday container:
+// it logs it, and hostrun is refused by the mount check (exit 126) with the
+// everyday container worded as another container, by its name, which also
+// shows that the daemon sees the client's process in the host's PID
+// namespace. Without refused the selector keeps the daemon to the agent's
+// container: once the daemon, polling every selectorPoll, has had settle to
+// notice the everyday container, which is still running, its log never names
+// it and hostrun runs in the host workspace; so it stays after `hostrunner
+// restart`, whose new daemon keeps the selector of the old one.
+func testTwoConfigs(t *testing.T, e env, refused bool) {
+	t.Cleanup(func() { e.cleanUp(t) })
+	everyday := e
+	everyday.config = filepath.Join(e.ws, ".devcontainer", "devcontainer.json")
+	if !refused {
+		e.extra = append(e.extra, "HOSTRUNNER_POLL_INTERVAL="+selectorPoll.String())
+	}
+
+	e.config = filepath.Join(e.ws, agentConfigRel)
+	e.allowAfterRefusedUp(t)
+	runtimeDir := e.runtimeDirOf(t, e.up(t))
+	everydayContainer := everyday.up(t)
+	name := e.containerName(t, everydayContainer)
+
+	if refused {
+		eventually(t, pendingWait, func() bool { return strings.Contains(daemonLog(t, runtimeDir), name) },
+			func() string {
+				return fmt.Sprintf("the daemon log does not name the everyday container %q:\n%s", name, daemonLog(t, runtimeDir))
+			})
+		e.expectMountRefused(t, `another container ("`+name+`")`, "pwd")
+	} else {
+		time.Sleep(settle)
+		e.expectHostrunWorks(t)
+		if log := daemonLog(t, runtimeDir); strings.Contains(log, name) {
+			t.Fatalf("the daemon log names the everyday container %q:\n%s", name, log)
+		}
+		before := daemonStarts(t, runtimeDir)
+		// By its path: exec resolves a bare name with the test's own PATH,
+		// not e.vars()'s, and would find an installed hostrunner.
+		if _, err := run(t, e.vars(), filepath.Join(e.bin, "hostrunner"), "restart", "--dir", runtimeDir); err != nil {
+			t.Fatalf("hostrunner restart: %v", err)
+		}
+		if n := daemonStarts(t, runtimeDir); n != before+1 {
+			t.Fatalf("%d daemon starts, want %d (restarted)", n, before+1)
+		}
+		time.Sleep(settle)
+		e.expectHostrunWorks(t)
+		if log := daemonLog(t, runtimeDir); strings.Contains(log, name) {
+			t.Fatalf("after the restart, the daemon log names the everyday container %q:\n%s", name, log)
+		}
+	}
+	e.expectRunning(t, everydayContainer)
 }
 
 // stopAndExpectDaemonExit stops the container and waits for the daemon

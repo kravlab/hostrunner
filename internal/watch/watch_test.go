@@ -15,6 +15,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/kravlab/hostrunner/internal/procgroup"
+	"github.com/kravlab/hostrunner/internal/procgroup/procgrouptest"
+	"github.com/kravlab/hostrunner/internal/selector"
 	"github.com/kravlab/hostrunner/internal/watch"
 	"github.com/kravlab/hostrunner/internal/watch/watchtest"
 )
@@ -22,10 +25,21 @@ import (
 // hangingRuntime never answers until its context ends.
 type hangingRuntime struct{}
 
-func (hangingRuntime) Containers(ctx context.Context, _ string) ([]watch.Container, error) {
+func (hangingRuntime) Containers(ctx context.Context, _ selector.LabelFilter) ([]watch.Container, error) {
 	<-ctx.Done()
 	return nil, ctx.Err()
 }
+
+func (hangingRuntime) MountTable(ctx context.Context, _ int) ([]watch.MountPoint, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (hangingRuntime) ProcessExists(int) bool { return false }
+
+// appFilter is the label filter of the containers of the workspace
+// /home/u/app.
+var appFilter = selector.LabelFilter{Name: selector.LocalFolderLabel, Value: "/home/u/app"}
 
 var testConfig = watch.Config{
 	Workspace:      "/home/u/app",
@@ -562,11 +576,18 @@ const (
 	dataVolume = `echo '{"CreatedAt":"2026-10-09T10:00:00Z","Driver":"local","Labels":null,"Mountpoint":"/var/lib/example/volumes/data/_data","Name":"data","Options":{"device":"/home/u/data","o":"bind","type":"none"},"Scope":"local"}'`
 )
 
+// inspectFormat is the format the watch.CLI runtime inspects containers
+// with: one JSON object per container.
+const inspectFormat = `{"Id":{{json .ID}},"Name":{{json .Name}},"Running":{{json .State.Running}},"Pid":{{json .State.Pid}},` +
+	`"StartedAt":{{json .State.StartedAt}},"Labels":{{json .Config.Labels}},"Mounts":{{json .Mounts}}}`
+
 // fakeCLI writes an executable that answers a container listing for
-// workspace with containers a (running, with mountsOfA) and b (stopped, its
-// start time with an offset as podman prints it, without mounts), and their
-// inspection in the format the watch.CLI runtime asks for. With bErr set,
-// inspecting b fails with that message instead, as when it is gone by then.
+// workspace with containers a (running, with mountsOfA, named as docker
+// names it, with labels whose values hold a space and a '=') and b
+// (stopped, its start time with an offset as podman prints it, without
+// mounts, named as podman names it), and their inspection in
+// inspectFormat. With bErr set, inspecting b fails with that message
+// instead, as when it is gone by then.
 func fakeCLI(t *testing.T, workspace, bErr string) string {
 	t.Helper()
 	return fakeCLIMounts(t, workspace, bErr, mountsOfA, noMounts)
@@ -583,7 +604,8 @@ func fakeCLIMounts(t *testing.T, workspace, bErr, mountsA, mountsB string) strin
 func fakeCLIVolumes(t *testing.T, workspace, bErr, mountsA, mountsB, volume string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "fakert")
-	inspectB := `echo 'b false "2026-10-09T12:00:05.5+02:00" ` + mountsB + `'`
+	inspectB := `printf '%s\n' '{"Id":"b","Name":"app-b","Running":false,"Pid":0,"StartedAt":"2026-10-09T12:00:05.5+02:00",` +
+		`"Labels":{"devcontainer.local_folder":"` + workspace + `"},"Mounts":` + mountsB + `}'`
 	if bErr != "" {
 		inspectB = `echo '` + bErr + `' >&2; status=1`
 	}
@@ -593,8 +615,9 @@ case "$*" in
 "ps -aq --filter label=devcontainer.local_folder=` + workspace + `")
 	echo a; echo b ;;
 "ps -aq --filter label=devcontainer.local_folder="*) ;;
-"inspect --type container --format {{.Id}} {{.State.Running}} {{json .State.StartedAt}} {{json .Mounts}} a b")
-	echo 'a true "2026-10-09T10:00:00.123456789Z" ` + mountsA + `'
+'inspect --type container --format ` + inspectFormat + ` a b')
+	printf '%s\n' '{"Id":"a","Name":"/app-a","Running":true,"Pid":4242,"StartedAt":"2026-10-09T10:00:00.123456789Z",` +
+		`"Labels":{"devcontainer.local_folder":"` + workspace + `","note":"two words","expr":"x=y"},"Mounts":` + mountsA + `}'
 	` + inspectB + ` ;;
 "volume inspect --format {{json .}} data")
 	` + volume + ` ;;
@@ -610,7 +633,7 @@ exit $status
 
 func TestCLIRuntimeListsWorkspaceContainersInEveryState(t *testing.T) {
 	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "")}
-	got, err := rt.Containers(context.Background(), "/home/u/app")
+	got, err := rt.Containers(context.Background(), appFilter)
 	want := []watch.Container{
 		{ID: "a", Running: true, StartedAt: time.Date(2026, 10, 9, 10, 0, 0, 123456789, time.UTC)},
 		{ID: "b", Running: false, StartedAt: time.Date(2026, 10, 9, 10, 0, 5, 500000000, time.UTC)},
@@ -620,9 +643,99 @@ func TestCLIRuntimeListsWorkspaceContainersInEveryState(t *testing.T) {
 	}
 }
 
+// The listing takes the container selector's filter as its one label
+// filter, one with any value as well as one with a value.
+func TestCLIRuntimeListsWithTheOneLabelFilterGiven(t *testing.T) {
+	for _, filter := range []selector.LabelFilter{
+		{Name: selector.LocalFolderLabel, Value: "/home/u/my app"},
+		{Name: selector.ConfigFileLabel, AnyValue: true},
+	} {
+		t.Run(filter.String(), func(t *testing.T) {
+			dir := t.TempDir()
+			path, argsFile := filepath.Join(dir, "fakert"), filepath.Join(dir, "args")
+			script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + argsFile + "'\n"
+			if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := (watch.CLI{Binary: path}).Containers(context.Background(), filter); err != nil || len(got) != 0 {
+				t.Fatalf("got %v, %v; want none, nil", got, err)
+			}
+			recorded, err := os.ReadFile(argsFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := strings.Split(strings.TrimSuffix(string(recorded), "\n"), "\n")
+			want := []string{"ps", "-aq", "--filter", "label=" + filter.String()}
+			if !slices.Equal(got, want) {
+				t.Fatalf("listed with %q; want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestCLIRuntimeReportsTheInitProcessOfEachContainer(t *testing.T) {
+	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "")}
+	got, err := rt.Containers(context.Background(), appFilter)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("got %v, %v; want two containers, nil", got, err)
+	}
+	if got[0].Pid != 4242 || got[1].Pid != 0 {
+		t.Fatalf("got pids %d (running a), %d (stopped b); want 4242, 0", got[0].Pid, got[1].Pid)
+	}
+}
+
+// Labels hold any string, spaces and '=' included.
+func TestCLIRuntimeReportsLabels(t *testing.T) {
+	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "")}
+	got, err := rt.Containers(context.Background(), appFilter)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("got %v, %v; want two containers, nil", got, err)
+	}
+	wantA := map[string]string{"devcontainer.local_folder": "/home/u/app", "note": "two words", "expr": "x=y"}
+	if !maps.Equal(got[0].Labels, wantA) {
+		t.Fatalf("a: got labels %v; want %v", got[0].Labels, wantA)
+	}
+	wantB := map[string]string{"devcontainer.local_folder": "/home/u/app"}
+	if !maps.Equal(got[1].Labels, wantB) {
+		t.Fatalf("b: got labels %v; want %v", got[1].Labels, wantB)
+	}
+}
+
+// Docker reports a name as /app-a and podman as app-b; both are reported
+// without the slash.
+func TestCLIRuntimeReportsNames(t *testing.T) {
+	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "")}
+	got, err := rt.Containers(context.Background(), appFilter)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("got %v, %v; want two containers, nil", got, err)
+	}
+	if got[0].Name != "app-a" || got[1].Name != "app-b" {
+		t.Fatalf("got names %q (docker's /app-a), %q (podman's app-b); want app-a, app-b", got[0].Name, got[1].Name)
+	}
+}
+
+// A container without labels, which the runtime reports as null, is
+// reported with none.
+func TestCLIRuntimeReportsAContainerWithoutLabels(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fakert")
+	script := `#!/bin/sh
+case "$1" in
+ps) echo a ;;
+inspect) echo '{"Id":"a","Name":"/app-a","Running":true,"Pid":4242,"StartedAt":"2026-10-09T10:00:00Z","Labels":null,"Mounts":null}' ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err := (watch.CLI{Binary: path}).Containers(context.Background(), selector.LabelFilter{Name: selector.ConfigFileLabel, AnyValue: true})
+	if err != nil || len(got) != 1 || got[0].ID != "a" || len(got[0].Labels) != 0 {
+		t.Fatalf("got %+v, %v; want a without labels, nil", got, err)
+	}
+}
+
 func TestCLIRuntimeReportsMounts(t *testing.T) {
 	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "")}
-	got, err := rt.Containers(context.Background(), "/home/u/app")
+	got, err := rt.Containers(context.Background(), appFilter)
 	if err != nil || len(got) != 2 {
 		t.Fatalf("got %v, %v; want two containers, nil", got, err)
 	}
@@ -642,8 +755,8 @@ func TestCLIRuntimeReportsMounts(t *testing.T) {
 }
 
 func TestCLIRuntimeReportsUnparsableMountsPerContainer(t *testing.T) {
-	rt := watch.CLI{Binary: fakeCLIMounts(t, "/home/u/app", "", mountsOfA, "{not json")}
-	got, err := rt.Containers(context.Background(), "/home/u/app")
+	rt := watch.CLI{Binary: fakeCLIMounts(t, "/home/u/app", "", mountsOfA, `"not a list"`)}
+	got, err := rt.Containers(context.Background(), appFilter)
 	if err != nil || len(got) != 2 {
 		t.Fatalf("got %v, %v; want two containers, nil", got, err)
 	}
@@ -664,21 +777,37 @@ func TestCLIRuntimeReportsMissingMountsField(t *testing.T) {
 	script := `#!/bin/sh
 case "$1" in
 ps) echo a ;;
-inspect) echo 'a true "2026-10-09T10:00:00Z"' ;;
+inspect) echo '{"Id":"a","Name":"/app-a","Running":true,"Pid":4242,"StartedAt":"2026-10-09T10:00:00Z","Labels":null}' ;;
 esac
 `
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	got, err := (watch.CLI{Binary: path}).Containers(context.Background(), "/home/u/app")
+	got, err := (watch.CLI{Binary: path}).Containers(context.Background(), appFilter)
 	if err != nil || len(got) != 1 || got[0].MountsErr == nil || !got[0].Running {
 		t.Fatalf("got %+v, %v; want container a with a MountsErr, nil", got, err)
 	}
 }
 
+func TestCLIRuntimeReportsUnparsablePidAsInspectionError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fakert")
+	script := `#!/bin/sh
+case "$1" in
+ps) echo a ;;
+inspect) echo '{"Id":"a","Name":"/app-a","Running":true,"Pid":"not-a-pid","StartedAt":"2026-10-09T10:00:00Z","Labels":null,"Mounts":null}' ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := (watch.CLI{Binary: path}).Containers(context.Background(), appFilter); err == nil {
+		t.Fatalf("got %v, nil; want an error for the unparsable pid", got)
+	}
+}
+
 func TestCLIRuntimeSkipsInspectionWithoutContainers(t *testing.T) {
 	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "")}
-	got, err := rt.Containers(context.Background(), "/home/u/other")
+	got, err := rt.Containers(context.Background(), selector.LabelFilter{Name: selector.LocalFolderLabel, Value: "/home/u/other"})
 	if err != nil || len(got) != 0 {
 		t.Fatalf("other workspace: got %v, %v; want none, nil", got, err)
 	}
@@ -686,7 +815,7 @@ func TestCLIRuntimeSkipsInspectionWithoutContainers(t *testing.T) {
 
 func TestCLIRuntimeTreatsContainerGoneBeforeInspectionAsAbsent(t *testing.T) {
 	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "Error: No such container: b")}
-	got, err := rt.Containers(context.Background(), "/home/u/app")
+	got, err := rt.Containers(context.Background(), appFilter)
 	onlyA := len(got) == 1 && got[0].ID == "a"
 	if err != nil || !onlyA {
 		t.Fatalf("got %v, %v; want only a, nil", got, err)
@@ -695,7 +824,7 @@ func TestCLIRuntimeTreatsContainerGoneBeforeInspectionAsAbsent(t *testing.T) {
 
 func TestCLIRuntimeReportsOtherInspectionFailure(t *testing.T) {
 	rt := watch.CLI{Binary: fakeCLI(t, "/home/u/app", "Error: open /var/lib/containers/x: no such file or directory")}
-	if got, err := rt.Containers(context.Background(), "/home/u/app"); err == nil {
+	if got, err := rt.Containers(context.Background(), appFilter); err == nil {
 		t.Fatalf("got %v, nil; want the runtime's error", got)
 	}
 }
@@ -710,7 +839,7 @@ func TestCLIRuntimeReportsAVolumeItCannotInspect(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			rt := watch.CLI{Binary: fakeCLIVolumes(t, "/home/u/app", "", mountsOfA, noMounts, tt.volume)}
-			got, err := rt.Containers(context.Background(), "/home/u/app")
+			got, err := rt.Containers(context.Background(), appFilter)
 			if err != nil || len(got) != 2 || got[0].MountsErr != nil || len(got[0].Mounts) != 4 {
 				t.Fatalf("got %+v, %v; want a with its four mounts, nil", got, err)
 			}
@@ -730,7 +859,7 @@ func TestCLIRuntimeReportsAVolumeItCannotInspect(t *testing.T) {
 func TestCLIRuntimeReportsAVolumeMountWithoutAName(t *testing.T) {
 	mounts := `[{"Type":"volume","Source":"/var/lib/example/volumes/x/_data","Destination":"/x","RW":true}]`
 	rt := watch.CLI{Binary: fakeCLIVolumes(t, "/home/u/app", "", mounts, noMounts, `echo unexpected >&2; exit 2`)}
-	got, err := rt.Containers(context.Background(), "/home/u/app")
+	got, err := rt.Containers(context.Background(), appFilter)
 	if err != nil || len(got) != 2 || len(got[0].Mounts) != 1 {
 		t.Fatalf("got %+v, %v; want a with its mount, nil", got, err)
 	}
@@ -759,8 +888,61 @@ func TestCLIRuntimeReportsFailingBinary(t *testing.T) {
 	if err := os.WriteFile(path, []byte("#!/bin/sh\necho 'daemon down' >&2\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := (watch.CLI{Binary: path}).Containers(context.Background(), "/home/u/app"); err == nil {
+	if _, err := (watch.CLI{Binary: path}).Containers(context.Background(), appFilter); err == nil {
 		t.Fatal("expected an error from a failing runtime binary")
+	}
+}
+
+// containersResult is what CLI.Containers returned.
+type containersResult struct {
+	containers []watch.Container
+	err        error
+}
+
+// queryContainers asks the runtime binary for the containers of a workspace
+// in the background, and returns the channel its result arrives on.
+func queryContainers(ctx context.Context, binary string) <-chan containersResult {
+	result := make(chan containersResult, 1)
+	go func() {
+		containers, err := (watch.CLI{Binary: binary}).Containers(ctx, appFilter)
+		result <- containersResult{containers, err}
+	}()
+	return result
+}
+
+func TestCLIRuntimeCancelledQueryEndsWithinWaitDelayAndKillsTheRuntimesChildren(t *testing.T) {
+	binary, pidFile := procgrouptest.LeakyCommand(t, nil, "wait")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := queryContainers(ctx, binary)
+	child := procgrouptest.WaitPID(t, pidFile)
+
+	cancel()
+	select {
+	case got := <-result:
+		if got.err == nil {
+			t.Fatalf("got %v, nil; want an error from a cancelled query", got.containers)
+		}
+	case <-time.After(procgroup.WaitDelay + procgrouptest.Margin):
+		t.Fatal("the cancelled query did not return")
+	}
+	if !procgrouptest.Gone(child) {
+		t.Fatalf("the runtime's child %d still runs", child)
+	}
+}
+
+// A runtime that answers and exits, but whose child keeps its output open,
+// fails the query: the answer may be cut short, so it is never taken.
+func TestCLIRuntimeQueryOfARuntimeThatExitsLeavingItsOutputOpenFails(t *testing.T) {
+	binary, _ := procgrouptest.LeakyCommand(t, []string{"a"}, "exit 0")
+	result := queryContainers(context.Background(), binary)
+	select {
+	case got := <-result:
+		if got.err == nil || got.containers != nil {
+			t.Fatalf("got %v, %v; want no containers and an error from a runtime whose output the bound closed", got.containers, got.err)
+		}
+	case <-time.After(procgroup.WaitDelay + procgrouptest.Margin):
+		t.Fatal("the query did not return while the runtime's child held its output open")
 	}
 }
 
@@ -874,8 +1056,8 @@ func TestAttachedGetsTheArmedContainerWithItsMounts(t *testing.T) {
 	_, done := startWatcherWith(context.Background(), cfg, nil, rt)
 	time.Sleep(testConfig.PollInterval)
 	want := []watch.Mount{{Source: "/home/u/app", Destination: "/workspace"}, {Destination: "/tmp", ReadOnly: true}}
-	rt.Start("c")
 	rt.SetMounts("c", want...)
+	rt.Start("c")
 	eventually(t, func() bool { return rec.count() > 0 }, "Attached was not called")
 	got := rec.snapshot()[0]
 	if len(got) != 1 || got[0].ID != "c" || !got[0].Running || !slices.Equal(got[0].Mounts, want) {
@@ -928,15 +1110,15 @@ func TestAttachedIsCalledAgainAfterRearmAndNewContainer(t *testing.T) {
 	cfg := testConfig
 	cfg.Attached = rec.attached
 	w, done := startWatcherWith(context.Background(), cfg, nil, rt)
-	rt.Start("old")
 	rt.SetMounts("old", watch.Mount{Destination: "/old"})
+	rt.Start("old")
 	eventually(t, func() bool { return rec.count() == 1 }, "Attached was not called for the first container")
 
 	// A rebuild: the old container stops, `up` arms, a new one starts.
 	rt.Stop("old")
 	w.Arm()
-	rt.Start("new")
 	rt.SetMounts("new", watch.Mount{Destination: "/new"})
+	rt.Start("new")
 	eventually(t, func() bool { return rec.count() == 2 }, "Attached was not called again for the new container")
 	got := rec.snapshot()[1]
 	if len(got) != 1 || got[0].ID != "new" || !slices.Equal(got[0].Mounts, []watch.Mount{{Destination: "/new"}}) {
@@ -1032,6 +1214,250 @@ func TestAttachedIsCalledAgainWhenANewContainerJoinsTheArm(t *testing.T) {
 	expectResult(t, done, nil)
 }
 
+// The devcontainer configs of the tests' workspace /home/u/app, as the
+// devcontainer tooling's devcontainer.config_file label names them.
+const (
+	appConfig   = "/home/u/app/.devcontainer/devcontainer.json"
+	otherConfig = "/home/u/app/.devcontainer/other/devcontainer.json"
+)
+
+// configLabels returns the labels the devcontainer tooling puts on a
+// container of the config file config in the workspace folder.
+func configLabels(folder, config string) map[string]string {
+	return map[string]string{"devcontainer.local_folder": folder, "devcontainer.config_file": config}
+}
+
+// newSelector returns the container selector of a daemon of workspace
+// with the given settings, failing the test if they pick nothing.
+func newSelector(t *testing.T, workspace string, idLabels []string, configFile, devcontainerID string) *selector.Selector {
+	t.Helper()
+	s, err := selector.New(workspace, idLabels, configFile, devcontainerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// lastArmed reports whether the last Attached call rec recorded got the
+// containers of IDs want, in that order.
+func lastArmed(rec *attachRecorder, want ...string) bool {
+	calls := rec.snapshot()
+	return len(calls) > 0 && slices.Equal(ids(calls[len(calls)-1]), want)
+}
+
+// With two configs of one workspace and config_file set, the watcher arms
+// and follows its own config's container only: the other config's
+// container, started after the arm, is not attached to, does not join
+// when it starts again, its stop does not count, and its running does
+// not keep the watch alive once the own container stops.
+func TestSelectorFollowsOnlyItsConfigsContainer(t *testing.T) {
+	rt := &watchtest.Runtime{}
+	rt.SetLabels("own", configLabels("/home/u/app", appConfig))
+	rt.SetLabels("other", configLabels("/home/u/app", otherConfig))
+	rec := &attachRecorder{}
+	cfg := testConfig
+	cfg.Selector = newSelector(t, "/home/u/app", nil, appConfig, "")
+	cfg.Attached = rec.attached
+	w, done := startWatcherWith(context.Background(), cfg, nil, rt)
+	rt.Start("other")
+	rt.Start("own")
+	eventually(t, func() bool { return rec.count() == 1 }, "Attached was not called")
+	if got := ids(rec.snapshot()[0]); !slices.Equal(got, []string{"own"}) {
+		t.Fatalf("attached to %v; want own only", got)
+	}
+	if got := ids(expectLive(t, w)); !slices.Equal(got, []string{"own"}) {
+		t.Fatalf("Live got %v; want own only", got)
+	}
+
+	rt.Stop("other")
+	expectNotStopped(t, w, 2*testConfig.Grace, "after the other config's container stopped")
+	rt.Start("other")
+	time.Sleep(5 * testConfig.PollInterval)
+	if n := rec.count(); n != 1 {
+		t.Fatalf("Attached called %d times; want once: the other config's container does not join", n)
+	}
+
+	rt.Stop("own")
+	expectResult(t, done, nil)
+}
+
+// Without a selector the watcher picks the workspace's containers by
+// their devcontainer.local_folder label alone, as before the container
+// selector: both configs' containers are armed, and either one running
+// keeps the watch.
+func TestWithoutSelectorEveryConfigsContainerIsArmed(t *testing.T) {
+	rt := &watchtest.Runtime{}
+	rt.SetLabels("own", configLabels("/home/u/app", appConfig))
+	rt.SetLabels("other", configLabels("/home/u/app", otherConfig))
+	rec := &attachRecorder{}
+	cfg := testConfig
+	cfg.Attached = rec.attached
+	_, done := startWatcherWith(context.Background(), cfg, nil, rt)
+	time.Sleep(cfg.PollInterval / 2)
+	rt.Start("own")
+	rt.Start("other")
+	eventually(t, func() bool { return lastArmed(rec, "own", "other") }, "own and other were not both armed")
+	rt.Stop("own")
+	expectRunning(t, done, 2*testConfig.Grace, "while the other config's armed container runs")
+	rt.Stop("other")
+	expectResult(t, done, nil)
+}
+
+// An id_label replaces the default devcontainer.local_folder label: a
+// container that carries the id labels but no local folder label is
+// selected and attached to, one with another value of an id label is not.
+// The fake runtime lists only the containers of the filter it is asked
+// with, so this holds only if the runtimes are asked with the selector's.
+func TestIDLabelReplacesTheLocalFolderLabel(t *testing.T) {
+	rt := &watchtest.Runtime{}
+	rt.SetLabels("own", map[string]string{"com.example.project": "app", "com.example.config": "main"})
+	rt.SetLabels("other", map[string]string{"com.example.project": "app", "com.example.config": "other"})
+	rec := &attachRecorder{}
+	cfg := testConfig
+	cfg.Selector = newSelector(t, "/home/u/app", []string{"com.example.project=app", "com.example.config=main"}, "", "")
+	cfg.Attached = rec.attached
+	_, done := startWatcherWith(context.Background(), cfg, nil, rt)
+	rt.Start("other")
+	rt.Start("own")
+	eventually(t, func() bool { return rec.count() > 0 }, "Attached was not called for the container with the id labels")
+	if got := ids(rec.snapshot()[0]); !slices.Equal(got, []string{"own"}) {
+		t.Fatalf("attached to %v; want own only", got)
+	}
+	rt.Stop("own")
+	expectResult(t, done, nil)
+}
+
+// A container the selector picks that starts after the attach, as one a
+// Compose devcontainer recreated, joins the armed containers; one of the
+// other config started then does not.
+func TestOnlyASelectedContainerJoinsTheArm(t *testing.T) {
+	rt := &watchtest.Runtime{}
+	rt.SetLabels("first", configLabels("/home/u/app", appConfig))
+	rt.SetLabels("recreated", configLabels("/home/u/app", appConfig))
+	rt.SetLabels("other", configLabels("/home/u/app", otherConfig))
+	rec := &attachRecorder{}
+	cfg := testConfig
+	cfg.Selector = newSelector(t, "/home/u/app", nil, appConfig, "")
+	cfg.Attached = rec.attached
+	_, done := startWatcherWith(context.Background(), cfg, nil, rt)
+	rt.Start("first")
+	eventually(t, func() bool { return rec.count() == 1 }, "Attached was not called for the first container")
+
+	rt.Start("other")
+	time.Sleep(5 * testConfig.PollInterval)
+	if n := rec.count(); n != 1 {
+		t.Fatalf("Attached called %d times; want once: the other config's container does not join", n)
+	}
+	rt.Start("recreated")
+	eventually(t, func() bool { return rec.count() == 2 }, "Attached was not called again for the recreated container")
+	if got := ids(rec.snapshot()[1]); !slices.Equal(got, []string{"first", "recreated"}) {
+		t.Fatalf("armed %v; want first and recreated", got)
+	}
+	rt.Stop("first")
+	rt.Stop("recreated")
+	expectResult(t, done, nil)
+}
+
+// The selector applies to the containers of every runtime: of the merged
+// containers of two runtimes, only those it picks are armed, in the order
+// of the runtimes.
+func TestSelectorAppliesToTheContainersOfEveryRuntime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		docker, podman := &watchtest.Runtime{}, &watchtest.Runtime{}
+		docker.SetLabels("docker-own", configLabels("/home/u/app", appConfig))
+		docker.SetLabels("docker-other", configLabels("/home/u/app", otherConfig))
+		podman.SetLabels("podman-other", configLabels("/home/u/app", otherConfig))
+		podman.SetLabels("podman-own", configLabels("/home/u/app", appConfig))
+		rec := &attachRecorder{}
+		cfg := testConfig
+		cfg.Selector = newSelector(t, "/home/u/app", nil, appConfig, "")
+		cfg.Attached = rec.attached
+		_, done := startWatcherWith(context.Background(), cfg, nil, docker, podman)
+		time.Sleep(cfg.PollInterval / 2)
+		docker.Start("docker-own")
+		docker.Start("docker-other")
+		podman.Start("podman-other")
+		podman.Start("podman-own")
+		time.Sleep(cfg.PollInterval)
+		calls := rec.snapshot()
+		if len(calls) != 1 || !slices.Equal(ids(calls[0]), []string{"docker-own", "podman-own"}) {
+			t.Fatalf("got %+v; want one call with docker-own and podman-own", calls)
+		}
+		docker.Stop("docker-own")
+		podman.Stop("podman-own")
+		expectResult(t, done, nil)
+	})
+}
+
+// Known devcontainer ids of the devcontainer tooling: that of a container
+// whose id labels are the local folder /home/u/app alone, and that of one
+// with the local folder /home/u/app and the config file appConfig.
+const (
+	appFolderID       = "0lmrsub9s2fk6f6ccnghbpj90et0ggel5j0q1i5n01q9t7fiimj8"
+	appFolderConfigID = "1nes5920mmbiqp8b5fijl7tu4vaqscdt4a75v9cup3fsoks3nmn7"
+)
+
+// config_file and devcontainer_id add to the default
+// devcontainer.local_folder label: a container of another workspace with
+// the same config file, or with the same devcontainer id, is not selected,
+// so the watcher never attaches and gives up.
+func TestConfigFileAndDevcontainerIDKeepTheLocalFolderLabel(t *testing.T) {
+	tests := []struct {
+		name     string
+		selector func(t *testing.T) *selector.Selector
+		labels   map[string]string // of the other workspace's container
+	}{
+		{
+			name:     "same config file",
+			selector: func(t *testing.T) *selector.Selector { return newSelector(t, "/home/u/app", nil, appConfig, "") },
+			labels:   configLabels("/home/u/other", appConfig),
+		},
+		{
+			name:     "same devcontainer id",
+			selector: func(t *testing.T) *selector.Selector { return newSelector(t, "/home/u/other", nil, "", appFolderID) },
+			labels:   map[string]string{"devcontainer.local_folder": "/home/u/app"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			rt := &watchtest.Runtime{}
+			rt.SetLabels("theirs", tt.labels)
+			rec := &attachRecorder{}
+			cfg := testConfig
+			cfg.Selector = tt.selector(t)
+			cfg.Attached = rec.attached
+			_, done := startWatcherWith(context.Background(), cfg, nil, rt)
+			rt.Start("theirs")
+			expectResult(t, done, watch.ErrNeverStarted)
+			if n := rec.count(); n != 0 {
+				t.Fatalf("Attached called %d times; want none", n)
+			}
+		})
+	}
+}
+
+// devcontainer_id picks the container whose id labels hash to it: of two
+// configs of the workspace, the one of the config the id was computed for.
+func TestDevcontainerIDPicksItsConfigsContainer(t *testing.T) {
+	rt := &watchtest.Runtime{}
+	rt.SetLabels("own", configLabels("/home/u/app", appConfig))
+	rt.SetLabels("other", configLabels("/home/u/app", otherConfig))
+	rec := &attachRecorder{}
+	cfg := testConfig
+	cfg.Selector = newSelector(t, "/home/u/app", nil, "", appFolderConfigID)
+	cfg.Attached = rec.attached
+	_, done := startWatcherWith(context.Background(), cfg, nil, rt)
+	rt.Start("other")
+	rt.Start("own")
+	eventually(t, func() bool { return rec.count() > 0 }, "Attached was not called")
+	if got := ids(rec.snapshot()[0]); !slices.Equal(got, []string{"own"}) {
+		t.Fatalf("attached to %v; want own only", got)
+	}
+	rt.Stop("own")
+	expectResult(t, done, nil)
+}
+
 // sharedRuntime reports one container whose Mounts slice is the same on
 // every call, as a runtime that does not copy it would.
 type sharedRuntime struct {
@@ -1039,11 +1465,17 @@ type sharedRuntime struct {
 	c  watch.Container
 }
 
-func (r *sharedRuntime) Containers(context.Context, string) ([]watch.Container, error) {
+func (r *sharedRuntime) Containers(context.Context, selector.LabelFilter) ([]watch.Container, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return []watch.Container{r.c}, nil
 }
+
+func (r *sharedRuntime) MountTable(context.Context, int) ([]watch.MountPoint, error) {
+	return nil, nil
+}
+
+func (r *sharedRuntime) ProcessExists(int) bool { return false }
 
 func (r *sharedRuntime) set(running bool) {
 	r.mu.Lock()
@@ -1057,9 +1489,12 @@ func (r *sharedRuntime) set(running bool) {
 func TestAttachedContainersAreCopiesTheCallbackMayChange(t *testing.T) {
 	want := []watch.Mount{{Source: "/home/u/app", Destination: "/workspace"}, {Destination: "/tmp"},
 		{Type: "volume", Name: "v", Destination: "/v", Volume: &watch.Volume{Driver: "local", Options: map[string]string{"device": "/home/u/v"}}}}
-	rt := &sharedRuntime{c: watch.Container{ID: "c", Mounts: slices.Clone(want)}}
+	wantLive := []watch.MountPoint{{Path: "/workspace"}, {Path: "/tmp", ReadOnly: true}}
+	rt := &sharedRuntime{c: watch.Container{ID: "c", Labels: map[string]string{"devcontainer.local_folder": "/home/u/app"}, Mounts: slices.Clone(want),
+		Live: &watch.LiveMounts{Points: slices.Clone(wantLive)}}}
 	var mu sync.Mutex
 	var seen [][]watch.Mount
+	var seenLive [][]watch.MountPoint
 	cfg := testConfig
 	cfg.Attached = func(_ time.Time, armed []watch.Container) {
 		mu.Lock()
@@ -1069,10 +1504,14 @@ func TestAttachedContainersAreCopiesTheCallbackMayChange(t *testing.T) {
 		v.Options = maps.Clone(v.Options)
 		mounts[2].Volume = &v
 		seen = append(seen, mounts)
+		seenLive = append(seenLive, slices.Clone(armed[0].Live.Points))
+		armed[0].Live.Points[0].Path = "/changed by the callback"
+		armed[0].Live.Points = append(armed[0].Live.Points, watch.MountPoint{Path: "/added by the callback"})
 		armed[0].Mounts[0].Destination = "/changed by the callback"
 		armed[0].Mounts[2].Volume.Options["device"] = "/changed by the callback"
 		armed[0].Mounts[2].Volume.Driver = "changed by the callback"
 		armed[0].Mounts = append(armed[0].Mounts, watch.Mount{Destination: "/added by the callback"})
+		armed[0].Labels["devcontainer.local_folder"] = "/changed by the callback"
 	}
 	count := func() int { mu.Lock(); defer mu.Unlock(); return len(seen) }
 	w, done := startWatcherWith(context.Background(), cfg, nil, rt)
@@ -1090,6 +1529,901 @@ func TestAttachedContainersAreCopiesTheCallbackMayChange(t *testing.T) {
 	if !slices.EqualFunc(got, want, sameMount) {
 		t.Fatalf("second attach got mounts %v; want %v unchanged by the first callback", got, want)
 	}
+	mu.Lock()
+	gotLive := seenLive[1]
+	mu.Unlock()
+	if !slices.Equal(gotLive, wantLive) {
+		t.Fatalf("second attach got live mount points %v; want %v unchanged by the first callback", gotLive, wantLive)
+	}
 	rt.set(false)
 	expectResult(t, done, nil)
+}
+
+// Attached gets the live mount table of each armed container that runs,
+// read through the runtime that reported it; one that does not run gets
+// none, and is checked from its inspection alone.
+func TestAttachedGetsTheLiveTablesOfRunningArmedContainers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt := &watchtest.Runtime{}
+		rec := &attachRecorder{}
+		cfg := testConfig
+		cfg.Attached = rec.attached
+		_, done := startWatcherWith(context.Background(), cfg, nil, rt)
+		time.Sleep(cfg.PollInterval / 2)
+		table := []watch.MountPoint{{Path: "/workspace"}, {Path: "/workspace/.devcontainer", ReadOnly: true}}
+		rt.SetMountTable("running", table...)
+		rt.Start("stopped")
+		rt.Stop("stopped")
+		rt.Start("running") // both start between two polls
+		time.Sleep(cfg.PollInterval)
+		calls := rec.snapshot()
+		if len(calls) != 1 || !slices.Equal(ids(calls[0]), []string{"stopped", "running"}) {
+			t.Fatalf("got %+v; want one call with stopped and running", calls)
+		}
+		if l := calls[0][0].Live; l != nil {
+			t.Fatalf("the stopped container got live mounts %+v; want none", l)
+		}
+		if l := calls[0][1].Live; l == nil || l.Err != nil || !slices.Equal(l.Points, table) {
+			t.Fatalf("the running container got live mounts %+v; want %v", l, table)
+		}
+		rt.Stop("running")
+		expectResult(t, done, nil)
+	})
+}
+
+func TestLiveBeforeTheAttachIsNotAttached(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rt := &watchtest.Runtime{}
+	w, _ := startWatcher(ctx, nil, rt)
+	time.Sleep(3 * testConfig.PollInterval) // polls find no armed container
+	if got, err := w.Live(ctx); !errors.Is(err, watch.ErrNotAttached) {
+		t.Fatalf("Live before the attach got %+v, %v; want %v", got, err, watch.ErrNotAttached)
+	}
+}
+
+// expectLive waits for Live to answer for an attach, and returns its
+// containers.
+func expectLive(t *testing.T, w *watch.Watcher) []watch.Container {
+	t.Helper()
+	var (
+		got []watch.Container
+		err error
+	)
+	eventually(t, func() bool {
+		got, err = w.Live(context.Background())
+		return !errors.Is(err, watch.ErrNotAttached)
+	}, "Live did not attach")
+	if err != nil {
+		t.Fatalf("Live: %v", err)
+	}
+	return got
+}
+
+// livePoints returns the live mount points of the container id among
+// containers, failing if it is not there or its table was not read.
+func livePoints(t *testing.T, containers []watch.Container, id string) []watch.MountPoint {
+	t.Helper()
+	i := slices.IndexFunc(containers, func(c watch.Container) bool { return c.ID == id })
+	if i < 0 {
+		t.Fatalf("got %+v; want container %s", containers, id)
+	}
+	l := containers[i].Live
+	if l == nil || l.Err != nil {
+		t.Fatalf("container %s got live mounts %+v; want a table", id, l)
+	}
+	return l.Points
+}
+
+func TestLiveReadsTheCurrentMountTable(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rt := &watchtest.Runtime{}
+	before := []watch.MountPoint{{Path: "/workspace"}, {Path: "/workspace/.devcontainer", ReadOnly: true}}
+	rt.SetMountTable("c", before...)
+	w, _ := startWatcher(ctx, nil, rt)
+	rt.Start("c")
+	if got := livePoints(t, expectLive(t, w), "c"); !slices.Equal(got, before) {
+		t.Fatalf("first Live got %v; want %v", got, before)
+	}
+
+	after := []watch.MountPoint{{Path: "/workspace"}, {Path: "/workspace/.devcontainer"}} // remounted writable
+	rt.SetMountTable("c", after...)
+	got, err := w.Live(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if points := livePoints(t, got, "c"); !slices.Equal(points, after) {
+		t.Fatalf("second Live got %v; want the changed table %v", points, after)
+	}
+}
+
+func TestLiveAfterARearmIsNotAttachedUntilTheNextAttach(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rt := &watchtest.Runtime{}
+	w, _ := startWatcher(ctx, nil, rt)
+	rt.Start("old")
+	expectLive(t, w)
+
+	rt.Stop("old")
+	expectArmAccepted(t, w)
+	if got, err := w.Live(ctx); !errors.Is(err, watch.ErrNotAttached) {
+		t.Fatalf("Live right after a re-arm got %+v, %v; want %v", got, err, watch.ErrNotAttached)
+	}
+	time.Sleep(3 * testConfig.PollInterval) // polls find no container started since the arm
+	if got, err := w.Live(ctx); !errors.Is(err, watch.ErrNotAttached) {
+		t.Fatalf("Live before the re-arm attached got %+v, %v; want %v", got, err, watch.ErrNotAttached)
+	}
+	rt.Start("new")
+	if got := expectLive(t, w); !slices.Equal(ids(got), []string{"new"}) {
+		t.Fatalf("Live after the re-arm attached got %v; want only the new container", ids(got))
+	}
+}
+
+// countingRuntime is a watchtest.Runtime that counts its Containers calls
+// and its MountTable calls.
+type countingRuntime struct {
+	*watchtest.Runtime
+	calls  atomic.Int32
+	tables atomic.Int32
+}
+
+func (r *countingRuntime) MountTable(ctx context.Context, pid int) ([]watch.MountPoint, error) {
+	r.tables.Add(1)
+	return r.Runtime.MountTable(ctx, pid)
+}
+
+func (r *countingRuntime) Containers(ctx context.Context, filter selector.LabelFilter) ([]watch.Container, error) {
+	r.calls.Add(1)
+	return r.Runtime.Containers(ctx, filter)
+}
+
+// A restart gives the armed container a new process: Live finds the old
+// one gone, inspects again and reads the table of the new one, whose pid
+// the next call reads directly.
+func TestLiveAfterARestartReadsTheNewProcess(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cfg := raceConfig() // the test acts between two polls
+		rt := &countingRuntime{Runtime: &watchtest.Runtime{}}
+		w, _ := startWatcherWith(ctx, cfg, nil, rt)
+		time.Sleep(cfg.PollInterval / 10)
+		rt.Start("c")
+		time.Sleep(cfg.PollInterval) // the poll at 150 ms attaches
+		attached, err := w.Live(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rt.Stop("c") // docker restart
+		rt.Start("c")
+		table := []watch.MountPoint{{Path: "/workspace"}, {Path: "/after-the-restart", ReadOnly: true}}
+		rt.SetMountTable("c", table...)
+		before := rt.calls.Load()
+		got, err := w.Live(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if points := livePoints(t, got, "c"); !slices.Equal(points, table) {
+			t.Fatalf("Live after the restart got %v; want the new process's table %v", points, table)
+		}
+		if got[0].Pid == attached[0].Pid {
+			t.Fatalf("Live after the restart reports pid %d; want the new process's, not the attach's", got[0].Pid)
+		}
+		if n := rt.calls.Load() - before; n != 1 {
+			t.Fatalf("Live after the restart inspected %d times; want once", n)
+		}
+
+		before = rt.calls.Load()
+		again, err := w.Live(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if points := livePoints(t, again, "c"); !slices.Equal(points, table) || again[0].Pid != got[0].Pid {
+			t.Fatalf("the next Live got pid %d, %v; want pid %d, %v", again[0].Pid, points, got[0].Pid, table)
+		}
+		if n := rt.calls.Load() - before; n != 0 {
+			t.Fatalf("the next Live inspected %d times; want none: it reads the new pid", n)
+		}
+	})
+}
+
+// startWithStoppedB runs a watcher whose polls are too far apart to refresh
+// anything while the test runs and whose StoppedInspectionMaxAge is 100 ms,
+// attaches it to the running a and b, stops b and calls Live: b's process is
+// gone, so b is inspected again, found stopped and left out. It then starts b
+// again, which only a later inspection can see.
+func startWithStoppedB(t *testing.T) (context.Context, *watch.Watcher, *countingRuntime) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	cfg := raceConfig()
+	cfg.PollInterval = 10 * time.Second
+	cfg.StoppedInspectionMaxAge = 100 * time.Millisecond
+	rt := &countingRuntime{Runtime: &watchtest.Runtime{}}
+	w, _ := startWatcherWith(ctx, cfg, nil, rt)
+	time.Sleep(cfg.PollInterval / 10)
+	rt.Start("a")
+	rt.Start("b")
+	time.Sleep(cfg.PollInterval) // the poll at 10 s attaches to both
+	rt.Stop("b")
+	got, err := w.Live(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(ids(got), []string{"a"}) {
+		t.Fatalf("Live with b stopped got %v; want only a", ids(got))
+	}
+	rt.Start("b")
+	return ctx, w, rt
+}
+
+// StoppedInspectionMaxAge, not PollInterval, says how old the inspection of
+// a stopped armed container must be for Live to inspect it again: once it
+// has passed, a container that has started since is seen running.
+func TestLiveInspectsAStoppedArmedContainerAgainAfterStoppedInspectionMaxAge(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, w, _ := startWithStoppedB(t)
+
+		time.Sleep(100 * time.Millisecond)
+		got, err := w.Live(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(ids(got), []string{"a", "b"}) {
+			t.Fatalf("Live a StoppedInspectionMaxAge after b's inspection got %v; want a and b", ids(got))
+		}
+		livePoints(t, got, "b")
+	})
+}
+
+// Within StoppedInspectionMaxAge of that inspection, Live leaves the
+// stopped container out without a query.
+func TestLiveLeavesOutAStoppedArmedContainerWithinStoppedInspectionMaxAge(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, w, rt := startWithStoppedB(t)
+
+		time.Sleep(50 * time.Millisecond)
+		before := rt.calls.Load()
+		got, err := w.Live(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(ids(got), []string{"a"}) {
+			t.Fatalf("Live within StoppedInspectionMaxAge of b's inspection got %v; want only a", ids(got))
+		}
+		if n := rt.calls.Load() - before; n != 0 {
+			t.Fatalf("Live within StoppedInspectionMaxAge of b's inspection inspected %d times; want none", n)
+		}
+	})
+}
+
+// A container that does not run cannot write: Live leaves out an armed
+// container that stopped. Live inspects it again only once its last
+// inspection is a poll interval old, and then takes it in again if it runs:
+// until then, it is left out without a query.
+func TestLiveInspectsAStoppedArmedContainerAgainAfterAPollInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cfg := raceConfig()
+		rt := &countingRuntime{Runtime: &watchtest.Runtime{}}
+		w, _ := startWatcherWith(ctx, cfg, nil, rt)
+		time.Sleep(cfg.PollInterval / 10)
+		rt.Start("a")
+		rt.Start("b")
+		time.Sleep(cfg.PollInterval) // the poll at 150 ms attaches to both
+
+		rt.Stop("b")
+		got, err := w.Live(ctx) // at 165 ms: b's process is gone, b is inspected again
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(ids(got), []string{"a"}) {
+			t.Fatalf("Live with b stopped got %v; want only a", ids(got))
+		}
+		livePoints(t, got, "a")
+
+		rt.Start("b")
+		release := holdNextQuery(t, rt.Runtime) // the poll at 300 ms waits: only Live inspects
+		defer release()
+		before := rt.calls.Load()
+		got, err = w.Live(ctx) // b's inspection is 135 ms old
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(ids(got), []string{"a"}) {
+			t.Fatalf("Live within a poll interval of b's inspection got %v; want only a", ids(got))
+		}
+		if n := rt.calls.Load() - before; n != 0 {
+			t.Fatalf("Live within a poll interval of b's inspection inspected %d times; want none", n)
+		}
+
+		time.Sleep(cfg.PollInterval / 10) // b's inspection is 150 ms old
+		before = rt.calls.Load()
+		got, err = w.Live(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(ids(got), []string{"a", "b"}) {
+			t.Fatalf("Live a poll interval after b's inspection got %v; want a and b", ids(got))
+		}
+		livePoints(t, got, "b")
+		if n := rt.calls.Load() - before; n != 1 {
+			t.Fatalf("Live a poll interval after b's inspection inspected %d times; want once", n)
+		}
+	})
+}
+
+// Run's polls keep what Live reads current: an armed container that
+// started again is seen through the poll's inspection, its new process's
+// table read, without Live inspecting it.
+func TestLiveReadsAContainerStartedAgainThroughThePollsInspection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cfg := raceConfig()
+		rt := &countingRuntime{Runtime: &watchtest.Runtime{}}
+		w, _ := startWatcherWith(ctx, cfg, nil, rt)
+		time.Sleep(cfg.PollInterval / 10)
+		rt.Start("a")
+		rt.Start("b")
+		time.Sleep(cfg.PollInterval) // the poll at 150 ms attaches to both
+
+		rt.Stop("b")
+		if got, err := w.Live(ctx); err != nil || !slices.Equal(ids(got), []string{"a"}) {
+			t.Fatalf("Live with b stopped got %v, %v; want only a", ids(got), err)
+		}
+		rt.Start("b")
+		table := []watch.MountPoint{{Path: "/workspace"}, {Path: "/started-again", ReadOnly: true}}
+		rt.SetMountTable("b", table...)
+		time.Sleep(cfg.PollInterval) // the poll at 300 ms sees b running
+
+		before := rt.calls.Load()
+		got, err := w.Live(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if points := livePoints(t, got, "b"); !slices.Equal(points, table) {
+			t.Fatalf("Live after the poll got %v for b; want its new process's table %v", points, table)
+		}
+		if n := rt.calls.Load() - before; n != 0 {
+			t.Fatalf("Live after the poll inspected %d times; want none: the poll's inspection names b's new process", n)
+		}
+	})
+}
+
+func TestLiveReportsAnUnreadableTableOnItsContainerOnly(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rt := &watchtest.Runtime{}
+	w, _ := startWatcher(ctx, nil, rt)
+	rt.Start("readable")
+	rt.Start("unreadable")
+	// The two may attach in two polls.
+	eventually(t, func() bool { return len(expectLive(t, w)) == 2 }, "Live did not get both containers")
+
+	rt.FailMountTable("unreadable", true)
+	got, err := w.Live(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	livePoints(t, got, "readable")
+	i := slices.IndexFunc(got, func(c watch.Container) bool { return c.ID == "unreadable" })
+	if i < 0 || got[i].Live == nil || got[i].Live.Err == nil || errors.Is(got[i].Live.Err, watch.ErrProcessGone) {
+		t.Fatalf("got %+v; want unreadable with a Live.Err that is not ErrProcessGone", got)
+	}
+}
+
+// A container whose process is gone cannot be inspected again while no
+// runtime answers: it carries why, for the caller to refuse.
+func TestLiveReportsAGoneProcessWhileNoRuntimeAnswers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cfg := raceConfig()
+		rt := &watchtest.Runtime{}
+		w, _ := startWatcherWith(ctx, cfg, nil, rt)
+		time.Sleep(cfg.PollInterval / 10)
+		rt.Start("c")
+		time.Sleep(cfg.PollInterval) // the poll at 150 ms attaches
+
+		rt.Stop("c") // docker restart
+		rt.Start("c")
+		rt.Fail(true)
+		got, err := w.Live(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].ID != "c" || got[0].Live == nil || got[0].Live.Err == nil ||
+			errors.Is(got[0].Live.Err, watch.ErrProcessGone) {
+			t.Fatalf("got %+v; want c with why it could not be inspected again as its Live.Err", got)
+		}
+	})
+}
+
+// startRestartingC runs a watcher with a runtime counting its inspections,
+// attaches it to the running c, makes c restart (running, without a process)
+// and lets a poll inspect it, so that Live starts from a cached container
+// that runs with pid 0 and whose inspection is younger than
+// StoppedInspectionMaxAge.
+func startRestartingC(t *testing.T) (context.Context, *watch.Watcher, *countingRuntime) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	cfg := raceConfig()
+	rt := &countingRuntime{Runtime: &watchtest.Runtime{}}
+	w, _ := startWatcherWith(ctx, cfg, nil, rt)
+	time.Sleep(cfg.PollInterval / 10)
+	rt.Start("c")
+	time.Sleep(cfg.PollInterval) // the poll at 150 ms attaches
+	rt.Restarting("c")
+	time.Sleep(cfg.PollInterval) // the poll at 300 ms sees c without a process
+	return ctx, w, rt
+}
+
+// A container the runtime reports running without a process (restarting) is
+// not taken as stopped: Live inspects it again once, even though its last
+// inspection is young, and reads the table of the process it has then.
+func TestLiveInspectsAgainAContainerThatRunsWithoutAProcessID(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, w, rt := startRestartingC(t)
+		rt.Start("c")
+		table := []watch.MountPoint{{Path: "/workspace"}, {Path: "/after-the-restart", ReadOnly: true}}
+		rt.SetMountTable("c", table...)
+		before := rt.calls.Load()
+		got, err := w.Live(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if points := livePoints(t, got, "c"); !slices.Equal(points, table) {
+			t.Fatalf("Live got %v; want the new process's table %v", points, table)
+		}
+		if n := rt.calls.Load() - before; n != 1 {
+			t.Fatalf("Live inspected %d times; want once", n)
+		}
+	})
+}
+
+// A container that still has no process at the fresh inspection is not
+// readable: Live returns it with a Live.Err saying why, for the caller to
+// refuse, and inspects it again once at each call until it has a process.
+func TestLiveReportsAContainerThatStillRunsWithoutAProcessID(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, w, rt := startRestartingC(t)
+		for range 2 {
+			before := rt.calls.Load()
+			got, err := w.Live(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 1 || got[0].ID != "c" || got[0].Live == nil || !errors.Is(got[0].Live.Err, watch.ErrNoProcessID) {
+				t.Fatalf("Live got %+v; want c with ErrNoProcessID as its Live.Err", got)
+			}
+			if n := rt.calls.Load() - before; n != 1 {
+				t.Fatalf("Live inspected %d times; want once", n)
+			}
+		}
+		if msg := watch.ErrNoProcessID.Error(); msg != "container runs but reports no process id" {
+			t.Fatalf("ErrNoProcessID says %q", msg)
+		}
+
+		rt.Start("c")
+		got, err := w.Live(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		livePoints(t, got, "c") // a later inspection finds its process
+	})
+}
+
+// A process that is gone and has not come back by the fresh inspection, the
+// container running without a process ID, is reported the same way.
+func TestLiveReportsAGoneProcessOfAContainerThatRunsWithoutAProcessID(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cfg := raceConfig()
+		rt := &watchtest.Runtime{}
+		w, _ := startWatcherWith(ctx, cfg, nil, rt)
+		time.Sleep(cfg.PollInterval / 10)
+		rt.Start("c")
+		time.Sleep(cfg.PollInterval) // the poll at 150 ms attaches
+		rt.Restarting("c")           // docker restart: the attach's pid is gone
+		got, err := w.Live(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].Live == nil || !errors.Is(got[0].Live.Err, watch.ErrNoProcessID) {
+			t.Fatalf("Live got %+v; want c with ErrNoProcessID as its Live.Err", got)
+		}
+	})
+}
+
+// racingRuntime is a watchtest.Runtime whose container id restarts, or
+// stops, when its first mount table is asked for: between the inspection
+// that reported it and the read of its table.
+type racingRuntime struct {
+	*watchtest.Runtime
+	id      string
+	restart bool // start it again after stopping it
+	// restarting leaves it running without a process after the stop, as a
+	// container that is restarting; restart is then ignored.
+	restarting bool
+	once       sync.Once
+}
+
+func (r *racingRuntime) MountTable(ctx context.Context, pid int) ([]watch.MountPoint, error) {
+	r.once.Do(func() {
+		r.Stop(r.id)
+		switch {
+		case r.restarting:
+			r.Restarting(r.id)
+		case r.restart:
+			r.Start(r.id)
+		}
+	})
+	return r.Runtime.MountTable(ctx, pid)
+}
+
+func TestAttachedInspectsAgainAContainerWhoseProcessIsGone(t *testing.T) {
+	table := []watch.MountPoint{{Path: "/workspace"}}
+	for _, tt := range []struct {
+		name    string
+		restart bool
+		check   func(c watch.Container) bool
+	}{
+		{"restarted: the new process's table", true, func(c watch.Container) bool {
+			return c.Running && c.Live != nil && c.Live.Err == nil && slices.Equal(c.Live.Points, table)
+		}},
+		{"stopped: no table", false, func(c watch.Container) bool { return !c.Running && c.Live == nil }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rt := &racingRuntime{Runtime: &watchtest.Runtime{}, id: "c", restart: tt.restart}
+				rt.SetMountTable("c", table...)
+				rec := &attachRecorder{}
+				cfg := raceConfig()
+				cfg.Attached = rec.attached
+				_, done := startWatcherWith(context.Background(), cfg, nil, rt)
+				time.Sleep(cfg.PollInterval / 10)
+				rt.Start("c")
+				time.Sleep(cfg.PollInterval) // the poll at 150 ms attaches
+				calls := rec.snapshot()
+				if len(calls) != 1 || len(calls[0]) != 1 || !tt.check(calls[0][0]) {
+					t.Fatalf("got %+v", calls)
+				}
+				rt.Stop("c")
+				expectResult(t, done, nil)
+			})
+		})
+	}
+}
+
+// A container that runs without a process ID (restarting) at the attach, or
+// still at the fresh inspection of the attach, is not an error of the
+// attach: it gets no live table, as one that does not run, and the request
+// that follows judges it (see Live).
+func TestAttachedGetsNoLiveTableForAContainerThatRunsWithoutAProcessID(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		gone bool // its process is gone when its table is read, and it restarts without one
+	}{
+		{"restarting at the inspection of the attach", false},
+		{"restarting at the fresh inspection after a gone process", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fake := &watchtest.Runtime{}
+				var rt watch.Runtime = fake
+				if tt.gone {
+					rt = &racingRuntime{Runtime: fake, id: "c", restarting: true}
+				}
+				rec := &attachRecorder{}
+				cfg := raceConfig()
+				cfg.Attached = rec.attached
+				_, done := startWatcherWith(context.Background(), cfg, nil, rt)
+				time.Sleep(cfg.PollInterval / 10)
+				fake.Start("c")
+				if !tt.gone {
+					fake.Restarting("c") // between two polls: the attach finds it so
+				}
+				time.Sleep(cfg.PollInterval) // the poll at 150 ms attaches
+				calls := rec.snapshot()
+				if len(calls) != 1 || len(calls[0]) != 1 ||
+					!calls[0][0].Running || calls[0][0].Pid != 0 || calls[0][0].Live != nil {
+					t.Fatalf("got %+v; want one call with c running without a pid and without live mounts", calls)
+				}
+				fake.Stop("c")
+				expectResult(t, done, nil)
+			})
+		})
+	}
+}
+
+// lateRuntime is a watchtest.Runtime that counts its Containers calls and
+// can make one answer late: it answers with the state at its call, once
+// released, as a slow runtime CLI does after the containers changed.
+type lateRuntime struct {
+	*watchtest.Runtime
+	calls atomic.Int32
+	mu    sync.Mutex
+	late  *hold // the next Containers call answers late; nil: none
+}
+
+type hold struct {
+	entered, released chan struct{}
+}
+
+// Late makes the next Containers call read the state, close entered, and
+// answer with that state once release is called.
+func (r *lateRuntime) Late() (entered <-chan struct{}, release func()) {
+	h := &hold{entered: make(chan struct{}), released: make(chan struct{})}
+	r.mu.Lock()
+	r.late = h
+	r.mu.Unlock()
+	return h.entered, sync.OnceFunc(func() { close(h.released) })
+}
+
+func (r *lateRuntime) Containers(ctx context.Context, filter selector.LabelFilter) ([]watch.Container, error) {
+	r.calls.Add(1)
+	r.mu.Lock()
+	h := r.late
+	r.late = nil
+	r.mu.Unlock()
+	found, err := r.Runtime.Containers(ctx, filter)
+	if h != nil {
+		close(h.entered)
+		<-h.released
+	}
+	return found, err
+}
+
+// Two Live calls that both inspect the armed container again may finish
+// out of order: the one whose inspection is older must not replace what
+// the newer one found, or the next Live would read a process that is gone
+// and inspect again.
+func TestLiveKeepsTheNewerOfTwoConcurrentInspections(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cfg := raceConfig() // the test acts between two polls
+		rt := &lateRuntime{Runtime: &watchtest.Runtime{}}
+		w, _ := startWatcherWith(ctx, cfg, nil, rt)
+		time.Sleep(cfg.PollInterval / 10)
+		rt.Start("c")
+		time.Sleep(cfg.PollInterval) // the poll at 150 ms attaches
+
+		rt.Stop("c") // docker restart: the attach's process is gone
+		rt.Start("c")
+		entered, release := rt.Late()
+		older := make(chan error, 1)
+		go func() {
+			_, err := w.Live(ctx)
+			older <- err
+		}()
+		<-entered // the older Live has inspected, and answers late
+
+		time.Sleep(time.Millisecond)
+		rt.Stop("c") // restarted again: the older inspection's process is gone too
+		rt.Start("c")
+		newer, err := w.Live(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release()
+		if err := <-older; err != nil {
+			t.Fatal(err)
+		}
+
+		before := rt.calls.Load()
+		got, err := w.Live(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].Pid != newer[0].Pid {
+			t.Fatalf("the next Live got %+v; want pid %d, the newer inspection's", got, newer[0].Pid)
+		}
+		if n := rt.calls.Load() - before; n != 0 {
+			t.Fatalf("the next Live inspected %d times; want none: it reads the newer pid", n)
+		}
+	})
+}
+
+// Live calls run alongside Run's polls, arms, restarts and each other; run
+// under -race, the test checks they share no state unguarded.
+func TestLiveIsSafeForConcurrentUseWithRun(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := testConfig
+	cfg.Attached = func(time.Time, []watch.Container) {}
+	rt := &watchtest.Runtime{}
+	w, done := startWatcherWith(ctx, cfg, nil, rt)
+	rt.Start("c")
+	expectLive(t, w)
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				got, err := w.Live(ctx)
+				if err != nil && !errors.Is(err, watch.ErrNotAttached) {
+					t.Errorf("Live: %v", err)
+					return
+				}
+				for _, c := range got {
+					if c.Live != nil && c.Live.Err == nil {
+						c.Live.Points = append(c.Live.Points, watch.MountPoint{Path: "/added by the caller"})
+					}
+				}
+			}
+		})
+	}
+	for i := range 20 {
+		rt.Stop("c") // docker restart
+		rt.Start("c")
+		if i%5 == 0 {
+			expectArmAccepted(t, w)
+			rt.Stop("c")
+			rt.Start("c")
+		}
+		time.Sleep(testConfig.PollInterval)
+	}
+	close(stop)
+	wg.Wait()
+	select {
+	case err := <-done:
+		t.Fatalf("the watcher ended (%v) while its armed container ran", err)
+	default:
+	}
+}
+
+// Before the latest arm has attached there are no armed containers to
+// report, as for Armed.
+func TestArmedWithCurrentProcessesBeforeTheAttachIsNotAttached(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rt := &watchtest.Runtime{}
+	w, _ := startWatcher(ctx, nil, rt)
+	time.Sleep(3 * testConfig.PollInterval) // polls find no armed container
+	if got, err := w.ArmedWithCurrentProcesses(ctx); !errors.Is(err, watch.ErrNotAttached) {
+		t.Fatalf("ArmedWithCurrentProcesses before the attach got %+v, %v; want %v", got, err, watch.ErrNotAttached)
+	}
+}
+
+// attachedToCounting runs a watcher, over a countingRuntime, whose polls are
+// too far apart to refresh anything while the test runs, attaches it to the
+// running containers ids and returns it with what Armed reports then.
+func attachedToCounting(t *testing.T, ids ...string) (context.Context, *watch.Watcher, *countingRuntime, []watch.Container) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	cfg := raceConfig()
+	cfg.PollInterval = 10 * time.Second
+	rt := &countingRuntime{Runtime: &watchtest.Runtime{}}
+	w, _ := startWatcherWith(ctx, cfg, nil, rt)
+	time.Sleep(cfg.PollInterval / 10)
+	for _, id := range ids {
+		rt.Start(id)
+	}
+	time.Sleep(cfg.PollInterval) // the poll at 10 s attaches
+	attached, err := w.Armed()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ctx, w, rt, attached
+}
+
+// After a restart, which the recorded data does not know, the armed
+// container is reported with its new process, from one inspection of the
+// runtime and no read of a mount table.
+func TestArmedWithCurrentProcessesAfterARestartReportsTheNewProcess(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, w, rt, attached := attachedToCounting(t, "c")
+		rt.Stop("c") // docker restart
+		rt.Start("c")
+		inspections, reads := rt.calls.Load(), rt.tables.Load()
+		got, err := w.ArmedWithCurrentProcesses(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].Pid == attached[0].Pid || !got[0].Runs() {
+			t.Fatalf("got %+v; want c with a new process, not pid %d", got, attached[0].Pid)
+		}
+		if n := rt.calls.Load() - inspections; n != 1 {
+			t.Fatalf("inspected %d times; want once", n)
+		}
+		if n := rt.tables.Load() - reads; n != 0 {
+			t.Fatalf("read %d mount tables; want none", n)
+		}
+	})
+}
+
+// A container whose process exists keeps its recorded data and costs no
+// query, while the one whose process is gone is taken as the runtime reports
+// it now: only the second is inspected again.
+func TestArmedWithCurrentProcessesInspectsOnlyTheContainersWhoseProcessIsGone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, w, rt, attached := attachedToCounting(t, "alive", "restarted")
+		rt.SetName("alive", "renamed") // only an inspection of alive sees it
+		rt.Stop("restarted")
+		rt.Start("restarted")
+		before := rt.calls.Load()
+		got, err := w.ArmedWithCurrentProcesses(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(ids(got), []string{"alive", "restarted"}) {
+			t.Fatalf("got %v; want alive and restarted", ids(got))
+		}
+		if got[0].Name != attached[0].Name || got[0].Pid != attached[0].Pid {
+			t.Fatalf("alive got %+v; want it as recorded, %+v", got[0], attached[0])
+		}
+		if got[1].Pid == attached[1].Pid || !got[1].Runs() {
+			t.Fatalf("restarted got %+v; want a new process, not pid %d", got[1], attached[1].Pid)
+		}
+		if n := rt.calls.Load() - before; n != 1 {
+			t.Fatalf("inspected %d times; want once, for restarted", n)
+		}
+	})
+}
+
+// With every recorded process alive no runtime is queried, no mount table is
+// read, and the recorded containers come back.
+func TestArmedWithCurrentProcessesQueriesNothingWhileEveryProcessExists(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, w, rt, attached := attachedToCounting(t, "a", "b")
+		inspections, reads := rt.calls.Load(), rt.tables.Load()
+		got, err := w.ArmedWithCurrentProcesses(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.EqualFunc(got, attached, func(x, y watch.Container) bool { return x.ID == y.ID && x.Pid == y.Pid }) {
+			t.Fatalf("got %+v; want the recorded %+v", got, attached)
+		}
+		if n, m := rt.calls.Load()-inspections, rt.tables.Load()-reads; n != 0 || m != 0 {
+			t.Fatalf("made %d inspections and %d mount table reads; want none", n, m)
+		}
+	})
+}
+
+// A container recorded running without a process (restarting) is inspected
+// again: it has a process by now.
+func TestArmedWithCurrentProcessesInspectsAContainerRecordedWithoutAProcess(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, w, rt := startRestartingC(t)
+		if recorded, err := w.Armed(); err != nil || len(recorded) != 1 || recorded[0].Pid != 0 || !recorded[0].Running {
+			t.Fatalf("Armed got %+v, %v; want c running without a process", recorded, err)
+		}
+		rt.Start("c")
+		got, err := w.ArmedWithCurrentProcesses(ctx)
+		if err != nil || len(got) != 1 || !got[0].Runs() {
+			t.Fatalf("got %+v, %v; want c with a process", got, err)
+		}
+	})
+}
+
+// A container no runtime reports any more keeps its recorded data, and
+// without an answer from any runtime the error says why.
+func TestArmedWithCurrentProcessesWhenTheRuntimeReportsNoContainerOrFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, w, rt, attached := attachedToCounting(t, "c")
+		rt.Remove("c")
+		got, err := w.ArmedWithCurrentProcesses(ctx)
+		if err != nil || len(got) != 1 || got[0].Pid != attached[0].Pid {
+			t.Fatalf("with c removed got %+v, %v; want c as recorded, %+v", got, err, attached[0])
+		}
+		rt.Fail(true)
+		if got, err := w.ArmedWithCurrentProcesses(ctx); err == nil {
+			t.Fatalf("with no runtime answering got %+v, nil; want an error", got)
+		}
+	})
 }

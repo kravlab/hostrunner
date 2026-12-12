@@ -159,11 +159,12 @@ func SameWorkspace(a, b string) (bool, error) {
 	return ka == kb, nil
 }
 
-// canonical returns the identity of a rules file, as key returns that of a
-// workspace: its path made absolute with symbolic links followed, so a
-// link and its target are the same file. A path that cannot be resolved,
-// because it does not exist, is identified by its cleaned absolute path.
-// An empty path stays empty: no file is named.
+// canonical returns the identity of a rules file or a devcontainer config
+// file, as key returns that of a workspace: its path made absolute with
+// symbolic links followed, so a link and its target are the same file. A
+// path that cannot be resolved, because it does not exist, is identified
+// by its cleaned absolute path. An empty path stays empty: no file is
+// named.
 func canonical(path string) (string, error) {
 	if path == "" {
 		return "", nil
@@ -172,18 +173,24 @@ func canonical(path string) (string, error) {
 }
 
 // CanonicalSettings returns a clone of the daemon settings whose
-// rules_file, when present, is canonical, as the store holds and compares
-// it (see Store.AllowAll); the caller's map is not changed. A nil map stays
-// nil. Settings that did not come from the store, such as
-// settings.DaemonDefaults, are compared with those of an allow through it.
+// rules_file and config_file, each when present, are canonical (see
+// canonical), as the store holds and compares them (see Store.AllowAll):
+// the same file reached through a link is the same setting. The caller's
+// map is not changed. A nil map stays nil. Settings that did not come
+// from the store, such as settings.DaemonDefaults, are compared with those
+// of an allow through it.
 func CanonicalSettings(in map[string]string) (map[string]string, error) {
 	out := maps.Clone(in)
-	if v, ok := out[settings.RulesFileKey]; ok {
+	for _, name := range []string{settings.RulesFileKey, settings.ConfigFileKey} {
+		v, ok := out[name]
+		if !ok {
+			continue
+		}
 		c, err := canonical(v)
 		if err != nil {
 			return nil, err
 		}
-		out[settings.RulesFileKey] = c
+		out[name] = c
 	}
 	return out, nil
 }

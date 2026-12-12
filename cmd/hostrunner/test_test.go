@@ -58,6 +58,28 @@ func TestRulesTestReportsTheRuleThatAllowsACommand(t *testing.T) {
 	}
 }
 
+// A rule that uses ${host.workspace} is reported as a rule without secrets
+// is: its allowance names the rule only, and its refusal is approvable.
+func TestRulesTestReportsARuleUsingTheHostWorkspaceAsOneWithoutSecrets(t *testing.T) {
+	config := writeRules(t, "rules:\n  - command: sh\n    inject:\n      env: {WORKSPACE_DIR: \"${host.workspace}\"}\n    args: none\n")
+	for _, tc := range []struct {
+		name   string
+		argv   []string
+		code   int
+		stderr string
+	}{
+		{"allowed", []string{"sh"}, 0, "hostrunner: allowed by rule \"sh\"\n"},
+		{"denied", []string{"sh", "-x"}, 126, "hostrunner: denied by rule \"sh\": arguments are not allowed" + approvable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, stdout, stderr := runTest(t, append([]string{"--config", config}, tc.argv...)...)
+			if code != tc.code || stdout != "" || stderr != tc.stderr {
+				t.Fatalf("got exit code %d, stdout %q, stderr %q; want %d, nothing, %q", code, stdout, stderr, tc.code, tc.stderr)
+			}
+		})
+	}
+}
+
 func TestRulesTestDeniesACommandAndNamesItsClass(t *testing.T) {
 	code, stdout, stderr := runTest(t, "--config", writeRules(t, testRules), "git", "push", "--force")
 	if code != 126 {
@@ -367,6 +389,44 @@ func TestRulesTestReportsTheFixedDirectory(t *testing.T) {
 		if code != 0 || stderr != want {
 			t.Errorf("%s: exit code %d, stderr %q; want 0, %q", argv, code, stderr, want)
 		}
+	}
+}
+
+// The Rules test names the mounts the allowing rule requires, sorted by
+// path, and checks none of them: no container is involved.
+func TestRulesTestListsTheRequiredMounts(t *testing.T) {
+	rules := `rules:
+  - command: git
+    args: any
+    mounts:
+      .git/config: read-only
+      .git: mounted
+`
+	code, _, stderr := runTest(t, "--config", writeRules(t, rules), "git", "status")
+	if want := "hostrunner: allowed by rule \"git\", requires mounts: .git mounted, .git/config read-only\n"; code != 0 || stderr != want {
+		t.Fatalf("exit code %d, stderr %q; want 0, %q", code, stderr, want)
+	}
+}
+
+// The Rules test lists the requirements of every rule that starts the
+// command, naming the rule of those the allowing rule does not declare, a
+// shorter rule's: a longer rule inherits them.
+func TestRulesTestListsTheMountsOfShorterRulesToo(t *testing.T) {
+	rules := `rules:
+  - command: git
+    args: any
+    mounts:
+      .git: mounted
+      .git/config: read-only
+  - command: git commit amend
+    args: any
+    mounts:
+      .git/hooks: read-only
+`
+	code, _, stderr := runTest(t, "--config", writeRules(t, rules), "git", "commit", "amend")
+	want := "hostrunner: allowed by rule \"git commit amend\", requires mounts: .git mounted (rule \"git\"), .git/config read-only (rule \"git\"), .git/hooks read-only\n"
+	if code != 0 || stderr != want {
+		t.Fatalf("exit code %d, stderr %q; want 0, %q", code, stderr, want)
 	}
 }
 

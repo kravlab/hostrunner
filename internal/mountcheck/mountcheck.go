@@ -1,6 +1,7 @@
 // Package mountcheck tells whether a devcontainer can write host paths the
 // daemon protects, judging from the container's mounts as its runtime
-// reports them.
+// reports them and, where the container's live mount table was read, from
+// that table, which decides what the mounts are now.
 package mountcheck
 
 import (
@@ -10,35 +11,66 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
+	"github.com/kravlab/hostrunner/internal/selector"
 	"github.com/kravlab/hostrunner/internal/watch"
 )
 
+// containerRef is how the errors of this package tell a container: its ID,
+// its name and the config file its devcontainer.config_file label holds.
+type containerRef struct {
+	id         string
+	name       string // empty when the runtime reported none
+	configFile string // empty when the container has no such label
+}
+
+// refOf returns the containerRef of c.
+func refOf(c watch.Container) containerRef {
+	return containerRef{id: c.ID, name: c.Name, configFile: c.Labels[selector.ConfigFileLabel]}
+}
+
+// unreadable returns the *UnreadableError for the container r, whose mounts
+// could not be read for err.
+func (r containerRef) unreadable(err error) *UnreadableError {
+	return &UnreadableError{Container: r.id, Name: r.name, ConfigFile: r.configFile, Err: err}
+}
+
 // WritableError means a container can write a protected host path, or a part
-// of it, through a writable mount.
+// of it, through a writable mount. Its message names the container by ID,
+// Name and ConfigFile (see watch.DescribeContainer).
 type WritableError struct {
 	Container     string // container ID
+	Name          string // container name; empty when the runtime reported none
+	ConfigFile    string // the container's devcontainer.config_file label; empty when it has none
 	Path          string // the protected host path, resolved
 	Source        string // the host source of the writable mount, resolved
 	ContainerPath string // where in the container Path (or a part of it) is writable
 }
 
+// Error names the container, the protected path it can write, and the
+// writable host mount that gives it that access.
 func (e *WritableError) Error() string {
-	return fmt.Sprintf("container %s can write %s: host %s is mounted writable at %s",
-		e.Container, e.Path, e.Source, e.ContainerPath)
+	return fmt.Sprintf("%s can write %s: host %s is mounted writable at %s",
+		watch.DescribeContainer(e.Container, e.Name, e.ConfigFile), e.Path, e.Source, e.ContainerPath)
 }
 
 // UnreadableError means a container's mounts could not be read, so whether it
-// can write a protected path is unknown.
+// can write a protected path is unknown. Its message names the container by
+// ID, Name and ConfigFile (see watch.DescribeContainer).
 type UnreadableError struct {
-	Container string // container ID
-	Err       error  // why the mounts could not be read
+	Container  string // container ID
+	Name       string // container name; empty when the runtime reported none
+	ConfigFile string // the container's devcontainer.config_file label; empty when it has none
+	Err        error  // why the mounts could not be read
 }
 
+// Error names the container whose mounts could not be read and the reason.
 func (e *UnreadableError) Error() string {
-	return fmt.Sprintf("container %s: cannot tell whether it can write protected paths: %v", e.Container, e.Err)
+	return fmt.Sprintf("%s: cannot tell whether it can write protected paths: %v",
+		watch.DescribeContainer(e.Container, e.Name, e.ConfigFile), e.Err)
 }
 
 // Unwrap returns why the mounts could not be read.
@@ -46,16 +78,21 @@ func (e *UnreadableError) Unwrap() error { return e.Err }
 
 // UnresolvableError means a protected path or a mount source could not be
 // resolved, as for a symlink loop or a component that cannot be read, so
-// what it names on the host is unknown.
+// what it names on the host is unknown. For a mount source, its message
+// names the container by ID, Name and ConfigFile (see watch.DescribeContainer).
 type UnresolvableError struct {
-	Container string // container ID for a mount source; empty for a protected path
-	Path      string // the path, absolute and clean
-	Err       error  // why it could not be resolved
+	Container  string // container ID for a mount source; empty for a protected path
+	Name       string // container name; empty for a protected path or when the runtime reported none
+	ConfigFile string // the container's devcontainer.config_file label; empty for a protected path or when it has none
+	Path       string // the path, absolute and clean
+	Err        error  // why it could not be resolved
 }
 
+// Error names the path that could not be resolved and the reason, prefixed
+// with the container when one is known.
 func (e *UnresolvableError) Error() string {
 	if e.Container != "" {
-		return fmt.Sprintf("container %s: cannot resolve %s: %v", e.Container, e.Path, e.Err)
+		return fmt.Sprintf("%s: cannot resolve %s: %v", watch.DescribeContainer(e.Container, e.Name, e.ConfigFile), e.Path, e.Err)
 	}
 	return fmt.Sprintf("cannot resolve %s: %v", e.Path, e.Err)
 }
@@ -70,12 +107,73 @@ type mount struct {
 	readOnly     bool
 }
 
-// Check returns nil when none of containers can write any of paths (host
-// paths), else the first failure found, containers in order then paths in
-// order: an *UnreadableError for a container whose mounts could not be read,
-// else a *WritableError. An *UnresolvableError for a protected path comes before
-// all of them, one for a mount source right after its container's mounts
-// are read.
+// Mounts is what Read reads of the mounts of a list of containers, for
+// Check and CheckRequirements to judge: once read, it is judged by both
+// without reading the containers or resolving their mount sources again.
+type Mounts struct {
+	containers []containerMounts
+}
+
+// containerMounts is one container, ref, as Read reads it: err, why what it
+// can write is unknown, or else its mounts with a host source, resolved, and
+// its mount points.
+type containerMounts struct {
+	ref    containerRef
+	err    error
+	mounts []mount
+	points []string
+}
+
+// Read reads the mounts of containers, in order, for Check and
+// CheckRequirements to judge: for each container, the mounts its live
+// mount table still holds (see Mounts.Check), with their host sources resolved,
+// and its mount points. It does not fail: why a container's mounts are
+// unknown, an *UnreadableError for mounts, a live table or a volume that
+// could not be read or an *UnresolvableError for a mount source that could
+// not be resolved, is kept for the checks to report in their order.
+func Read(containers []watch.Container) Mounts {
+	out := make([]containerMounts, len(containers))
+	for i, c := range containers {
+		out[i] = readContainer(c)
+	}
+	return Mounts{containers: out}
+}
+
+// readContainer reads the mounts of c as Read does, its inspection's
+// failure before its live table's, and both before its mount sources.
+func readContainer(c watch.Container) containerMounts {
+	ref := refOf(c)
+	switch {
+	case c.MountsErr != nil:
+		return containerMounts{ref: ref, err: ref.unreadable(c.MountsErr)}
+	case c.Live != nil && c.Live.Err != nil:
+		return containerMounts{ref: ref, err: ref.unreadable(c.Live.Err)}
+	}
+	counted := liveMounts(c.Mounts, c.Live)
+	mounts, err := hostMounts(ref, counted)
+	if err != nil {
+		return containerMounts{ref: ref, err: err}
+	}
+	return containerMounts{ref: ref, mounts: mounts, points: mountPoints(counted, c.Live)}
+}
+
+// Check returns nil when none of the containers m was read from can write
+// any of paths (host paths), else the first failure found, containers in
+// order then paths in order: an *UnreadableError for a container whose
+// mounts, or live mount table, could not be read, else a *WritableError.
+// An *UnresolvableError for a protected path comes before all of them, one
+// for a mount source right after its container's mounts are read.
+//
+// A container with a live mount table (watch.Container.Live) is not judged
+// by its inspection alone, which can be stale: a mount that inspection
+// reports counts only when the table has a point at its cleaned
+// destination, and it is read-only when the topmost such point, the last
+// in the table, is. A mount without a point there vanished from the
+// container and is dropped, so it shadows nothing; points that inspection
+// does not report hold no host source and are ignored. This holds for
+// every kind of mount, volumes included: a volume is still judged by its
+// device, and only its presence and read-only flag come from the table. A
+// container without a table is judged by its inspection alone.
 //
 // Protected paths and mount sources are compared after resolving symlinks,
 // dangling ones included; a path that does not exist is resolved through
@@ -93,11 +191,11 @@ type mount struct {
 // daemon cannot tell the content of, gives an *UnreadableError. A path, a
 // bind mount source or a device with a component that cannot be read,
 // other than one that does not exist, fails the check with an
-// *UnresolvableError, as what an unreadable link leads to is unknown. A
-// writable mount reaches a protected path when one
-// lies under the other, unless a deeper mount of the same container covers
+// *UnresolvableError, as what an unreadable link leads to is unknown.
+// A writable mount reaches a protected path when one lies under
+// the other, unless a deeper mount of the same container covers
 // the container path it would be reached at.
-func Check(containers []watch.Container, paths []string) error {
+func (m Mounts) Check(paths []string) error {
 	protected := make([]string, len(paths))
 	for i, p := range paths {
 		r, err := resolve(p)
@@ -106,16 +204,12 @@ func Check(containers []watch.Container, paths []string) error {
 		}
 		protected[i] = r
 	}
-	for _, c := range containers {
-		if c.MountsErr != nil {
-			return &UnreadableError{Container: c.ID, Err: c.MountsErr}
-		}
-		mounts, err := hostMounts(c.ID, c.Mounts)
-		if err != nil {
-			return err
+	for _, c := range m.containers {
+		if c.err != nil {
+			return c.err
 		}
 		for _, p := range protected {
-			if err := checkPath(c.ID, mounts, p); err != nil {
+			if err := checkPath(c.ref, c.mounts, p); err != nil {
 				return err
 			}
 		}
@@ -123,19 +217,40 @@ func Check(containers []watch.Container, paths []string) error {
 	return nil
 }
 
+// liveMounts returns the mounts of ms that the live mount table l holds,
+// those with a point at their cleaned destination, each with the read-only
+// flag of the topmost such point, the last in the table: it is mounted over
+// the others. Without a table (l is nil), it returns ms.
+func liveMounts(ms []watch.Mount, l *watch.LiveMounts) []watch.Mount {
+	if l == nil {
+		return ms
+	}
+	var out []watch.Mount
+	for _, m := range ms {
+		for _, p := range slices.Backward(l.Points) {
+			if p.Path == m.PointPath() {
+				m.ReadOnly = p.ReadOnly
+				out = append(out, m)
+				break
+			}
+		}
+	}
+	return out
+}
+
 // hostMounts resolves the mounts that have an absolute host source, a
 // volume's being its device (see volumeSource), and drops the others. The
-// error is an *UnreadableError, naming container id, for the first volume
+// error is an *UnreadableError, naming container ref, for the first volume
 // it cannot tell the content of, or an *UnresolvableError, naming it too,
 // for the first source that cannot be resolved.
-func hostMounts(id string, ms []watch.Mount) ([]mount, error) {
+func hostMounts(ref containerRef, ms []watch.Mount) ([]mount, error) {
 	var out []mount
 	for _, m := range ms {
 		src := m.Source
 		if m.Type == watch.MountTypeVolume {
 			var err error
 			if src, err = volumeSource(m); err != nil {
-				return nil, &UnreadableError{Container: id, Err: err}
+				return nil, ref.unreadable(err)
 			}
 		}
 		if !filepath.IsAbs(src) {
@@ -144,11 +259,11 @@ func hostMounts(id string, ms []watch.Mount) ([]mount, error) {
 		source, err := resolve(src)
 		if err != nil {
 			if u, ok := errors.AsType[*UnresolvableError](err); ok {
-				u.Container = id
+				u.Container, u.Name, u.ConfigFile = ref.id, ref.name, ref.configFile
 			}
 			return nil, err
 		}
-		out = append(out, mount{source: source, dest: path.Clean(m.Destination), readOnly: m.ReadOnly})
+		out = append(out, mount{source: source, dest: m.PointPath(), readOnly: m.ReadOnly})
 	}
 	return out, nil
 }
@@ -175,26 +290,38 @@ func volumeSource(m watch.Mount) (string, error) {
 	return device, nil
 }
 
-// checkPath returns a *WritableError for the first of mounts that makes the
-// resolved host path p writable in container id, or nil.
-func checkPath(id string, mounts []mount, p string) error {
+// checkPath returns a *WritableError, naming container ref, for the first of
+// mounts that makes the resolved host path p writable in it, or nil.
+func checkPath(ref containerRef, mounts []mount, p string) error {
 	for i, m := range mounts {
 		if m.readOnly {
 			continue
 		}
-		var c string
-		if rel, ok := under(m.source, p); ok {
-			c = path.Join(m.dest, filepath.ToSlash(rel))
-		} else if _, ok := under(p, m.source); ok {
+		c, ok := reachedAt(m, p)
+		if !ok {
+			if _, inside := under(p, m.source); !inside {
+				continue
+			}
 			c = m.dest
-		} else {
-			continue
 		}
 		if !shadowed(mounts, i, c) {
-			return &WritableError{Container: id, Path: p, Source: m.source, ContainerPath: c}
+			return &WritableError{Container: ref.id, Name: ref.name, ConfigFile: ref.configFile, Path: p, Source: m.source, ContainerPath: c}
 		}
 	}
 	return nil
+}
+
+// reachedAt returns the container path at which m shows the resolved host
+// path p, when p is the source of m or lies under it: the destination of m
+// joined with p relative to the source. It does not look at the other
+// mounts of the container, which may cover that container path (see
+// shadowed).
+func reachedAt(m mount, p string) (string, bool) {
+	rel, ok := under(m.source, p)
+	if !ok {
+		return "", false
+	}
+	return path.Join(m.dest, filepath.ToSlash(rel)), true
 }
 
 // shadowed reports whether a mount other than mounts[i] covers container

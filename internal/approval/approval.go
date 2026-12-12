@@ -283,8 +283,9 @@ const (
 // session said of that, the prompt of the wait for the next one (see
 // awaitDaemon). Serving it, it says the daemon's build version and warns
 // when it is not the session's (see hostterm.OtherVersion), says so
-// when the daemon does not report approved runs (noRunOutput), and when
-// its mount check has failed (see mountCheckFailedText).
+// when the daemon does not report approved runs (noRunOutput), when
+// its mount check has failed (see mountCheckFailedText), and the warnings
+// about its containers that hold (protocol.DaemonInfo.Warnings).
 // Without takeOver, a daemon another session serves is not served
 // (nextServedElsewhere, errServed).
 func (t *term) serveDaemon(ctx context.Context, socket string, takeOver, canList bool) (next, string, error) {
@@ -323,7 +324,10 @@ func (t *term) serveDaemon(ctx context.Context, socket string, takeOver, canList
 		fmt.Fprintln(t.out, noRunOutput)
 	}
 	if info.MountCheckFailed != "" {
-		fmt.Fprintln(t.out, mountCheckFailedText(info.MountCheckFailed))
+		fmt.Fprintln(t.out, mountCheckFailedText(info.MountCheckFailed, ""))
+	}
+	for _, w := range info.Warnings {
+		fmt.Fprintln(t.out, hostterm.Display(w))
 	}
 	fmt.Fprintf(t.out, "waiting for requests · %s\n", idleCommands)
 
@@ -379,10 +383,11 @@ func halfClose(conn net.Conn) {
 // from the session serving it with takeOver; the session reads the
 // daemon's notices of a reread (see rulesReread), of rules or settings
 // changed but not allowed (protocol.RulesNotAllowed.Text), of a failed
-// mount check (see mountCheckFailedText) and the frames of the approved
-// runs (see runs).
+// mount check (see mountCheckFailedText), the daemon's warnings about its
+// containers (protocol.DaemonWarning) and the frames of the approved runs
+// (see runs).
 func serve(conn io.ReadWriter, takeOver bool) error {
-	if err := protocol.WriteJSON(conn, protocol.FrameServe, protocol.Serve{TakeOver: takeOver, Notices: true, Runs: true, MountCheck: true, RulesNotAllowed: true}); err != nil {
+	if err := protocol.WriteJSON(conn, protocol.FrameServe, protocol.Serve{TakeOver: takeOver, Notices: true, Runs: true, MountCheck: true, RulesNotAllowed: true, Warnings: true}); err != nil {
 		return err
 	}
 	f, err := protocol.ReadFrame(conn)
@@ -659,7 +664,13 @@ func (s *session) daemonFrame(f protocol.Frame) error {
 		if err := protocol.DecodeJSON(f, &m); err != nil {
 			return err
 		}
-		s.notify(mountCheckFailedText(m.Error))
+		s.notify(mountCheckFailedText(m.Error, m.Rule))
+	case protocol.FrameDaemonWarning:
+		var w protocol.DaemonWarning
+		if err := protocol.DecodeJSON(f, &w); err != nil {
+			return err
+		}
+		s.notify(hostterm.Display(w.Text))
 	case protocol.FrameRunStarted:
 		var m protocol.RunStarted
 		if err := protocol.DecodeJSON(f, &m); err != nil {
@@ -944,9 +955,15 @@ func (s *session) rulesReread(r protocol.RulesReread) {
 }
 
 // mountCheckFailedText says that the daemon's check of its container's
-// mounts failed for why, the daemon's error: it refuses every command.
-func mountCheckFailedText(why string) string {
-	return "the mount check failed, so the daemon refuses every command: " + hostterm.Display(why)
+// mounts failed for why, the daemon's error: it refuses the commands of
+// rule, the rule whose mount requirements failed or cannot be checked, or
+// every command when rule is empty.
+func mountCheckFailedText(why, rule string) string {
+	refused := "every command"
+	if rule != "" {
+		refused = "the commands of rule \"" + hostterm.Display(rule) + "\""
+	}
+	return "the mount check failed, so the daemon refuses " + refused + ": " + hostterm.Display(why)
 }
 
 // notify prints text, a notice, on lines of its own, adding the newline

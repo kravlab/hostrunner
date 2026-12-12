@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -30,6 +31,7 @@ import (
 	"github.com/kravlab/hostrunner/internal/settings"
 	"github.com/kravlab/hostrunner/internal/shared"
 	"github.com/kravlab/hostrunner/internal/transport"
+	"github.com/kravlab/hostrunner/internal/watch"
 )
 
 // fakeDaemonEnv makes the test binary act as the daemon when Up spawns it.
@@ -102,6 +104,7 @@ func runFakeDaemon(mode string) {
 	fs.DurationVar(&own.StartupTimeout, "startup-timeout", 0, "")
 	fs.DurationVar(&own.Grace, "grace", 0, "")
 	fs.DurationVar(&own.PollInterval, "poll-interval", 0, "")
+	fs.DurationVar(&own.StoppedInspectionMaxAge, "stopped-inspection-max-age", 0, "")
 	fs.DurationVar(&own.AskTimeout, "ask-timeout", 0, "")
 	fs.DurationVar(&own.RequestTimeout, "request-timeout", 0, "")
 	process := fs.String("process", "", "")
@@ -788,10 +791,12 @@ func TestUpReplacesDaemonWhoseRereadingDiffers(t *testing.T) {
 func TestServeArgsGiveEverySetting(t *testing.T) {
 	base := Config{Workspace: "/home/u/app", ContainerWorkspace: "/workspaces/app", WorkspaceSettings: "/home/u/app/.devcontainer/hostrunner.yaml", Settings: settings.Settings{
 		RulesFile: "/home/u/app/.devcontainer/hostrun.yaml", StartupTimeout: 30 * time.Minute, Grace: 15 * time.Second,
-		PollInterval: 2 * time.Second, AskTimeout: 10 * time.Minute, RequestTimeout: 10 * time.Second, ReadyTimeout: time.Minute,
+		PollInterval: 2 * time.Second, StoppedInspectionMaxAge: 3 * time.Second,
+		AskTimeout: 10 * time.Minute, RequestTimeout: 10 * time.Second, ReadyTimeout: time.Minute,
 	}}
 	start := []string{"serve", "--socket", "/run/h.sock", "--workspace", "/home/u/app", "--container-workspace", "/workspaces/app", "--workspace-settings", "/home/u/app/.devcontainer/hostrunner.yaml", "--rules-file", "/home/u/app/.devcontainer/hostrun.yaml", "--watch",
-		"--startup-timeout", "30m0s", "--grace", "15s", "--poll-interval", "2s", "--ask-timeout", "10m0s", "--request-timeout", "10s"}
+		"--startup-timeout", "30m0s", "--grace", "15s", "--poll-interval", "2s", "--stopped-inspection-max-age", "3s",
+		"--ask-timeout", "10m0s", "--request-timeout", "10s"}
 	for _, tt := range []struct {
 		reread, mountCheck bool
 		process            settings.Process
@@ -817,6 +822,44 @@ func TestServeArgsOmitAnUnnamedWorkspaceSettingsFile(t *testing.T) {
 	cfg := Config{Workspace: "/home/u/app", ContainerWorkspace: "/workspaces/app", Settings: settings.Settings{RulesFile: "/r.yaml"}}
 	if got := serveArgs(cfg, "/run/h.sock"); slices.Contains(got, "--workspace-settings") {
 		t.Fatalf("got %q, want no --workspace-settings", got)
+	}
+}
+
+// The daemon gets the parts of the container selector up resolved, and
+// only those that are set: one --id-label per id label, in their order,
+// --config-file and --devcontainer-id; without them its argv is as
+// before.
+func TestServeArgsGiveTheSetPartsOfTheContainerSelector(t *testing.T) {
+	const id = "0123456789abcdefghijklmnopqrstuv0123456789abcdefghij"
+	base := Config{Workspace: "/home/u/app", ContainerWorkspace: "/workspaces/app", Settings: settings.Settings{
+		RulesFile: "/r.yaml", StartupTimeout: time.Minute, Grace: time.Second, PollInterval: time.Second,
+		AskTimeout: time.Minute, RequestTimeout: time.Second, Process: settings.ProcessOwn, Reread: true, MountCheck: true,
+	}}
+	start := []string{"serve", "--socket", "/run/h.sock", "--workspace", "/home/u/app", "--container-workspace", "/workspaces/app",
+		"--rules-file", "/r.yaml", "--watch", "--startup-timeout", "1m0s", "--grace", "1s", "--poll-interval", "1s",
+		"--stopped-inspection-max-age", "0s", "--ask-timeout", "1m0s", "--request-timeout", "1s", "--process", "own", "--reread", "--mount-check"}
+	for _, tt := range []struct {
+		name           string
+		idLabels       []string
+		configFile, id string
+		flags          []string
+	}{
+		{name: "none", flags: nil},
+		{name: "id labels", idLabels: []string{"z=1", "a=2"}, flags: []string{"--id-label", "z=1", "--id-label", "a=2"}},
+		{name: "config file", configFile: "/home/u/app/.devcontainer/b/devcontainer.json",
+			flags: []string{"--config-file", "/home/u/app/.devcontainer/b/devcontainer.json"}},
+		{name: "devcontainer id", id: id, flags: []string{"--devcontainer-id", id}},
+		{name: "all", idLabels: []string{"app=agent"}, configFile: "/c.json", id: id,
+			flags: []string{"--id-label", "app=agent", "--config-file", "/c.json", "--devcontainer-id", id}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := base
+			cfg.IDLabels, cfg.ConfigFile, cfg.DevcontainerID = tt.idLabels, tt.configFile, tt.id
+			want := append(slices.Clone(start), tt.flags...)
+			if got := serveArgs(cfg, "/run/h.sock"); !slices.Equal(got, want) {
+				t.Errorf("got %q, want %q", got, want)
+			}
+		})
 	}
 }
 
@@ -968,12 +1011,14 @@ func TestArmCarriesTheDaemonSettings(t *testing.T) {
 			name: "every setting",
 			s: settings.Settings{
 				RulesFile: "/w/rules.yaml", StartupTimeout: time.Hour, Grace: time.Minute, Reread: false,
-				PollInterval: time.Second, AskTimeout: time.Minute, RequestTimeout: time.Second, ReadyTimeout: time.Minute,
+				PollInterval: time.Second, StoppedInspectionMaxAge: 3 * time.Second,
+				AskTimeout: time.Minute, RequestTimeout: time.Second, ReadyTimeout: time.Minute,
 				Process: settings.ProcessShared, MountCheck: true,
 			},
 			want: map[string]string{
 				"rules_file": "/w/rules.yaml", "startup_timeout": "1h0m0s", "grace": "1m0s", "reread": "false",
-				"poll_interval": "1s", "ask_timeout": "1m0s", "request_timeout": "1s", "process": "shared", "mount_check": "true",
+				"poll_interval": "1s", "stopped_inspection_max_age": "3s", "ask_timeout": "1m0s", "request_timeout": "1s",
+				"process": "shared", "mount_check": "true",
 			},
 			wantNoReread: true,
 		},
@@ -1013,21 +1058,26 @@ func TestArmCarriesTheDaemonSettings(t *testing.T) {
 }
 
 // The daemon up starts, parsing the flags serveArgs gives it as serve
-// does, has the daemon settings up resolved, so its first arm does not
-// make it step aside.
+// does, has the settings up resolved, its container selector included, so
+// its first arm does not make it step aside.
 func TestServeArgsResolveToUpsSettings(t *testing.T) {
 	full := settings.Settings{
 		RulesFile: "/home/u/app/.devcontainer/hostrun.yaml", StartupTimeout: 30 * time.Minute, Grace: 15 * time.Second,
-		Reread: true, PollInterval: 2 * time.Second, AskTimeout: 10 * time.Minute, RequestTimeout: 10 * time.Second,
+		Reread: true, PollInterval: 2 * time.Second, StoppedInspectionMaxAge: 3 * time.Second,
+		AskTimeout: 10 * time.Minute, RequestTimeout: 10 * time.Second,
 		ReadyTimeout: 10 * time.Second, Process: settings.ProcessOwn, MountCheck: true,
 	}
 	elsewhere := full
 	elsewhere.RulesFile, elsewhere.Reread, elsewhere.Grace = "/home/u/rules/hostrun.yaml", false, 90*time.Second
 	elsewhere.MountCheck, elsewhere.Process = false, settings.ProcessShared
+	selected := full
+	selected.IDLabels = []string{"z=1", "app=agent"}
+	selected.ConfigFile = "/home/u/app/.devcontainer/b/devcontainer.json"
+	selected.DevcontainerID = "0123456789abcdefghijklmnopqrstuv0123456789abcdefghij"
 	for _, tt := range []struct {
 		name string
 		s    settings.Settings
-	}{{"the defaults", full}, {"another rules file", elsewhere}} {
+	}{{"the defaults", full}, {"another rules file", elsewhere}, {"a container selector", selected}} {
 		cfg := Config{Workspace: "/home/u/app", ContainerWorkspace: "/workspaces/app", Settings: tt.s}
 		fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 		fs.String("socket", "", "")
@@ -1040,8 +1090,8 @@ func TestServeArgsResolveToUpsSettings(t *testing.T) {
 			t.Fatalf("%s: %v", tt.name, err)
 		}
 		got, err := sf.ResolveAsGiven(func(string) string { return "" }, cfg.Workspace)
-		if err != nil || !maps.Equal(got.ArmSettings(), tt.s.ArmSettings()) {
-			t.Errorf("%s: got %v, %v; want %v", tt.name, got.ArmSettings(), err, tt.s.ArmSettings())
+		if err != nil || !reflect.DeepEqual(got, tt.s) {
+			t.Errorf("%s: got %+v, %v; want %+v", tt.name, got, err, tt.s)
 		}
 	}
 }
@@ -1431,16 +1481,56 @@ func TestUpRefusedRecordsItsRequestWithoutTheProcess(t *testing.T) {
 	}
 }
 
-// fakeContainerRuntime puts a docker in PATH, until the test ends, that
-// answers every command with no output: the real daemon's watch, which
-// needs one, finds no container and waits for it.
+// fakeContainerRuntime puts a docker and a podman in PATH, until the test
+// ends, that answer every command with no output: the real daemon's watch,
+// which needs one, finds no container and waits for it. Both names are
+// faked because the watch runs every runtime it finds: a real one further
+// in PATH would run too.
 func fakeContainerRuntime(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeScripts(t, dir, "exit 0", "docker", "podman")
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// writeScripts writes an executable shell script running body into dir
+// under each of names.
+func writeScripts(t *testing.T, dir, body string, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// After fakeContainerRuntime, the daemon's watch finds only the fakes,
+// never a real docker or podman later in PATH: a real podman run with the
+// test's XDG_DATA_HOME leaves storage there that TempDir cleanup cannot
+// remove.
+func TestFakeContainerRuntimeHidesEveryRealRuntime(t *testing.T) {
+	realDir := t.TempDir()
+	writeScripts(t, realDir, "exit 1", "docker", "podman")
+	t.Setenv("PATH", realDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	fakeContainerRuntime(t)
+
+	found := watch.Detect()
+	var binaries []string
+	for _, r := range found {
+		cli, ok := r.(watch.CLI)
+		if !ok {
+			t.Fatalf("the watch finds %#v, want a CLI runtime", r)
+		}
+		binaries = append(binaries, cli.Binary)
+	}
+	if len(binaries) != 2 {
+		t.Fatalf("the watch finds %q, want the fake docker and podman", binaries)
+	}
+	fakeDir := filepath.Dir(binaries[0])
+	if want := []string{filepath.Join(fakeDir, "docker"), filepath.Join(fakeDir, "podman")}; fakeDir == realDir || !slices.Equal(binaries, want) {
+		t.Errorf("the watch finds %q, want the fakes of one directory other than the real runtimes' %s", binaries, realDir)
+	}
 }
 
 // The regression of issue #144 with the real daemon: two devcontainer
@@ -2171,6 +2261,121 @@ func TestUpWithProcessSharedFailsWithinTheReadyTimeoutWhenTheProcessDoesNotAnswe
 	}
 	if limit := a.ReadyTimeout + timingSlack; elapsed > limit {
 		t.Errorf("Up of A failed after %v, want within %v", elapsed, limit)
+	}
+}
+
+// An up whose add reaches a shared process that is ending, and whose next
+// add reaches one that never answers until the ready timeout cuts it
+// short, fails saying both: that the process is ending, the real reason,
+// and that the last one did not answer.
+func TestUpWithProcessSharedFailsSayingTheProcessIsEndingWhenTheReadyTimeoutCutsTheNextAddShort(t *testing.T) {
+	a, _ := sharedPair(t, mustHostrunner(t))
+	a.ReadyTimeout = 500 * time.Millisecond
+	adds := 0
+	fakeEndingProcess(t, a, 2, func(c net.Conn) {
+		adds++
+		if adds == 1 {
+			answerEnding(c)
+			return
+		}
+		answerNever(c)
+	})
+	err := Up(context.Background(), a)
+	if !errors.Is(err, shared.ErrEnding) {
+		t.Errorf("Up of A: %v, want an error saying the shared process is ending", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "did not answer the add request") {
+		t.Fatalf("Up of A: %v, want an error saying the shared process did not answer", err)
+	}
+	if ending, unanswered := strings.Index(err.Error(), shared.ErrEnding.Error()), strings.Index(err.Error(), "did not answer the add request"); ending < 0 || ending > unanswered {
+		t.Errorf("Up of A: %v, want the error saying the process is ending before the one saying it did not answer", err)
+	}
+}
+
+// fakeSharedDaemon returns an executable that stands in for the hostrunner
+// executable, whose `shared` it runs as a process that records its pid in
+// the file started, which it creates at once, and idles until killed; any
+// other command it runs, as stopDaemon does, exits 0. The process is
+// killed when the test ends.
+func fakeSharedDaemon(t *testing.T) (exe, started string) {
+	t.Helper()
+	dir := shortDir(t)
+	exe, started = filepath.Join(dir, "daemon"), filepath.Join(dir, "started")
+	script := "#!/bin/sh\n[ \"$1\" = shared ] || exit 0\necho $$ > " + started + ".tmp && mv " + started + ".tmp " + started + "\nexec sleep 60\n"
+	if err := os.WriteFile(exe, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if pids := lines(t, started); len(pids) == 1 {
+			if pid, err := strconv.Atoi(pids[0]); err == nil {
+				syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+	return exe, started
+}
+
+// fakeStartedProcess listens on the control socket of the shared process
+// of cfg once the file started exists, as the process an up started
+// (see fakeSharedDaemon) does when it listens, and hands each connection,
+// that of the probe with which an up sees it listen first, to answer,
+// closing it after. It stops when the test ends.
+func fakeStartedProcess(t *testing.T, cfg Config, started string, answer func(c net.Conn)) {
+	t.Helper()
+	control, _, err := shared.Files(filepath.Dir(cfg.Dir), cfg.Daemon)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := make(chan struct{})
+	t.Cleanup(func() { <-finished })
+	go func() {
+		defer close(finished)
+		for {
+			if _, err := os.Stat(started); err == nil {
+				break
+			}
+			select {
+			case <-t.Context().Done():
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+		l, err := transport.Unix{Path: control}.Listen()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer l.Close()
+		context.AfterFunc(t.Context(), func() { l.Close() })
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			stop := context.AfterFunc(t.Context(), func() { c.Close() })
+			answer(c)
+			stop()
+			c.Close()
+		}
+	}()
+}
+
+// An up whose add reaches a shared process that is ending, and which then
+// starts a new process whose add the ready timeout cuts short, fails
+// saying that the new process did not answer, not that the process it
+// replaced is ending.
+func TestUpWithProcessSharedDoesNotBlameTheEndingProcessItReplacedWhenTheReadyTimeoutCutsTheNextAddShort(t *testing.T) {
+	daemon, started := fakeSharedDaemon(t)
+	a, _ := sharedPair(t, daemon)
+	a.ReadyTimeout = 2 * time.Second
+	fakeEndingProcess(t, a, 1, answerEnding)
+	fakeStartedProcess(t, a, started, answerNever)
+	err := Up(context.Background(), a)
+	if err == nil || !strings.Contains(err.Error(), "did not answer the add request") {
+		t.Fatalf("Up of A: %v, want an error saying the shared process did not answer", err)
+	}
+	if errors.Is(err, shared.ErrEnding) {
+		t.Errorf("Up of A: %v, want no error saying the shared process is ending, as a new one replaced it", err)
 	}
 }
 

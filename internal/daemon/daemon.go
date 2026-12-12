@@ -41,17 +41,13 @@ import (
 
 	"github.com/kravlab/hostrunner/internal/allow"
 	"github.com/kravlab/hostrunner/internal/contain"
+	"github.com/kravlab/hostrunner/internal/procgroup"
 	"github.com/kravlab/hostrunner/internal/protocol"
 	"github.com/kravlab/hostrunner/internal/rules"
 	"github.com/kravlab/hostrunner/internal/settings"
 	"github.com/kravlab/hostrunner/internal/transport"
 	"github.com/kravlab/hostrunner/internal/workspace"
 )
-
-// waitDelay bounds how long the daemon keeps forwarding output after the
-// command exits, so a background grandchild holding stdout open cannot keep
-// the client waiting forever.
-const waitDelay = 2 * time.Second
 
 // defaultRequestTimeout bounds how long a new connection may take to send
 // its request, so idle connections cannot pile up and exhaust descriptors.
@@ -65,26 +61,29 @@ type Server struct {
 	log              *slog.Logger
 	requestTimeout   time.Duration
 	askTimeout       time.Duration
-	onArm            func(a protocol.Arm, digest string) (stepAside bool) // nil: arming changes nothing
-	rereadFile       func() (Policy, string, error)                       // nil: the rules are never reread
-	approvals        *approvals                                           // nil: no approval socket, so nothing is approved
-	containerStopped func() bool                                          // nil: the armed container is not known to have stopped
-	rereadEvery      time.Duration                                        // 0: the rules file is not watched; see WithRereadEvery
-	allowed          func(allow.Scope) (bool, error)                      // nil: every content of the rules file is allowed; see WithAllowed
-	allowRequest     func(digest string) error                            // nil: no allow request is recorded; see WithAllowRequest
-	allowRecorder    func(writtenOver allow.Scope, digest string) error   // nil: no allow is recorded; see WithAllowRecorder
-	buildVersion     string                                               // "": unknown; see WithBuildVersion
-	settings         map[string]string                                    // nil: none reported; see WithSettings
-	process          string                                               // "": none reported; see WithProcess
-	mount            mountChecker                                         // the mount check: noMountCheck unless WithMountCheck; see MountChecked
-	mountOffHint     *string                                              // nil: the mount check is off; see WithMountCheck
-	environment      *Environment                                         // what commands and secret sources run with; never nil, see WithEnvironment
+	onArm            func(a protocol.Arm, digest string) (stepAside bool)     // nil: arming changes nothing
+	rereadFile       func() (Policy, string, error)                           // nil: the rules are never reread
+	approvals        *approvals                                               // nil: no approval socket, so nothing is approved
+	containerStopped func() bool                                              // nil: the armed container is not known to have stopped
+	rereadEvery      time.Duration                                            // 0: the rules file is not watched; see WithRereadEvery
+	allowed          func(allow.Scope) (bool, error)                          // nil: every content of the rules file is allowed; see WithAllowed
+	allowRequest     func(digest string) error                                // nil: no allow request is recorded; see WithAllowRequest
+	allowRecorder    func(writtenOver allow.Scope, digest string) error       // nil: no allow is recorded; see WithAllowRecorder
+	buildVersion     string                                                   // "": unknown; see WithBuildVersion
+	settings         map[string]string                                        // nil: none reported; see WithSettings
+	process          string                                                   // "": none reported; see WithProcess
+	warnings         func() []Warning                                         // nil: no warning holds; see WithWarnings
+	identify         func(ctx context.Context, conn net.Conn) (string, error) // nil: no request is identified; see WithRequester
+	mount            mountChecker                                             // the mount check: noMountCheck unless WithMountCheck; see MountChecked
+	mountOffHint     *string                                                  // nil: the mount check is off; see WithMountCheck
+	mountLiveCheck   MountCheck                                               // the mount check made before every request; see WithMountCheck
+	environment      *Environment                                             // what commands and secret sources run with; never nil, see WithEnvironment
 
 	// The order of the locks: a goroutine takes one only while it holds
 	// none listed after it, so they never wait for each other in a cycle.
 	// approvals.takeovers, then the mount check's hold (see serveSession);
-	// rereading; noticing; then notAllowedMu, armMu and mu, each held
-	// alone; then the locks of the approvals and of the sessions'
+	// rereading; noticing; warnMu; then notAllowedMu, armMu and mu, each
+	// held alone; then the locks of the approvals and of the sessions'
 	// frameWriters, which take none of these. refuseNotAllowed and
 	// endNotAllowed release notAllowedMu before they take noticing (see
 	// noticeChanges), and a reread holding rereading may take noticing
@@ -112,6 +111,12 @@ type Server struct {
 	draining       chan struct{}                      // closed once a stop drains the daemon
 	armMu          sync.Mutex                         // guards armNotAllowed
 	armNotAllowed  *protocol.ArmNotAllowed            // the change the last arm reported not allowed; nil for none; see pendingChanges
+	// warnMu is held while the session serving is told of a warning (see
+	// Warned), while a session says Hello (see helloWarnings) and while a
+	// session starts serving (see serveSession), so a session is never
+	// left without a warning of the latest arm, and never told of one
+	// twice. It guards each sessionConn.told.
+	warnMu sync.Mutex
 }
 
 // Policy decides whether a command may run; rules.Policy implements it. A
@@ -274,10 +279,10 @@ func New(mapper *workspace.Mapper, policy Policy, log *slog.Logger, opts ...Opti
 	for _, opt := range opts {
 		opt(s)
 	}
-	// After the options, so that WithMountCheck and WithApprovals work in
-	// any order.
+	// After the options, so that WithMountCheck, WithApprovals and
+	// WithWarnings work in any order.
 	if s.mountOffHint != nil {
-		s.mount = &mountState{log: s.log, approvals: s.approvals, offHint: *s.mountOffHint}
+		s.mount = &mountState{log: s.log, approvals: s.approvals, offHint: *s.mountOffHint, warnings: s.warnings, liveCheck: s.mountLiveCheck}
 	}
 	return s
 }
@@ -375,7 +380,7 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 	out := &frameWriter{conn: conn}
 	// The cause tells an approved run cancelled for its client from one
 	// cancelled for the daemon stopping (see cancelReason).
-	x := exchange{daemon: daemon, cancel: func() { cancel(errClientGone) }, conn: conn, out: out, reads: &reads}
+	x := exchange{daemon: daemon, cancel: func() { cancel(errClientGone) }, conn: conn, out: out, reads: &reads, requester: s.requesterOf(ctx, conn)}
 	// logArgs mark in the log every refusal of this connection's request,
 	// once its kind is known (a dry run).
 	var logArgs []any
@@ -409,7 +414,7 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		return
 	}
 	if f.Type == protocol.FrameDryRun {
-		s.dryRun(daemon, out, req)
+		s.dryRun(daemon, out, x.requester, req)
 		return
 	}
 	s.run(ctx, x, req)
@@ -420,11 +425,17 @@ var dryRunLogArgs = []any{"dry_run", true}
 
 // dryRun answers whether req would start: it runs the same checks as run,
 // then looks the program up as starting it would, and releases what the
-// checks opened, never starting the command or reading stdin. The answer
+// checks opened, never starting the command or reading stdin. Like run,
+// it makes the per-request mount check as it arrives, before the rules are
+// consulted, with the mount requirements of every rule that starts its
+// argv (see arrivalRequirements), and again as its last check, once the
+// others passed, where a run would check right before its start, with the
+// mount requirements of the rules it was prepared as (see
+// mountChecker.requestRefusal and prepared.startRequirements); who is the
+// requester its refusals are worded for, as a run's are. The answer
 // carries the warning of the daemon (see pendingAllowWarning).
-func (s *Server) dryRun(ctx context.Context, out *frameWriter, req protocol.Request) {
-	if r := s.mount.refusal(); r != nil {
-		s.reject(out, r.code, r.message, r.err, dryRunLogArgs...)
+func (s *Server) dryRun(ctx context.Context, out *frameWriter, who requester, req protocol.Request) {
+	if s.mountRefused(ctx, who, s.arrivalRequirements(req.Argv), s.rejecter(out, dryRunLogArgs...)) {
 		return
 	}
 	p, r := s.prepare(ctx, req, true)
@@ -437,8 +448,11 @@ func (s *Server) dryRun(ctx context.Context, out *frameWriter, req protocol.Requ
 		return
 	}
 	p.close()
+	if s.mountRefused(ctx, who, p.startRequirements(), s.rejecter(out, dryRunLogArgs...)) {
+		return
+	}
 	s.log.Info("dry run allowed", append(append(p.logArgs(req), "rule", p.rule), dryRunLogArgs...)...)
-	_ = out.writeJSON(protocol.FrameAllowed, protocol.Allowed{Rule: p.rule, Dir: p.fixedDir, Secrets: p.secrets, Approval: p.approval, Warning: s.pendingAllowWarning()})
+	_ = out.writeJSON(protocol.FrameAllowed, protocol.Allowed{Rule: p.rule, Dir: p.fixedDir, Secrets: p.secrets, Mounts: p.mountReport, Approval: p.approval, Warning: s.pendingAllowWarning()})
 }
 
 // arm handles FrameArm from `hostrunner up`, which reaches the daemon on
@@ -495,6 +509,12 @@ type prepared struct {
 	env      []string   // injected NAME=value variables over the daemon's
 	secrets  []string   // names of the secrets injected, for the log
 	masked   []string   // their values, masked in the command's output
+	// mountRequirements are the mount requirements of every rule that starts
+	// the command (rules.Allowed.Mounts), which the check right before the
+	// start, or a dry run's last check, checks (see startRequirements);
+	// mountReport are the same, for a dry run's answer.
+	mountRequirements []rules.MountRequirement
+	mountReport       []protocol.MountRequirement
 	// pathFailures are the arguments that failed their path checks and are
 	// passed as given, as the passes allowed (see prepareAllowed).
 	pathFailures []pathFailure
@@ -508,6 +528,17 @@ type prepared struct {
 func (p *prepared) close() {
 	p.dir.Close()
 	closeAll(p.files)
+}
+
+// startRequirements returns the mount requirements of every rule that
+// started the command p, the rule that allowed or approved it and the
+// shorter rules it inherits them from, grouped by the rule that declares
+// them, all from the rules.Allowed p was prepared from: a reread since
+// cannot pair a rule with requirements of another policy. It is for the
+// check right before the start and a dry run's last check (see
+// arrivalRequirements for the check as a request arrives).
+func (p *prepared) startRequirements() []ruleRequirements {
+	return requirementsByRule(p.mountRequirements)
 }
 
 // logArgs describe the command p prepared for req in the daemon log: the
@@ -578,7 +609,8 @@ func (s *Server) prepare(ctx context.Context, req protocol.Request, dryRun bool)
 // argument is passed as given, and the failure is in pathFailures.
 func (s *Server) prepareAllowed(ctx context.Context, req protocol.Request, allowed rules.Allowed, dryRun bool, passes pathPasses) (*prepared, *refusal) {
 	var err error
-	p := &prepared{rule: allowed.Rule, fixedDir: allowed.Dir, secrets: allowed.SecretNames()}
+	p := &prepared{rule: allowed.Rule, fixedDir: allowed.Dir, secrets: allowed.SecretNames(),
+		mountRequirements: allowed.Mounts, mountReport: allowed.MountRequirementsReport()}
 	if p.dir, p.hostPath, err = s.mapper.Open(req.Cwd); err != nil {
 		return nil, &refusal{protocol.ExitRejected, cwdMessage(req.Cwd, err), err}
 	}
@@ -607,8 +639,10 @@ func (s *Server) prepareAllowed(ctx context.Context, req protocol.Request, allow
 		}
 		return p, nil
 	}
-	values, r := sources.obtain(ctx, allowed.Secrets)
-	if r != nil {
+	// The workspace's path is plain text, not a secret: secretValues masks
+	// the secrets only.
+	values := rules.Values{rules.HostWorkspace: s.mapper.HostRoot()}
+	if r := sources.obtain(ctx, allowed.Secrets, values); r != nil {
 		return refuse(r.code, r.message, r.err)
 	}
 	if p.files, err = injectFiles(allowed.Inject.Files, values, p.files); err != nil {
@@ -628,20 +662,23 @@ func (s *Server) prepareAllowed(ctx context.Context, req protocol.Request, allow
 // before its command starts, a secret's command source, runs under: it
 // ends with the daemon, not with the request. reads counts the
 // goroutines reading conn (see readFrames), which handle waits for.
+// requester identifies the armed container conn comes from, for the
+// refusals of a failed mount check (see WithRequester); nil identifies
+// none.
 type exchange struct {
-	daemon context.Context
-	cancel context.CancelFunc
-	conn   net.Conn
-	out    *frameWriter
-	reads  *sync.WaitGroup
+	daemon    context.Context
+	cancel    context.CancelFunc
+	conn      net.Conn
+	out       *frameWriter
+	reads     *sync.WaitGroup
+	requester requester
 }
 
 // run executes req on x if it passes prepare; x.cancel stops it early. The
 // initial credit it sends once the command started carries the warning of
 // the daemon (see pendingAllowWarning).
 func (s *Server) run(ctx context.Context, x exchange, req protocol.Request) {
-	if r := s.mount.refusal(); r != nil {
-		s.reject(x.out, r.code, r.message, r.err)
+	if s.mountRefused(x.daemon, x.requester, s.arrivalRequirements(req.Argv), s.rejecter(x.out)) {
 		return
 	}
 	p, r := s.prepare(x.daemon, req, false)
@@ -658,20 +695,45 @@ func (s *Server) run(ctx context.Context, x exchange, req protocol.Request) {
 // the rules allow it, or a standing or session approval lets it through,
 // a repeat, which is an approved run (see approvals.startRepeat).
 func (s *Server) startUnasked(ctx context.Context, x exchange, req protocol.Request, p *prepared) {
-	s.start(ctx, x, req, p, func() (protocol.Frame, error) { return protocol.ReadFrame(x.conn) }, s.approvals.startRepeat(req, p))
+	s.start(ctx, x, startArgs{
+		req:  req,
+		p:    p,
+		next: func() (protocol.Frame, error) { return protocol.ReadFrame(x.conn) },
+		run:  s.approvals.startRepeat(req, p),
+	})
 }
 
 // frameSource returns the client's next frame, or an error once the
 // connection ends.
 type frameSource func() (protocol.Frame, error)
 
-// start runs p, the prepared command of req, on x: it streams stdio,
-// reading the client's frames from next, and reports the exit code;
-// x.cancel stops it early. For run, the approved run it is, it tells the
-// session serving the daemon the output and how the run ended, also when
-// it does not start; run is nil for a command the rules allowed. logArgs
-// (slog key-value pairs) go to its log lines.
-func (s *Server) start(ctx context.Context, x exchange, req protocol.Request, p *prepared, next frameSource, run *approvedRun, logArgs ...any) {
+// startArgs is the request start runs and how.
+type startArgs struct {
+	req  protocol.Request
+	p    *prepared   // the prepared command of req
+	next frameSource // where the client's frames come from
+	// run is the approved run req is, whose session start tells the output
+	// and how the run ended, also when it does not start; nil for a
+	// command the rules allowed.
+	run *approvedRun
+	// passed, when not nil, is called once every check has passed, right
+	// before the command starts, so that nothing it grants outlives a
+	// request refused before then.
+	passed  func()
+	logArgs []any // slog key-value pairs for its log lines
+}
+
+// start runs a.p, the prepared command of a.req, on x: it streams stdio,
+// reading the client's frames from a.next, and reports the exit code;
+// x.cancel stops it early. Right before the command starts, after every
+// other check, it makes the request's per-request mount check with a.p's
+// mount requirements (see mountChecker.requestRefusal and
+// prepared.startRequirements), refusing it on failure as a request from
+// x.requester. For a.run it tells
+// the session serving the daemon the output and how the run ended, also
+// when it does not start, and it calls a.passed (see startArgs).
+func (s *Server) start(ctx context.Context, x exchange, a startArgs) {
+	req, p, run := a.req, a.p, a.run
 	// The command inherits the files; the daemon's copies go once it has
 	// started (p.files is cleared then), or with the request on failure.
 	defer p.close()
@@ -680,10 +742,31 @@ func (s *Server) start(ctx context.Context, x exchange, req protocol.Request, p 
 	// starts nothing new.
 	key, ok := s.track(req)
 	if !ok {
-		s.rejectRun(x.out, run, refusal{protocol.ExitHostrunError, drainingMessage, errDraining}, drainingMessage)
+		s.rejectRun(x.out, run, *drainingRefusal(), drainingMessage)
 		return
 	}
 	defer s.untrack(key)
+
+	// The mounts are checked again right before the start, after every
+	// other check and the secrets, so that what the container could write
+	// meanwhile is not missed; with the requirements of the rules p was
+	// prepared as, whatever a reread since serves.
+	refused := s.mountRefused(x.daemon, x.requester, p.startRequirements(), func(r *refusal) {
+		if run != nil && run.start.Request != 0 {
+			// A run a human just approved is refused as a new request
+			// would be; a check the daemon's stop cut short did not
+			// fail.
+			reason := endedMountCheck
+			if errors.Is(r.err, errDraining) {
+				reason = endedDraining
+			}
+			s.log.Info("approval not run", "approval_id", run.start.Request, "reason", string(reason))
+		}
+		s.rejectRun(x.out, run, *r, r.message)
+	})
+	if refused {
+		return
+	}
 
 	cmd := s.command(ctx, p, x.out)
 	if run != nil {
@@ -698,6 +781,9 @@ func (s *Server) start(ctx context.Context, x exchange, req protocol.Request, p 
 		r := refusal{protocol.ExitHostrunError, "cannot start the command", err}
 		s.rejectRun(x.out, run, r, r.message)
 		return
+	}
+	if a.passed != nil {
+		a.passed()
 	}
 	if err := cmd.Start(); err != nil {
 		code, message := startFailure(req.Argv[0], err)
@@ -719,7 +805,7 @@ func (s *Server) start(ctx context.Context, x exchange, req protocol.Request, p 
 	queue := newStdinQueue(protocol.StdinWindow)
 	var streams sync.WaitGroup
 	contain.GoIn(ctx, &streams, func() {
-		if err := readClient(next, queue); err != nil {
+		if err := readClient(a.next, queue); err != nil {
 			s.reject(x.out, protocol.ExitHostrunError, err.Error(), err)
 		}
 		// The client is gone or broke the protocol: nobody is left to
@@ -735,15 +821,51 @@ func (s *Server) start(ctx context.Context, x exchange, req protocol.Request, p 
 	_ = stderr.Flush()
 	if ctx.Err() == nil {
 		code := exitCode(cmd.ProcessState)
-		s.log.Info("command finished", append(append(p.logArgs(req), logArgs...), "code", code, "wait_error", waitErr)...)
+		s.log.Info("command finished", append(append(p.logArgs(req), a.logArgs...), "code", code, "wait_error", waitErr)...)
 		_ = x.out.writeJSON(protocol.FrameExit, protocol.Exit{Code: code})
 		run.exited(code)
 	} else {
-		s.log.Info("command cancelled", append(p.logArgs(req), logArgs...)...)
+		s.log.Info("command cancelled", append(p.logArgs(req), a.logArgs...)...)
 		run.cancelled(ctx)
 	}
 	x.conn.Close()
 	streams.Wait()
+}
+
+// mountRefused makes the per-request mount check of a request from who
+// under ctx, with rrs, the mount requirements of every rule that starts it
+// (see mountChecker.requestRefusal) and, when it refuses the request,
+// refuses it through refuse. It reports whether it refused.
+func (s *Server) mountRefused(ctx context.Context, who requester, rrs []ruleRequirements, refuse func(r *refusal)) bool {
+	r := s.mount.requestRefusal(ctx, who, rrs)
+	if r != nil {
+		refuse(r)
+	}
+	return r != nil
+}
+
+// arrivalRequirements returns the mount requirements of every rule that
+// starts argv in the rules served now, grouped by the rule that declares
+// them, for the check of a request as it arrives: those of their Allowed
+// when they allow it, or of the Denial's Approved when they refuse it,
+// none when no rule starts it (see prepared.startRequirements for the
+// check right before the start).
+func (s *Server) arrivalRequirements(argv []string) []ruleRequirements {
+	allowed, err := s.rules().Check(argv)
+	if err != nil {
+		d, ok := errors.AsType[*rules.Denial](err)
+		if !ok {
+			return nil
+		}
+		allowed = d.Approved
+	}
+	return requirementsByRule(allowed.Mounts)
+}
+
+// rejecter returns the function that rejects a request on out as the
+// refusal it is given says, logArgs going to the log (see reject).
+func (s *Server) rejecter(out *frameWriter, logArgs ...any) func(r *refusal) {
+	return func(r *refusal) { s.reject(out, r.code, r.message, r.err, logArgs...) }
 }
 
 // rejectRun rejects the command of run, an approved run (nil for one the
@@ -1001,7 +1123,7 @@ func (s *Server) command(ctx context.Context, p *prepared, out *frameWriter) *ex
 func inDirectory(cmd *exec.Cmd, dir *os.File, hostPath string, env []string) *exec.Cmd {
 	cmd.Dir = fdPath(dir)
 	cmd.Env = commandEnv(env, hostPath)
-	ownGroup(cmd)
+	procgroup.InOwnGroup(cmd)
 	return cmd
 }
 
@@ -1010,15 +1132,6 @@ func streamTo(cmd *exec.Cmd, out *frameWriter) *exec.Cmd {
 	cmd.Stdout = streamWriter{out: out, frame: protocol.FrameStdout}
 	cmd.Stderr = streamWriter{out: out, frame: protocol.FrameStderr}
 	return cmd
-}
-
-// ownGroup starts cmd in a process group of its own, so that cancelling it
-// kills whatever it spawned too (e.g. git's ssh), and waits at most
-// waitDelay for its output after it exits.
-func ownGroup(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.WaitDelay = waitDelay
 }
 
 // commandEnv is env, the environment of a command, or of a secret's

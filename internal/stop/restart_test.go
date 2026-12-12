@@ -22,8 +22,11 @@ import (
 	"github.com/kravlab/hostrunner/internal/allow/allowtest"
 	"github.com/kravlab/hostrunner/internal/daemon"
 	"github.com/kravlab/hostrunner/internal/launch"
+	"github.com/kravlab/hostrunner/internal/procgroup"
+	"github.com/kravlab/hostrunner/internal/procgroup/procgrouptest"
 	"github.com/kravlab/hostrunner/internal/protocol"
 	"github.com/kravlab/hostrunner/internal/rules"
+	"github.com/kravlab/hostrunner/internal/selector"
 	"github.com/kravlab/hostrunner/internal/settings"
 	"github.com/kravlab/hostrunner/internal/shared"
 	"github.com/kravlab/hostrunner/internal/stop"
@@ -143,8 +146,9 @@ var staticClient = sync.OnceValues(func() (string, error) {
 
 // resolving returns how a test's restart resolves the new daemon's
 // settings: from restart's flags args and the variables vars alone, as
-// the terminal running restart would give them.
-func resolving(t *testing.T, vars map[string]string, args ...string) func(workspace string) (settings.Resolved, error) {
+// the terminal running restart would give them, and the container
+// selector the running daemon reports.
+func resolving(t *testing.T, vars map[string]string, args ...string) func(workspace string, running map[string]string) (settings.Resolved, error) {
 	t.Helper()
 	var f settings.Flags
 	fs := flag.NewFlagSet("restart", flag.ContinueOnError)
@@ -152,8 +156,8 @@ func resolving(t *testing.T, vars map[string]string, args ...string) func(worksp
 	if err := fs.Parse(args); err != nil {
 		t.Fatal(err)
 	}
-	return func(workspace string) (settings.Resolved, error) {
-		return f.Resolve(func(name string) string { return vars[name] }, workspace)
+	return func(workspace string, running map[string]string) (settings.Resolved, error) {
+		return f.ResolveRestart(func(name string) string { return vars[name] }, workspace, running)
 	}
 }
 
@@ -199,11 +203,20 @@ func restartConfig(t *testing.T, runtimes ...watch.Runtime) *stop.Restart {
 
 // allowRestart allows, as a human running `hostrunner allow` would, what
 // a restart with r starts for the host workspace workspace in each of the
-// runtime directories dirs, those of the daemons it replaces: its rules
-// file as it is now, with the daemon settings r resolves for it.
+// runtime directories dirs, those of the daemons it replaces, which report
+// no settings: its rules file as it is now, with the daemon settings r
+// resolves for it.
 func allowRestart(t *testing.T, r *stop.Restart, workspace string, dirs ...string) {
 	t.Helper()
-	s, err := r.Settings(workspace)
+	allowRestartOf(t, r, workspace, nil, dirs...)
+}
+
+// allowRestartOf is allowRestart for daemons that report the settings
+// running (see daemon.WithSettings): the daemon settings r resolves for the
+// restart are resolved with the container selector in running.
+func allowRestartOf(t *testing.T, r *stop.Restart, workspace string, running map[string]string, dirs ...string) {
+	t.Helper()
+	s, err := r.Settings(workspace, running)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,13 +330,24 @@ func (d *currentDaemon) stillServes(t *testing.T) {
 	}
 }
 
-// fakeRuntime reports one container for every workspace, running as
-// running says.
+// fakeRuntime reports one container for every label filter, running as
+// running says. It carries the filter's label, as a container a runtime
+// lists by that filter does; a filter with any value gets an empty value.
 type fakeRuntime struct{ running bool }
 
-func (r fakeRuntime) Containers(context.Context, string) ([]watch.Container, error) {
-	return []watch.Container{{ID: "c", Running: r.running, StartedAt: time.Now()}}, nil
+func (r fakeRuntime) Containers(_ context.Context, filter selector.LabelFilter) ([]watch.Container, error) {
+	value := filter.Value
+	if filter.AnyValue {
+		value = ""
+	}
+	return []watch.Container{{ID: "c", Labels: map[string]string{filter.Name: value}, Running: r.running, StartedAt: time.Now()}}, nil
 }
+
+func (r fakeRuntime) MountTable(context.Context, int) ([]watch.MountPoint, error) {
+	return nil, nil
+}
+
+func (r fakeRuntime) ProcessExists(int) bool { return false }
 
 const validRules = "rules:\n  - command: echo\n    args: any\n"
 
@@ -351,7 +375,8 @@ func TestRestartReplacesTheDaemon(t *testing.T) {
 	// Added to the shared process, the default: the arguments are the add
 	// request's, which carry no subcommand.
 	want := []string{"--socket", filepath.Join(d.dir, launch.SocketName), "--workspace", d.workspace, "--container-workspace", "/workspaces/app", "--workspace-settings", filepath.Join(d.workspace, ".devcontainer", "hostrunner.yaml"), "--rules-file", d.rulesFile, "--watch",
-		"--startup-timeout", "30m0s", "--grace", "15s", "--poll-interval", "2s", "--ask-timeout", "10m0s", "--request-timeout", "10s", "--process", "shared", "--reread", "--mount-check"}
+		"--startup-timeout", "30m0s", "--grace", "15s", "--poll-interval", "2s", "--stopped-inspection-max-age", "0s",
+		"--ask-timeout", "10m0s", "--request-timeout", "10s", "--process", "shared", "--reread", "--mount-check"}
 	if strings.Join(args, " ") != strings.Join(want, " ") {
 		t.Fatalf("the new daemon runs %q, want %q", args, want)
 	}
@@ -522,6 +547,26 @@ func TestRestartOfAnOlderDaemonNeedsAContainerRuntime(t *testing.T) {
 	}
 }
 
+// A container runtime that hangs, with a child holding its output open,
+// fails the check of an older daemon's container when the query times out,
+// instead of keeping the restart waiting for the child.
+func TestRestartOfAnOlderDaemonDoesNotWaitForAHungContainerRuntime(t *testing.T) {
+	d := startOlderDaemon(t, false, "")
+	binary, _ := procgrouptest.LeakyCommand(t, nil, "wait")
+	runtime := watch.CLI{Binary: binary}
+	start := time.Now()
+	_, err := runStop(t, stop.Config{Dir: d.dir, Restart: restartConfig(t, runtime), Commands: stop.Commands{Answer: stop.Kill}})
+	if err == nil || !strings.Contains(err.Error(), "the daemon keeps running") {
+		t.Fatalf("got %v, want the restart to fail and keep the daemon", err)
+	}
+	if elapsed, limit := time.Since(start), stop.RuntimeTimeout+procgroup.WaitDelay+procgrouptest.Margin; elapsed > limit {
+		t.Fatalf("the restart took %v, want at most %v", elapsed, limit)
+	}
+	if !d.running() {
+		t.Fatal("the older daemon was stopped")
+	}
+}
+
 // A restart says which of what the old daemon said of itself, its rules
 // file and whether it rereads, the new daemon's settings change.
 func TestRestartSaysWhatTheSettingsChange(t *testing.T) {
@@ -631,6 +676,144 @@ func TestRestartWithInvalidSettingsLeavesTheDaemonRunning(t *testing.T) {
 	want := "settings file " + host + `: grace: invalid duration "soon"; the daemon keeps running`
 	if err == nil || !strings.Contains(err.Error(), want) {
 		t.Fatalf("got %v, want an error containing %q", err, want)
+	}
+	d.stillServes(t)
+	if args := newDaemonArgs(t, d.dir); args != nil {
+		t.Fatalf("a new daemon started: %q", args)
+	}
+}
+
+// devcontainerID is a devcontainer id of the right form: 52 characters of
+// 0-9a-v.
+const devcontainerID = "0123456789abcdefghijklmnopqrstuv0123456789abcdefghij"
+
+// runningSelector is the container selector a current daemon of the tests
+// reports, as settings.Settings.AllowedSettings writes it.
+var runningSelector = map[string]string{
+	"id_label":        `["app=web","team=x"]`,
+	"config_file":     "/work/app/.devcontainer/devcontainer.json",
+	"devcontainer_id": devcontainerID,
+}
+
+// A restart starts the new daemon with the container selector the old one
+// reports, which no file or variable of the restart gives, and so the
+// allow it needs is the one of that selector.
+func TestRestartKeepsTheContainerSelectorOfTheDaemon(t *testing.T) {
+	d := startCurrentDaemon(t, validRules, false, append([]daemon.Option{daemon.WithSettings(runningSelector)}, rereading...)...)
+	r := restartConfig(t)
+	allowRestartOf(t, r, d.workspace, runningSelector, d.dir)
+	if out, err := runStop(t, stop.Config{Dir: d.dir, Restart: r}); err != nil {
+		t.Fatalf("restart: %v; printed %q", err, out)
+	}
+	d.waitStopped(t)
+	args := strings.Join(newDaemonArgs(t, d.dir), " ")
+	for _, want := range []string{"--id-label app=web", "--id-label team=x", "--config-file " + runningSelector["config_file"], "--devcontainer-id " + devcontainerID} {
+		if !strings.Contains(args, want) {
+			t.Errorf("the new daemon runs %q, want %s", args, want)
+		}
+	}
+}
+
+// A variable that sets a key of the container selector has no effect on a
+// restart, which keeps the running daemon's selector: it warns, naming the
+// variable, that restart keeps that selector and which of its flags change
+// it, and goes on.
+func TestRestartWarnsOfASelectorValueItIgnores(t *testing.T) {
+	d := startCurrentDaemon(t, validRules, false, append([]daemon.Option{daemon.WithSettings(runningSelector)}, rereading...)...)
+	r := restartConfig(t)
+	r.Settings = resolving(t, map[string]string{"HOSTRUNNER_RULES_FILE": "hostrun.yaml", "HOSTRUNNER_CONFIG_FILE": "/v/devcontainer.json"})
+	allowRestartOf(t, r, d.workspace, runningSelector, d.dir)
+	out, err := runStop(t, stop.Config{Dir: d.dir, Restart: r})
+	if err != nil {
+		t.Fatalf("restart: %v; printed %q", err, out)
+	}
+	for _, want := range []string{"hostrunner: warning: ", "HOSTRUNNER_CONFIG_FILE", "restart keeps the running daemon's container selector", "--id-label", "--config-file", "--devcontainer-id"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("printed %q, want it to contain %q", out, want)
+		}
+	}
+	if !strings.Contains(out, "hostrunner: restarted "+d.dir) {
+		t.Errorf("the restart did not go on: %q", out)
+	}
+	d.waitStopped(t)
+	if args := strings.Join(newDaemonArgs(t, d.dir), " "); !strings.Contains(args, "--config-file "+runningSelector["config_file"]) {
+		t.Errorf("the new daemon runs %q, want the running daemon's --config-file", args)
+	}
+}
+
+// Each flag of the container selector restart takes replaces its key of the
+// running daemon's selector, and leaves the others as that daemon has them.
+func TestRestartFlagReplacesItsKeyOfTheContainerSelector(t *testing.T) {
+	const otherConfig = "/other/app/.devcontainer/devcontainer.json"
+	otherID := strings.Repeat("a", 52)
+	kept := []string{"--id-label app=web", "--id-label team=x", "--config-file " + runningSelector["config_file"], "--devcontainer-id " + devcontainerID}
+	tests := []struct {
+		name     string
+		flags    []string
+		replaces string // the kept argument the flag replaces
+		want     string // the argument that replaces it
+	}{
+		{"id label", []string{"--id-label", "other=y"}, "--id-label app=web --id-label team=x", "--id-label other=y"},
+		{"config file", []string{"--config-file", otherConfig}, "--config-file " + runningSelector["config_file"], "--config-file " + otherConfig},
+		{"devcontainer id", []string{"--devcontainer-id", otherID}, "--devcontainer-id " + devcontainerID, "--devcontainer-id " + otherID},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := startCurrentDaemon(t, validRules, false, append([]daemon.Option{daemon.WithSettings(runningSelector)}, rereading...)...)
+			r := restartConfig(t)
+			r.Settings = resolving(t, besideRules, tt.flags...)
+			allowRestartOf(t, r, d.workspace, runningSelector, d.dir)
+			if out, err := runStop(t, stop.Config{Dir: d.dir, Restart: r}); err != nil {
+				t.Fatalf("restart: %v; printed %q", err, out)
+			}
+			d.waitStopped(t)
+			args := strings.Join(newDaemonArgs(t, d.dir), " ")
+			if !strings.Contains(args, tt.want) {
+				t.Errorf("the new daemon runs %q, want %s", args, tt.want)
+			}
+			for _, k := range kept {
+				if strings.Contains(tt.replaces, k) {
+					if strings.Contains(args, k) {
+						t.Errorf("the new daemon runs %q, want %s replaced", args, k)
+					}
+				} else if !strings.Contains(args, k) {
+					t.Errorf("the new daemon runs %q, want %s kept", args, k)
+				}
+			}
+		})
+	}
+}
+
+// A selector that restart's flag and the running daemon's selector make
+// invalid leaves the old daemon running, the error naming both sources.
+func TestRestartWithAnInvalidContainerSelectorLeavesTheDaemonRunning(t *testing.T) {
+	running := map[string]string{"id_label": `["devcontainer.config_file=/a/devcontainer.json"]`}
+	d := startCurrentDaemon(t, validRules, false, daemon.WithSettings(running))
+	r := restartConfig(t)
+	r.Settings = resolving(t, besideRules, "--config-file", "/b/devcontainer.json")
+	_, err := runStop(t, stop.Config{Dir: d.dir, Restart: r})
+	want := "--config-file and the running daemon: id_label"
+	if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "; the daemon keeps running") {
+		t.Fatalf("got %v, want an error containing %q and the daemon kept running", err, want)
+	}
+	d.stillServes(t)
+	if args := newDaemonArgs(t, d.dir); args != nil {
+		t.Fatalf("a new daemon started: %q", args)
+	}
+}
+
+// The allow a restart needs is that of the container selector it ends up
+// with: what is allowed for the running daemon's selector does not cover
+// one a flag of restart changes, which leaves the old daemon running.
+func TestRestartWithAChangedContainerSelectorNotAllowedLeavesTheDaemonRunning(t *testing.T) {
+	d := startCurrentDaemon(t, validRules, false, append([]daemon.Option{daemon.WithSettings(runningSelector)}, rereading...)...)
+	r := restartConfig(t)
+	allowRestartOf(t, r, d.workspace, runningSelector, d.dir)
+	r.Settings = resolving(t, besideRules, "--devcontainer-id", strings.Repeat("a", 52))
+	_, err := runStop(t, stop.Config{Dir: d.dir, Restart: r})
+	var notAllowed *launch.NotAllowedError
+	if !errors.As(err, &notAllowed) || !strings.Contains(err.Error(), "; the daemon keeps running") {
+		t.Fatalf("got %v, want the settings not allowed and the daemon kept running", err)
 	}
 	d.stillServes(t)
 	if args := newDaemonArgs(t, d.dir); args != nil {

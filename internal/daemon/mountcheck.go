@@ -1,24 +1,41 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"slices"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kravlab/hostrunner/internal/mountcheck"
 	"github.com/kravlab/hostrunner/internal/protocol"
+	"github.com/kravlab/hostrunner/internal/rules"
+	"github.com/kravlab/hostrunner/internal/watch"
 )
 
 // Messages of the refusals of the mount check, for the client: they name
-// container paths only. Those of a failed check end with mountOffForm.
+// container paths only, and the failing container by its name or ID,
+// never by its config file. Those of a failed check end with mountOffForm.
+// A form that names the failing container takes it first, as
+// mountFailureKey.subject words it, "the container" when the failure
+// names none.
 const (
-	mountPendingMessage      = "the mount check has not run yet: the daemon has not attached to the container; retry"
-	mountUnreadableMessage   = "the daemon cannot read the container's mounts to check them: every command is refused"
-	mountUncheckableMessage  = "the daemon cannot check the container's mounts: every command is refused"
-	mountWritableMessageForm = "the container can write %s, so it could change the daemon's configuration: every command is refused until it is mounted read-only"
+	mountPendingMessage         = "the mount check has not run yet: the daemon has not attached to the container; retry"
+	mountUnreadableMessageForm  = "the daemon cannot read the mounts of %s to check them: every command is refused"
+	mountUncheckableMessageForm = "the daemon cannot check the mounts of %s: every command is refused"
+	mountWritableMessageForm    = "%s can write %s, so it could change the daemon's configuration: every command is refused until it is mounted read-only"
+	// Of a failed mount requirement: the container, the container path,
+	// then the rule.
+	mountNotMountedMessageForm  = "%s does not have %s as a mount point of its own, which rule %q requires: the command is refused until it is mounted"
+	mountNotReadOnlyMessageForm = "%s can write %s, which rule %q requires to be read-only: the command is refused until it is mounted read-only"
+	// Of any other failure of the requirements stage: the container, then
+	// the rule.
+	mountRequirementUncheckableMessageForm = "the daemon cannot check the mounts of %s that rule %q requires: the command is refused"
 )
 
 // mountOffForm ends the refusals of a failed mount check with how a human
@@ -27,9 +44,75 @@ const (
 // container itself cannot.
 const mountOffForm = "; a human on the host can turn the mount check off: %s"
 
-// errMountPending is why a command is refused before the first mount
-// check of the latest arm.
-var errMountPending = errors.New("mount check pending: the daemon has not attached to the container yet")
+// mountSeveralConfigsNote comes right before mountOffForm in the refusals
+// of a failed mount check while the warning that the armed containers
+// belong to more than one devcontainer config holds
+// (watch.WarningSeveralConfigs): the failing container may be one the daemon
+// should not serve, and `hostrunner up` can select one config.
+const mountSeveralConfigsNote = "; another devcontainer config's container is armed: --config-file or --devcontainer-id on hostrunner up selects one config"
+
+// ErrMountCheckPending is why a command is refused before the first mount
+// check of the latest arm; the per-request check of WithMountCheck returns
+// it when it cannot run yet, before the latest arm has attached.
+var ErrMountCheckPending = errors.New("mount check pending: the daemon has not attached to the container yet")
+
+// MountCheck is the per-request mount check of WithMountCheck, made in two
+// stages on one reading of the live mount tables of the armed containers,
+// so that the daemon knows which stage failed. The protected-path stage is
+// the call itself: it reads the tables and checks the protected paths on
+// them, and its error refuses every command. When it passes it returns the
+// requirements stage, which checks the mount requirements of the rules
+// that start the request on the same tables, and whose error refuses only
+// the commands of the rule that declares the requirement that failed. The
+// requirements stage it returns with a nil error is never nil: the daemon
+// calls it without a check, so a nil one is a programming error.
+type MountCheck func(ctx context.Context) (MountRequirementsCheck, error)
+
+// MountRequirementsCheck is the requirements stage of a MountCheck: it
+// returns nil when the containers meet every one of reqs, the mount
+// requirements one rule of a request declares (the part of
+// rules.Allowed.Mounts that names that rule), or why they do not. The
+// daemon calls it once per rule that declares requirements, in the order
+// of their first requirement.
+type MountRequirementsCheck func(reqs []rules.MountRequirement) error
+
+// ruleRequirements are the mount requirements of one rule, reqs, which
+// the per-request mount check checks for a request besides the protected
+// paths, and rule, the command of the rule that declares them, for the
+// refusals and notices that name it: a failed requirement refuses the
+// commands of that rule, which are those it starts, whichever rule
+// selects the request. A request has those of every rule that starts it,
+// from one policy, the rules.Allowed that holds them (see
+// requirementsByRule).
+type ruleRequirements struct {
+	rule string
+	reqs []rules.MountRequirement
+}
+
+// requirementsByRule groups reqs, the mount requirements of every rule
+// that starts a request (rules.Allowed.Mounts), by the rule that declares
+// each (rules.MountRequirement.Rule), in the order the first requirement
+// of each rule comes in reqs, which keeps its own order; nil for none.
+func requirementsByRule(reqs []rules.MountRequirement) []ruleRequirements {
+	var groups []ruleRequirements
+	for _, req := range reqs {
+		i := slices.IndexFunc(groups, func(g ruleRequirements) bool { return g.rule == req.Rule })
+		if i < 0 {
+			groups = append(groups, ruleRequirements{rule: req.Rule})
+			i = len(groups) - 1
+		}
+		groups[i].reqs = append(groups[i].reqs, req)
+	}
+	return groups
+}
+
+// ruleResult is the result of the requirements stage of a live check for
+// one rule: err, why the mount requirements of rule are not met, or nil
+// when they are (see mountState.requestRefusal).
+type ruleResult struct {
+	rule string
+	err  error
+}
 
 // mountChecker is what the Server does about the mount check: mountState
 // when WithMountCheck turned the check on, noMountCheck, which does
@@ -45,12 +128,20 @@ type mountChecker interface {
 	// failure returns why the latest check failed, and the count of failed
 	// checks so far (see mountState.failure).
 	failure() (text string, failures uint64)
-	// refusal returns the refusal of every run, dry run and --ask while the
-	// check has not passed, or nil (see mountState.refusal).
-	refusal() *refusal
-	// recheck ends the request id, r, just enqueued, for a failed check
-	// (see mountState.recheck).
-	recheck(id uint64, r *approvalRequest) (outcome, bool)
+	// refusal returns the refusal of every run, dry run and --ask by the
+	// attach-time state, while the check of the latest arm has not passed,
+	// or nil, its message worded for a request from who (see
+	// mountState.refusal).
+	refusal(who requester) *refusal
+	// requestRefusal returns the refusal of a run, dry run or --ask from
+	// who by the per-request check: that of the attach-time state, then
+	// that of the live check made for the request now, with rrs, the
+	// requirements of every rule that starts it, or nil (see
+	// mountState.requestRefusal).
+	requestRefusal(ctx context.Context, who requester, rrs []ruleRequirements) *refusal
+	// recheck ends the request id, r, just enqueued from who, for a failed
+	// check of the attach-time state (see mountState.recheck).
+	recheck(id uint64, r *approvalRequest, who requester) (outcome, bool)
 	// holdReports makes the report of a failed check to a session wait for
 	// the caller (see mountState.reporting), until the returned function is
 	// called.
@@ -65,14 +156,31 @@ type mountChecker interface {
 // failed checks (see mountState.failure).
 type noMountCheck struct{}
 
-func (noMountCheck) rearmed(time.Time)             {}
-func (noMountCheck) checked(time.Time, error)      {}
-func (noMountCheck) failure() (string, uint64)     { return "", 0 }
-func (noMountCheck) refusal() *refusal             { return nil }
+// rearmed records nothing: with no mount check there is no pending state.
+func (noMountCheck) rearmed(time.Time) {}
+
+// checked drops err: no check ran, so there is no result to record.
+func (noMountCheck) checked(time.Time, error) {}
+
+// failure reports no failure text and no failed checks.
+func (noMountCheck) failure() (string, uint64) { return "", 0 }
+
+// refusal refuses nothing: it returns nil for every requester.
+func (noMountCheck) refusal(requester) *refusal { return nil }
+
+// holdReports holds nothing: no failed check is reported, so the returned
+// release does nothing.
 func (noMountCheck) holdReports() (release func()) { return func() {} }
 
-func (noMountCheck) recheck(uint64, *approvalRequest) (outcome, bool) {
+// recheck ends no request: it reports the outcome as not reached.
+func (noMountCheck) recheck(uint64, *approvalRequest, requester) (outcome, bool) {
 	return outcome{}, false
+}
+
+// requestRefusal checks nothing before a request, the mount requirements
+// of its rules included: none is refused.
+func (noMountCheck) requestRefusal(context.Context, requester, []ruleRequirements) *refusal {
+	return nil
 }
 
 // mountState is the result of the latest check of the armed container's
@@ -82,6 +190,17 @@ type mountState struct {
 	log       *slog.Logger // the Server's log
 	approvals *approvals   // the Server's approval sessions; nil without WithApprovals
 	offHint   string       // how a human on the host turns the check off; see WithMountCheck
+	// warnings returns the warnings that hold now (see WithWarnings); nil
+	// without that option.
+	warnings func() []Warning
+	// liveCheck is the check made for every request, on the live mount
+	// tables, its requirements stage with the mount requirements of each
+	// rule that starts the request (see WithMountCheck and requestRefusal).
+	liveCheck MountCheck
+	// requestsStarted counts the live checks started: each takes the next
+	// number as it starts, which orders their results (see
+	// requestChecked).
+	requestsStarted atomic.Uint64
 
 	mu sync.Mutex
 	// armedAt is the arm the latest is for: that of the latest re-arm
@@ -94,8 +213,173 @@ type mountState struct {
 	// the daemon (see MountChecked), to a session starting to serve it (see
 	// serveSession) and the recheck of an --ask request just enqueued (see
 	// recheck) one at a time: a session is told of a failure once, and
-	// before it is told of a request ended for it.
+	// before it is told of a request ended for it. It also makes the
+	// reports of the per-request checks one at a time (see requestChecked).
 	reporting sync.Mutex
+	// requestFailure is the path and reason of the latest per-request
+	// check whose protected-path stage failed, which refuses every
+	// command; the zero key once one passed that stage, or before any
+	// failed. Guarded by reporting.
+	requestFailure recordedFailure
+	// ruleFailures are, by rule, the path and reason of the latest failed
+	// check of the mount requirements the rule declares, which refuses only
+	// its commands; the zero key once a check of a request that has them
+	// passed them, none before any was checked. Guarded by reporting.
+	ruleFailures map[string]recordedFailure
+}
+
+// recordedFailure is the latest result of one stage of the per-request
+// check, for the protected paths or for the requirements of one rule (see
+// requestChecked): key, the zero key for a pass, and seq, the number of
+// the live check it is of (see requestsStarted).
+type recordedFailure struct {
+	key mountFailureKey
+	seq uint64
+}
+
+// mountFailureKind is the reason a mount check failed, as its refusal
+// tells it (see failureRefusal).
+type mountFailureKind string
+
+// Reasons a mount check fails.
+const (
+	mountWritable    mountFailureKind = "writable"      // a container can write a protected path (mountcheck.WritableError)
+	mountUnreadable  mountFailureKind = "unreadable"    // a container's mounts cannot be read (mountcheck.UnreadableError)
+	mountNotMounted  mountFailureKind = "not mounted"   // a required path is not a mount of its own (mountcheck.NotMountedError)
+	mountNotReadOnly mountFailureKind = "not read-only" // a container can write a path required read-only (mountcheck.ReadOnlyRequirementError)
+	mountUncheckable mountFailureKind = "uncheckable"   // any other failure of the protected-path stage
+	// mountRequirementUncheckable is any other failure of the requirements
+	// stage (see MountCheck): a container's mounts that cannot be read or
+	// resolved, which names the container, or e.g. a
+	// *mountcheck.UnresolvableError for a required path, which names none.
+	mountRequirementUncheckable mountFailureKind = "requirement uncheckable"
+)
+
+// mountFailureMessages build the message of the refusal of each kind of
+// failed mount check from its key and subject, which words the failing
+// container (see mountFailureKey.subject); a message that may name none,
+// as mountUncheckable, takes "the container" from it.
+var mountFailureMessages = map[mountFailureKind]func(key mountFailureKey, subject func() string) string{
+	mountWritable: func(key mountFailureKey, subject func() string) string {
+		return fmt.Sprintf(mountWritableMessageForm, subject(), key.containerPath)
+	},
+	mountUnreadable: func(_ mountFailureKey, subject func() string) string {
+		return fmt.Sprintf(mountUnreadableMessageForm, subject())
+	},
+	mountUncheckable: func(_ mountFailureKey, subject func() string) string {
+		return fmt.Sprintf(mountUncheckableMessageForm, subject())
+	},
+	mountNotMounted: func(key mountFailureKey, subject func() string) string {
+		return fmt.Sprintf(mountNotMountedMessageForm, subject(), key.containerPath, key.rule)
+	},
+	mountNotReadOnly: func(key mountFailureKey, subject func() string) string {
+		return fmt.Sprintf(mountNotReadOnlyMessageForm, subject(), key.containerPath, key.rule)
+	},
+	mountRequirementUncheckable: func(key mountFailureKey, subject func() string) string {
+		return fmt.Sprintf(mountRequirementUncheckableMessageForm, subject(), key.rule)
+	},
+}
+
+// mountStage is the stage of a mount check a failure is of (see
+// MountCheck).
+type mountStage int
+
+// Stages of a mount check.
+const (
+	stageProtected    mountStage = iota // the protected paths, or the attach-time check
+	stageRequirements                   // the mount requirements of one rule
+)
+
+// mountFailureKey is the path and reason of a failed mount check: two
+// failures with the same key are the same failure, whatever else their
+// error text says. Its zero value is no failure.
+type mountFailureKey struct {
+	stage         mountStage
+	kind          mountFailureKind
+	container     string // the container ID, of a writable, unreadable or uncheckable container or one failing a mount requirement
+	name          string // the name of that container; "" when it has none or the failure names no container
+	containerPath string // where in the container a protected path is writable, or a mount requirement fails
+	// rule is the rule whose mount requirements failed, for a failure of
+	// the requirements stage; "" otherwise.
+	rule string
+}
+
+// subject words the failing container of k as a refusal to a request from
+// who names it (see mountFailureMessages): "another container (…)" when
+// who is identified as a different armed container, "the container …"
+// otherwise, by its name, quoted, or by its ID when it has none. For a key
+// that names no container it is "the container", whatever who identifies:
+// there is no container to compare it with. It identifies who (see
+// requester.container) only for a key that names one.
+func (k mountFailureKey) subject(who requester) string {
+	if k.container == "" {
+		return "the container"
+	}
+	ref := k.container
+	if k.name != "" {
+		ref = strconv.Quote(k.name)
+	}
+	if id, ok := who.container(); ok && id != k.container {
+		return "another container (" + ref + ")"
+	}
+	return "the container " + ref
+}
+
+// ofRequirements reports whether k is a failure of the requirements stage
+// (see MountCheck), which refuses only the commands of k.rule, rather than
+// one that refuses every command.
+func (k mountFailureKey) ofRequirements() bool { return k.stage == stageRequirements }
+
+// failureKey returns the key of failure, the error of a failed mount
+// check of stage, or the zero key for nil. For stageRequirements, rule is
+// the rule whose requirements were checked; for stageProtected, which is
+// also the attach-time check, it is "".
+func failureKey(failure error, stage mountStage, rule string) mountFailureKey {
+	switch {
+	case failure == nil:
+		return mountFailureKey{}
+	case stage == stageRequirements:
+		if n, ok := errors.AsType[*mountcheck.NotMountedError](failure); ok {
+			return mountFailureKey{
+				stage:         stageRequirements,
+				kind:          mountNotMounted,
+				container:     n.Container,
+				name:          n.Name,
+				containerPath: n.ContainerPath,
+				rule:          rule,
+			}
+		}
+		if r, ok := errors.AsType[*mountcheck.ReadOnlyRequirementError](failure); ok {
+			return mountFailureKey{
+				stage:         stageRequirements,
+				kind:          mountNotReadOnly,
+				container:     r.Container,
+				name:          r.Name,
+				containerPath: r.ContainerPath,
+				rule:          rule,
+			}
+		}
+		// A container's unreadable mounts or unresolvable mount source names
+		// the container; a required path that cannot be resolved names none.
+		if u, ok := errors.AsType[*mountcheck.UnreadableError](failure); ok {
+			return mountFailureKey{stage: stageRequirements, kind: mountRequirementUncheckable, container: u.Container, name: u.Name, rule: rule}
+		}
+		if u, ok := errors.AsType[*mountcheck.UnresolvableError](failure); ok {
+			return mountFailureKey{stage: stageRequirements, kind: mountRequirementUncheckable, container: u.Container, name: u.Name, rule: rule}
+		}
+		return mountFailureKey{stage: stageRequirements, kind: mountRequirementUncheckable, rule: rule}
+	}
+	if w, ok := errors.AsType[*mountcheck.WritableError](failure); ok {
+		return mountFailureKey{kind: mountWritable, container: w.Container, name: w.Name, containerPath: w.ContainerPath}
+	}
+	if u, ok := errors.AsType[*mountcheck.UnreadableError](failure); ok {
+		return mountFailureKey{kind: mountUnreadable, container: u.Container, name: u.Name}
+	}
+	if u, ok := errors.AsType[*mountcheck.UnresolvableError](failure); ok {
+		// A mount source's names its container; a protected path's none.
+		return mountFailureKey{kind: mountUncheckable, container: u.Container, name: u.Name}
+	}
+	return mountFailureKey{kind: mountUncheckable}
 }
 
 // mountSnapshot is the result of the latest mount check, read at once.
@@ -121,11 +405,92 @@ func (m *mountState) snapshot() mountSnapshot {
 // client may retry, and while the latest result is a failure; offHint,
 // how a human on the host turns the check off (`mount_check: false in the
 // host settings file, …`), ends the refusals of a failed check. Without it
-// the Server ignores MountRearmed and MountChecked. New builds the check
-// once every option is applied, so that it reports to the approval
-// sessions of WithApprovals whichever option comes first.
-func WithMountCheck(offHint string) Option {
-	return func(s *Server) { s.mountOffHint = &offHint }
+// the Server ignores MountRearmed and MountChecked, and checks nothing
+// before a request. New builds the check once every option is applied,
+// so that it reports to the approval sessions of WithApprovals whichever
+// option comes first.
+//
+// Once the check of the latest arm has passed, check, which must not be
+// nil, checks the mounts again for every request, on the live mount
+// tables of the armed containers: for a run as it arrives and right
+// before its command would start; for a dry run as it arrives and as its
+// last check; for an --ask as it arrives, before it is queued, and once
+// after the human's answer, right before the approved run starts, a
+// standing or session approval granted only once it passed; for a repeat
+// of a standing or session approval as for a run. Its protected-path
+// stage checks the protected paths; its requirements stage (see
+// MountCheck), the mount requirements of the rules that start the
+// request, those of every rule whose command is a prefix of its argv,
+// each rule's apart: as the request arrives, those of the rules served at
+// that moment, an argv no rule starts having none; after the other
+// checks, those of the rules as they were prepared for the command that
+// was allowed or approved, so the rules and their requirements always
+// come from one policy. A nil error of both passes; ErrMountCheckPending
+// from the protected-path stage, when it cannot run yet, refuses the
+// request as before the first check; any other error refuses it as a
+// failed check does, without withdrawing the requests waiting for an
+// answer or changing the result MountChecked recorded. Any error of the
+// requirements stage names the rule in the refusal and the session's
+// notice: a *mountcheck.NotMountedError or
+// *mountcheck.ReadOnlyRequirementError the requirement that failed, any
+// other that the rule's requirements cannot be checked. It is called
+// concurrently, under the daemon's context.
+//
+// The refusal of a failed check names the failing container its error
+// carries, by name or else ID, as another container when WithRequester
+// identifies the request as coming from a different armed container, and
+// says so while the several-configs warning of WithWarnings holds (see
+// mountState.failureRefusal); the daemon log, the session's notice and
+// protocol.DaemonInfo.MountCheckFailed carry the error's text, which
+// names its ID, name and config file.
+func WithMountCheck(offHint string, check MountCheck) Option {
+	return func(s *Server) { s.mountOffHint, s.mountLiveCheck = &offHint, check }
+}
+
+// WithRequester lets the refusals of a failed mount check tell a request
+// that comes from another armed container than the failing one (see
+// mountState.failureRefusal): identify returns the ID, as the container
+// runtime reports it, of the armed container conn, the connection of a
+// request to the container's socket, comes from, or an error when it
+// cannot tell, a peer that is no armed container's included. The daemon
+// calls it only when it words such a refusal, at most once per request,
+// from the request's goroutine, with ctx, the request's context, which
+// ends with the request and with the daemon; identify may query the
+// container runtime under it. It takes an error, or an empty ID, for a
+// request not identified, worded as from the failing container. Whether a
+// request is refused never depends on it. Without it, no request is
+// identified.
+func WithRequester(identify func(ctx context.Context, conn net.Conn) (containerID string, err error)) Option {
+	return func(s *Server) { s.identify = identify }
+}
+
+// requester identifies the armed container a request comes from (see
+// WithRequester), for the refusals of a failed mount check: it returns the
+// container's ID and true, or false when the request is not identified.
+// The one requesterOf returns identifies on its first call only. A nil
+// requester identifies no request (see container).
+type requester func() (containerID string, ok bool)
+
+// container returns what r identifies, or "" and false for a nil r.
+func (r requester) container() (containerID string, ok bool) {
+	if r == nil {
+		return "", false
+	}
+	return r()
+}
+
+// requesterOf returns the requester of a request on conn, whose context is
+// ctx: nil without WithRequester, otherwise one that calls its identify
+// function with ctx on its first call only, and remembers the answer.
+func (s *Server) requesterOf(ctx context.Context, conn net.Conn) requester {
+	if s.identify == nil {
+		return nil
+	}
+	identify := s.identify
+	return sync.OnceValues(func() (string, bool) {
+		id, err := identify(ctx, conn)
+		return id, err == nil && id != ""
+	})
 }
 
 // MountRearmed puts the mount check back to pending for the arm at
@@ -156,7 +521,7 @@ func (m *mountState) rearmed(armedAt time.Time) {
 
 // MountChecked records err, the result of the check of the mounts of the
 // container the Server attached to for the arm at armedAt
-// (mountcheck.Check), called on every attach: the result of the latest arm
+// (mountcheck.Mounts.Check), called on every attach: the result of the latest arm
 // wins. A result of an arm earlier than the latest re-arm or result, from
 // a poll under way as the daemon was re-armed, is dropped. nil passes, and
 // commands are served again. A failure refuses every run, dry run and
@@ -194,7 +559,8 @@ func (m *mountState) checked(armedAt time.Time, err error) {
 		m.log.Info("mount check passed")
 	default:
 		m.log.Warn("mount check failed: every command is refused", "error", err)
-		m.approvals.mountCheckFailed(err, m.failureRefusal(err))
+		// One refusal for every waiting request: no requester is known.
+		m.approvals.mountCheckFailed(err, m.failureRefusal(err, stageProtected, "", nil))
 	}
 }
 
@@ -210,42 +576,176 @@ func (m *mountState) failure() (text string, failures uint64) {
 	return r.failure.Error(), r.failures
 }
 
-// refusal returns the refusal of every run, dry run and --ask while the
-// mount check has not passed (see WithMountCheck), or nil. Its message
-// names container paths only; its error, for the log, the host's.
-func (m *mountState) refusal() *refusal {
+// refusal returns the refusal of every run, dry run and --ask by the
+// attach-time state: while the mount check of the latest arm has not
+// passed (see WithMountCheck), or nil. Unlike requestRefusal, it checks
+// nothing now. Its message names container paths only, and the failing
+// container as a request from who sees it (see failureRefusal); its error,
+// for the log, the host's.
+func (m *mountState) refusal(who requester) *refusal {
 	r := m.snapshot()
 	switch {
 	case !r.checked:
-		return &refusal{protocol.ExitHostrunError, mountPendingMessage, errMountPending}
+		return pendingRefusal()
 	case r.failure == nil:
 		return nil
 	}
-	return m.failureRefusal(r.failure)
+	return m.failureRefusal(r.failure, stageProtected, "", who)
 }
 
-// failureRefusal returns the refusal of every run, dry run and --ask for
-// failure, the error of a failed mount check (see refusal); its message
-// ends with how to turn the check off (see WithMountCheck).
-func (m *mountState) failureRefusal(failure error) *refusal {
-	message := mountUncheckableMessage
-	if w, ok := errors.AsType[*mountcheck.WritableError](failure); ok {
-		message = fmt.Sprintf(mountWritableMessageForm, w.ContainerPath)
-	} else if _, ok := errors.AsType[*mountcheck.UnreadableError](failure); ok {
-		message = mountUnreadableMessage
+// pendingRefusal returns the refusal of every run, dry run and --ask
+// before the mount check can run: a hostrun failure the client may retry.
+func pendingRefusal() *refusal {
+	return &refusal{protocol.ExitHostrunError, mountPendingMessage, ErrMountCheckPending}
+}
+
+// requestRefusal returns the refusal of a run, dry run or --ask from who
+// by the per-request mount check, or nil: that of the attach-time state while it
+// has not passed (see refusal), otherwise that of the live check made for
+// the request now with rrs, the requirements of every rule that starts it
+// (WithMountCheck), pending while it cannot run yet and failed while it
+// fails, the session serving the daemon told of each new failure (see
+// requestChecked). The requirements stage checks each rule's requirements
+// apart, so that a failure names the rule that declares the requirement
+// that failed, the first of rrs when several fail. A live check that ends
+// with ctx done, the daemon stopping, refuses the request as a stopping
+// daemon does, its result neither recorded nor told. Its message names
+// container paths only, and the failing container as a request from who
+// sees it (see failureRefusal); its error, for the log, the host's.
+func (m *mountState) requestRefusal(ctx context.Context, who requester, rrs []ruleRequirements) *refusal {
+	if r := m.refusal(who); r != nil {
+		return r
 	}
-	message += fmt.Sprintf(mountOffForm, m.offHint)
-	return &refusal{protocol.ExitRejected, message, fmt.Errorf("mount check failed: %w", failure)}
+	seq := m.requestsStarted.Add(1)
+	requirements, protected := m.liveCheck(ctx)
+	var required []ruleResult // the requirements stage for each of rrs, run only once the protected paths passed
+	if protected == nil {
+		required = make([]ruleResult, len(rrs))
+		for i, rr := range rrs {
+			required[i] = ruleResult{rule: rr.rule, err: requirements(rr.reqs)}
+		}
+	}
+	if ctx.Err() != nil {
+		// What the check found, cut short, is not the container's state.
+		return drainingRefusal()
+	}
+	pending := func(r ruleResult) bool { return errors.Is(r.err, ErrMountCheckPending) }
+	if errors.Is(protected, ErrMountCheckPending) || slices.ContainsFunc(required, pending) {
+		return pendingRefusal()
+	}
+	m.requestChecked(seq, protected, required)
+	if protected != nil {
+		return m.failureRefusal(protected, stageProtected, "", who)
+	}
+	for _, r := range required {
+		if r.err != nil {
+			return m.failureRefusal(r.err, stageRequirements, r.rule, who)
+		}
+	}
+	return nil
 }
 
-// recheck ends request id, r, just enqueued, for the failed mount check
-// when the check failed after ask's gate: mountCheckFailed did not find it
-// waiting. It returns the request's outcome, whatever ended it first, and
-// true, or false when the check has not failed.
-func (m *mountState) recheck(id uint64, r *approvalRequest) (outcome, bool) {
+// requestChecked records the result of the live check numbered seq (see
+// requestsStarted), made for a request: protected, the result of its
+// protected-path stage, and, once that passed, required, that of its
+// requirements stage for each rule that starts it. It tells the session serving
+// the daemon of a failure unlike the latest one of its stage: a failed
+// protected path once per path and reason (failureKey), again after any
+// check passed the protected paths (see requestFailure); a failure of the
+// requirements of a rule once per path and reason for that rule, again
+// after a check of a request that has that same rule's requirements
+// passed them (see ruleFailures), whatever the requests of other rules
+// found meanwhile. In each, a result of a check that started before the
+// one recorded last is stale and dropped, so concurrent checks are
+// recorded in the order they started. Unlike MountChecked, it ends no
+// request waiting for an answer.
+func (m *mountState) requestChecked(seq uint64, protected error, required []ruleResult) {
 	m.reporting.Lock()
 	defer m.reporting.Unlock()
-	refused := m.refusal()
+	m.record(&m.requestFailure, seq, protected, stageProtected, "")
+	if protected != nil {
+		return
+	}
+	if m.ruleFailures == nil {
+		m.ruleFailures = make(map[string]recordedFailure)
+	}
+	for _, r := range required {
+		// Kept once it passes, so that its seq still drops stale results.
+		f := m.ruleFailures[r.rule]
+		m.record(&f, seq, r.err, stageRequirements, r.rule)
+		m.ruleFailures[r.rule] = f
+	}
+}
+
+// record records in f the result of the live check numbered seq, failure,
+// of stage (of the requirements of rule for stageRequirements, "" for
+// stageProtected; see failureKey), unless it is stale, and tells the
+// session serving the daemon of a failure unlike the one f holds (see
+// requestChecked). The caller holds reporting.
+func (m *mountState) record(f *recordedFailure, seq uint64, failure error, stage mountStage, rule string) {
+	if seq < f.seq {
+		return
+	}
+	f.seq = seq
+	key := failureKey(failure, stage, rule)
+	if key == f.key {
+		return
+	}
+	f.key = key
+	if failure != nil {
+		m.approvals.tellMountCheckFailed(failure, key.rule)
+	}
+}
+
+// failureRefusal returns the refusal of a run, dry run or --ask from who
+// for failure, the error of a failed mount check of stage (see refusal):
+// of every one for stageProtected, of those of rule for stageRequirements,
+// the stage checking rule's mount requirements (see failureKey). Its
+// message names the failing container, when the failure has one, by name
+// or else ID, never by its config file, a host path: as another container
+// when who is identified as a different armed container (see
+// mountFailureKey.subject), which only such a message asks who; nil who
+// identifies nothing. It ends with how to turn the check off (see
+// WithMountCheck). Its error, for the log, is failure's, which names the
+// container's ID, name and config file, and names the rule of a failure
+// of the requirements stage. Its exit code is protocol.ExitRejected: no
+// approval lets the request through. While the several-configs warning
+// holds as it is built, its message says so before the way to turn the
+// check off (see mountSeveralConfigsNote).
+func (m *mountState) failureRefusal(failure error, stage mountStage, rule string, who requester) *refusal {
+	key := failureKey(failure, stage, rule)
+	message := mountFailureMessages[key.kind](key, func() string { return key.subject(who) })
+	if m.severalConfigs() {
+		message += mountSeveralConfigsNote
+	}
+	message += fmt.Sprintf(mountOffForm, m.offHint)
+	err := fmt.Errorf("mount check failed: %w", failure)
+	if key.ofRequirements() {
+		err = fmt.Errorf("mount check failed: rule %q: %w", key.rule, failure)
+	}
+	return &refusal{protocol.ExitRejected, message, err}
+}
+
+// severalConfigs reports whether the warning that the armed containers
+// belong to more than one devcontainer config holds now (see
+// WithWarnings).
+func (m *mountState) severalConfigs() bool {
+	if m.warnings == nil {
+		return false
+	}
+	return slices.ContainsFunc(m.warnings(), func(w Warning) bool { return w.Kind == watch.WarningSeveralConfigs })
+}
+
+// recheck ends request id, r, just enqueued from who, for the failed
+// mount check when the attach-time state failed after ask's gate:
+// mountCheckFailed did not find it waiting. Its client is refused as a
+// request from who (see refusal). It makes no live check (see
+// requestRefusal). It returns the request's outcome, whatever ended it
+// first, and true, or false when the check has not failed.
+func (m *mountState) recheck(id uint64, r *approvalRequest, who requester) (outcome, bool) {
+	m.reporting.Lock()
+	defer m.reporting.Unlock()
+	refused := m.refusal(who)
 	if refused == nil {
 		return outcome{}, false
 	}
@@ -259,11 +759,46 @@ func (m *mountState) holdReports() (release func()) {
 	return m.reporting.Unlock
 }
 
+// tellMountCheckFailed tells the session serving the daemon, if it reads
+// the frame (protocol.Serve.MountCheck), that a per-request mount check
+// failed with failure, which the frame names in Rule, not in Error, when
+// it is a failure of the requirements stage, of the mount requirements of
+// rule; rule is "" for one of the protected paths. Unlike
+// mountCheckFailed, it ends no request. A session that does not take the
+// frame is gone, as in enqueue.
+func (a *approvals) tellMountCheckFailed(failure error, rule string) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	c := a.serving
+	a.mu.Unlock()
+	if c == nil {
+		return
+	}
+	if err := c.sendMountCheckFailed(c.out.writeJSON, failure.Error(), rule); err != nil {
+		c.conn.Close()
+	}
+}
+
+// sendMountCheckFailed sends c, through send, the notice that a mount
+// check failed with failed, a failure of the mount requirements of rule
+// when rule is not "", if c reads it (protocol.Serve.MountCheck). It
+// returns the error of send.
+func (c *sessionConn) sendMountCheckFailed(send func(protocol.FrameType, any) error, failed, rule string) error {
+	if !c.readsMountCheck.Load() {
+		return nil
+	}
+	return send(protocol.FrameMountCheckFailed, protocol.MountCheckFailed{Error: failed, Rule: rule})
+}
+
 // mountCheckFailed tells the session serving the daemon, if it reads the
 // frame (protocol.Serve.MountCheck), that the mount check failed with
 // failure, and ends every request waiting for an answer for it, their
 // clients refused with refused, as a new request would be
-// (mountState.failureRefusal); the session is told of their ends after
+// (mountState.failureRefusal), one refusal for all of them, worded for no
+// requester: none of them is told the failing container is another one
+// (see WithRequester). The session is told of their ends after
 // the failure, in the order of their ids. A session that does not take the
 // frames is gone, as in enqueue.
 func (a *approvals) mountCheckFailed(failure error, refused *refusal) {
@@ -288,9 +823,6 @@ func (a *approvals) mountCheckFailed(failure error, refused *refusal) {
 	}
 	slices.Sort(ids)
 	a.tellWithdrawn(c, told, ids, func(send func(protocol.FrameType, any) error) error {
-		if !c.readsMountCheck.Load() {
-			return nil
-		}
-		return send(protocol.FrameMountCheckFailed, protocol.MountCheckFailed{Error: failure.Error()})
+		return c.sendMountCheckFailed(send, failure.Error(), "")
 	})
 }

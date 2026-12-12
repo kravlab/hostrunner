@@ -128,6 +128,7 @@ type sessionConn struct {
 	notices         atomic.Bool             // it reads FrameRulesReread (protocol.Serve.Notices)
 	readsMountCheck atomic.Bool             // it reads FrameMountCheckFailed (protocol.Serve.MountCheck)
 	readsNotAllowed atomic.Bool             // it reads FrameRulesNotAllowed (protocol.Serve.RulesNotAllowed)
+	readsWarnings   atomic.Bool             // it reads FrameDaemonWarning (protocol.Serve.Warnings)
 	runs            atomic.Pointer[runFeed] // where its run frames go, once it asked for them (protocol.Serve.Runs)
 	// helloMountFailures is the count of failed mount checks
 	// (mountSnapshot.failures) as its DaemonInfo was sent: a failure that
@@ -135,6 +136,23 @@ type sessionConn struct {
 	// (protocol.DaemonInfo.MountCheckFailed), which serveSession does not
 	// send it again; only its handleSession uses it.
 	helloMountFailures uint64
+	// told are the warnings it was told of: those its DaemonInfo carried
+	// (protocol.DaemonInfo.Warnings), those serveSession sent as it started
+	// serving and those Warned sent it. None of them is told again (see
+	// Warning.sameAs). It is guarded by Server.warnMu; see noteTold and
+	// wasTold.
+	told []Warning
+}
+
+// noteTold records that c was told of w. The caller holds Server.warnMu.
+func (c *sessionConn) noteTold(w Warning) {
+	c.told = append(c.told, w)
+}
+
+// wasTold reports whether c was told of w, or of a warning of the same arm
+// and kind. The caller holds Server.warnMu.
+func (c *sessionConn) wasTold(w Warning) bool {
+	return slices.ContainsFunc(c.told, w.sameAs)
 }
 
 // approvalRequest is a request waiting for its outcome, which arrives once
@@ -662,6 +680,7 @@ func (s *Server) handleSession(ctx context.Context, conn net.Conn) {
 		Stops: true, ContainerStopped: s.containerStopped != nil && s.containerStopped(),
 		Rereads: s.rereadsByItself(), NoReread: !s.rereadsByItself(), BuildVersion: s.buildVersion,
 		Runs: true, Settings: s.settings, MountCheckFailed: mountFailed, Process: s.process,
+		Warnings: s.helloWarnings(c),
 	})
 	defer func() {
 		// The daemon stopping closes the connection too: its requests end
@@ -699,6 +718,7 @@ func (s *Server) handleSession(ctx context.Context, conn net.Conn) {
 			c.notices.Store(sv.Notices)
 			c.readsMountCheck.Store(sv.MountCheck)
 			c.readsNotAllowed.Store(sv.RulesNotAllowed)
+			c.readsWarnings.Store(sv.Warnings)
 			if sv.Runs && c.runs.Load() == nil {
 				feed := newRunFeed(out)
 				c.runs.Store(feed)
@@ -835,8 +855,10 @@ func (a *approvals) waitingMsg(id uint64) (protocol.ApprovalRequest, bool) {
 // not allowed (protocol.Serve.RulesNotAllowed) is told of each change not
 // allowed pending (see pendingChanges), its allow checked again, so not of
 // one allowed by now; what the session serving was told becomes those
-// changes (see noticeChanges). It then tells the session it replaced,
-// which it drops. Take-overs run one at a time.
+// changes (see noticeChanges), and a c that reads the warnings
+// (protocol.Serve.Warnings) is told of each warning that holds now but
+// its DaemonInfo did not carry (see untoldWarnings). It then tells the
+// session it replaced, which it drops. Take-overs run one at a time.
 func (s *Server) serveSession(c *sessionConn, takeOver bool) string {
 	s.approvals.takeovers.Lock()
 	defer s.approvals.takeovers.Unlock()
@@ -852,6 +874,11 @@ func (s *Server) serveSession(c *sessionConn, takeOver bool) string {
 		h   handover
 	)
 	pending := s.pendingChanges()
+	// A warning of the latest arm reaches c in its DaemonInfo, here or from
+	// Warned once c serves (see Warned).
+	s.warnMu.Lock()
+	defer s.warnMu.Unlock()
+	warnings := s.untoldWarnings(c)
 	err := c.out.batch(func(send func(protocol.FrameType, any) error) error {
 		if why, h = s.approvals.serve(c, takeOver); why != "" {
 			return nil
@@ -859,8 +886,8 @@ func (s *Server) serveSession(c *sessionConn, takeOver bool) string {
 		if err := send(protocol.FrameServing, nil); err != nil {
 			return err
 		}
-		if failed, failures := s.mount.failure(); failed != "" && failures != c.helloMountFailures && c.readsMountCheck.Load() {
-			if err := send(protocol.FrameMountCheckFailed, protocol.MountCheckFailed{Error: failed}); err != nil {
+		if failed, failures := s.mount.failure(); failed != "" && failures != c.helloMountFailures {
+			if err := c.sendMountCheckFailed(send, failed, ""); err != nil {
 				return err
 			}
 		}
@@ -869,6 +896,14 @@ func (s *Server) serveSession(c *sessionConn, takeOver bool) string {
 				if err := send(protocol.FrameRulesNotAllowed, n); err != nil {
 					return err
 				}
+			}
+		}
+		if c.readsWarnings.Load() {
+			for _, w := range warnings {
+				if err := send(protocol.FrameDaemonWarning, protocol.DaemonWarning{Text: w.Text}); err != nil {
+					return err
+				}
+				c.noteTold(w)
 			}
 		}
 		for _, m := range h.earlier {
@@ -956,8 +991,7 @@ func (s *Server) ask(ctx context.Context, x exchange, f protocol.Frame) {
 			return
 		}
 	}
-	if r := s.mount.refusal(); r != nil {
-		s.reject(x.out, r.code, r.message, r.err)
+	if s.mountRefused(x.daemon, x.requester, s.arrivalRequirements(req.Argv), s.rejecter(x.out)) {
 		return
 	}
 	need, r := s.assessApproval(x.daemon, req)
@@ -1010,7 +1044,7 @@ func (s *Server) ask(ctx context.Context, x exchange, f protocol.Frame) {
 	}
 	// The mount check may have failed between the gate above and the
 	// enqueue, after the requests waiting then were ended for it.
-	o, rechecked := s.mount.recheck(id, request)
+	o, rechecked := s.mount.recheck(id, request, x.requester)
 	guarded := need.text.guarded()
 	s.log.Info("approval requested", "approval_id", id, "argv", req.Argv, "dir", need.hostDir, "reasons", need.text.agentReasons, "guarded", guarded, "timeout", timeout)
 	_ = x.out.writeJSON(protocol.FrameWaiting, protocol.Waiting{Reasons: need.text.agentReasons, Guarded: guarded, Warning: s.pendingAllowWarning()})
@@ -1077,16 +1111,6 @@ func (s *Server) ask(ctx context.Context, x exchange, f protocol.Frame) {
 		s.rejectRun(x.out, run, *endedDraining.refusal(), drainingMessage)
 		return
 	}
-	if r := s.mount.refusal(); r != nil {
-		// The mount check failed after the answer: the command is refused
-		// as a new one would be, and nothing is granted.
-		if p != nil {
-			p.close()
-		}
-		s.log.Info("approval not run", "approval_id", id, "reason", string(endedMountCheck))
-		s.rejectRun(x.out, run, *r, r.message)
-		return
-	}
 	_ = x.out.writeJSON(protocol.FrameApproved, protocol.Approved{Scope: scope})
 	// Only the path failures the human saw are passed as given, for the
 	// reason they saw: one that fails its check only now, or otherwise (a
@@ -1099,23 +1123,34 @@ func (s *Server) ask(ctx context.Context, x exchange, f protocol.Frame) {
 			return
 		}
 	}
+	var grant func()
 	if scope == protocol.ScopeStanding || scope == protocol.ScopeSession {
-		// Granted once the approved command has passed its checks, so a
-		// request refused at its start leaves nothing standing. A session
-		// approval belongs to the session that gave the answer.
+		// Granted by start once the approved command has passed every
+		// check, the mount check right before its start included, so a
+		// request refused before it starts leaves nothing standing. A
+		// session approval belongs to the session that gave the answer.
 		var by *sessionConn
 		if scope == protocol.ScopeSession {
 			by = o.by
 		}
-		if n, ok := s.approvals.grant(req, guarded, seen, by); ok {
-			s.log.Info(string(scope)+" approval granted", "approval", n, "argv", req.Argv, "dir", need.hostDir, "approval_id", id)
-		} else {
-			// The session left while the command was checked: it runs as
-			// approved, but nothing is held for it.
-			s.log.Info("session approval not granted", "approval_id", id, "reason", approvalsEndedLeft)
+		grant = func() {
+			if n, ok := s.approvals.grant(req, guarded, seen, by); ok {
+				s.log.Info(string(scope)+" approval granted", "approval", n, "argv", req.Argv, "dir", need.hostDir, "approval_id", id)
+			} else {
+				// The session left while the command was checked: it runs
+				// as approved, but nothing is held for it.
+				s.log.Info("session approval not granted", "approval_id", id, "reason", approvalsEndedLeft)
+			}
 		}
 	}
-	s.start(ctx, x, req, p, frames.next, run, "approved", scope, "approval_id", id)
+	s.start(ctx, x, startArgs{
+		req:     req,
+		p:       p,
+		next:    frames.next,
+		run:     run,
+		passed:  grant,
+		logArgs: []any{"approved", scope, "approval_id", id},
+	})
 }
 
 // approvalNeed is what --ask would ask a human about a request: what the

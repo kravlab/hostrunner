@@ -216,29 +216,60 @@ func readSections(in scopes, m *yaml.Node, where string) (map[string]layer, erro
 
 // nodeValue reads n as a value of the key setting. YAML would read a bare
 // number into a time.Duration as nanoseconds and `yes` into a bool, so the
-// node's tag must match: a string for a duration, a bool for a bool, an
-// integer for an integer.
+// node's tag must match the one its kind wants (see kindSpec.tag): a
+// string for a duration, a bool for a bool, an integer for an integer. A
+// list is a YAML sequence of strings.
 func nodeValue(setting key, n *yaml.Node) (any, error) {
 	k := setting.kind
-	want := "!!str" // a duration, a path or a choice
-	switch k {
-	case kindBool:
-		want = "!!bool"
-	case kindCount:
-		want = "!!int"
+	spec := k.spec()
+	if spec.tag == seqTag {
+		entries, err := listEntries(n)
+		if err != nil {
+			return nil, err
+		}
+		return setting.validated(entries)
 	}
 	switch {
 	case n.Kind != yaml.ScalarNode:
 		return nil, fmt.Errorf("invalid %s: not a single value (line %d)", k, n.Line)
-	case n.Tag == want:
+	case n.Tag == spec.tag:
 		return setting.parse(n.Value)
 	case n.Tag == "!!null":
 		return nil, fmt.Errorf("invalid %s: no value (line %d)", k, n.Line)
-	case k == kindDuration && (n.Tag == "!!int" || n.Tag == "!!float"):
+	case spec.needsUnit && (n.Tag == "!!int" || n.Tag == "!!float"):
 		return nil, fmt.Errorf("invalid duration %s: give a unit, e.g. 90s", n.Value)
 	case n.Tag == "!!str":
 		return nil, fmt.Errorf("invalid %s %q", k, n.Value)
 	default:
 		return nil, fmt.Errorf("invalid %s %s", k, n.Value)
 	}
+}
+
+// parseList reads raw, the text of a variable, as a list: a YAML
+// sequence, written in flow style ([a=b, "c=d,e"]), of strings.
+func parseList(raw string) (any, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(raw), &doc); err != nil {
+		return nil, fmt.Errorf("invalid list: %w", err)
+	}
+	if len(doc.Content) == 0 { // comments only
+		return nil, fmt.Errorf("invalid list %q: not a sequence", raw)
+	}
+	return listEntries(doc.Content[0])
+}
+
+// listEntries reads n, a YAML sequence of strings, as a list; nil when
+// it has no entry.
+func listEntries(n *yaml.Node) ([]string, error) {
+	if n.Kind != yaml.SequenceNode {
+		return nil, fmt.Errorf("invalid list: not a sequence (line %d)", n.Line)
+	}
+	var entries []string
+	for _, e := range n.Content {
+		if e.Kind != yaml.ScalarNode || e.Tag != "!!str" {
+			return nil, fmt.Errorf("invalid list: an entry is not a string (line %d)", e.Line)
+		}
+		entries = append(entries, e.Value)
+	}
+	return entries, nil
 }

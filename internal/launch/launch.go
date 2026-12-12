@@ -719,7 +719,10 @@ func waitReady(ctx context.Context, d readyDeadline, s spawned, ready func() (bo
 // rereading and the mount check are given both ways (--reread or
 // --no-reread, --mount-check or --no-mount-check). The workspace settings
 // file, when cfg names one, is given too, so the daemon protects the file
-// up read.
+// up read. Of the container selector only the parts that are set are
+// given: one --id-label per id label, in their order, --config-file and
+// --devcontainer-id; a part left out is unset in the daemon too (see
+// settings.Flags.ResolveAsGiven).
 func serveArgs(cfg Config, socket string) []string {
 	args := []string{"serve",
 		"--socket", socket,
@@ -728,17 +731,28 @@ func serveArgs(cfg Config, socket string) []string {
 	if cfg.WorkspaceSettings != "" {
 		args = append(args, "--workspace-settings", cfg.WorkspaceSettings)
 	}
-	return append(args,
+	args = append(args,
 		"--rules-file", cfg.RulesFile,
 		"--watch",
 		"--startup-timeout", cfg.StartupTimeout.String(),
 		"--grace", cfg.Grace.String(),
 		"--poll-interval", cfg.PollInterval.String(),
+		"--stopped-inspection-max-age", cfg.StoppedInspectionMaxAge.String(),
 		"--ask-timeout", cfg.AskTimeout.String(),
 		"--request-timeout", cfg.RequestTimeout.String(),
 		"--process", string(cfg.Process),
 		boolFlag("reread", cfg.Reread),
 		boolFlag("mount-check", cfg.MountCheck))
+	for _, entry := range cfg.IDLabels {
+		args = append(args, "--id-label", entry)
+	}
+	if cfg.ConfigFile != "" {
+		args = append(args, "--config-file", cfg.ConfigFile)
+	}
+	if cfg.DevcontainerID != "" {
+		args = append(args, "--devcontainer-id", cfg.DevcontainerID)
+	}
+	return args
 }
 
 // boolFlag is the flag of serve that gives the bool setting whose flag is

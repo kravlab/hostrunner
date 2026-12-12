@@ -4,8 +4,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -99,11 +104,11 @@ func TestDecodeJSONRejectsMalformedPayload(t *testing.T) {
 }
 
 func TestReadFrameAcceptsUpToTheLastFrameType(t *testing.T) {
-	if _, err := ReadFrame(bytes.NewReader([]byte{byte(FrameEnding), 0, 0, 0, 0})); err != nil {
-		t.Fatalf("FrameEnding: %v", err)
+	if _, err := ReadFrame(bytes.NewReader([]byte{byte(FrameDaemonWarning), 0, 0, 0, 0})); err != nil {
+		t.Fatalf("FrameDaemonWarning: %v", err)
 	}
-	if _, err := ReadFrame(bytes.NewReader([]byte{byte(FrameEnding) + 1, 0, 0, 0, 0})); !errors.Is(err, ErrUnknownFrameType) {
-		t.Fatalf("the type after FrameEnding: got %v, want ErrUnknownFrameType", err)
+	if _, err := ReadFrame(bytes.NewReader([]byte{byte(FrameDaemonWarning) + 1, 0, 0, 0, 0})); !errors.Is(err, ErrUnknownFrameType) {
+		t.Fatalf("the type after FrameDaemonWarning: got %v, want ErrUnknownFrameType", err)
 	}
 }
 
@@ -115,12 +120,61 @@ func TestFrameTypesKeepTheirWireValues(t *testing.T) {
 		FrameRunning: 31, FrameRunningList: 32, FrameStop: 33, FrameStopping: 34,
 		FrameRulesReread: 35, FrameRunStarted: 36, FrameRunOutput: 37, FrameRunEnded: 38,
 		FrameMountCheckFailed: 39, FrameRulesNotAllowed: 40, FrameAddDaemon: 41, FrameDaemonAdded: 42,
-		FrameEnding: 43,
+		FrameEnding: 43, FrameDaemonWarning: 44,
 	} {
 		if byte(typ) != want {
 			t.Errorf("frame %v has value %d, want %d", typ, byte(typ), want)
 		}
 	}
+}
+
+// lastFrameType bounds the frame types ReadFrame accepts and is set by
+// hand, so a frame declared after it would be refused without a word.
+func TestLastFrameTypeIsTheLastFrameDeclared(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "protocol.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse protocol.go: %v", err)
+	}
+	var lastDeclared, lastNamed string
+	for _, decl := range file.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.CONST {
+			continue
+		}
+		if !startsFrameTypeGroup(gen) {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			vs := spec.(*ast.ValueSpec)
+			for i, name := range vs.Names {
+				switch {
+				case name.Name == "lastFrameType":
+					if id, ok := vs.Values[i].(*ast.Ident); ok {
+						lastNamed = id.Name
+					}
+				case strings.HasPrefix(name.Name, "Frame"):
+					lastDeclared = name.Name
+				}
+			}
+		}
+	}
+	if lastNamed == "" || lastDeclared == "" {
+		t.Fatalf("found lastFrameType = %q and last frame %q in protocol.go", lastNamed, lastDeclared)
+	}
+	if lastNamed != lastDeclared {
+		t.Errorf("lastFrameType is %s, but the last frame declared is %s: set lastFrameType to the new last frame", lastNamed, lastDeclared)
+	}
+}
+
+// startsFrameTypeGroup reports whether the first constant of the group
+// is declared with the type FrameType, as FrameRequest is.
+func startsFrameTypeGroup(gen *ast.GenDecl) bool {
+	vs, ok := gen.Specs[0].(*ast.ValueSpec)
+	if !ok {
+		return false
+	}
+	id, ok := vs.Type.(*ast.Ident)
+	return ok && id.Name == "FrameType"
 }
 
 func TestDaemonInfoOfOlderDaemonDoesNotStop(t *testing.T) {
@@ -197,6 +251,30 @@ func TestMountCheckWireFormat(t *testing.T) {
 	}
 }
 
+// The rule of a failed mount requirement is written under "rule" in the
+// frame of a failed check, and left out for a failure that refuses every
+// command, so a session that predates the field reads either as before.
+func TestMountCheckFailedRuleWireFormat(t *testing.T) {
+	var m MountCheckFailed
+	if err := DecodeJSON(Frame{Type: FrameMountCheckFailed, Payload: []byte(`{"error":"e","rule":"git"}`)}, &m); err != nil {
+		t.Fatal(err)
+	}
+	if want := (MountCheckFailed{Error: "e", Rule: "git"}); m != want {
+		t.Fatalf("got %+v, want %+v", m, want)
+	}
+	var buf bytes.Buffer
+	if err := WriteJSON(&buf, FrameMountCheckFailed, MountCheckFailed{Error: "e"}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := ReadFrame(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"error":"e"}`; string(f.Payload) != want {
+		t.Errorf("payload %s, want %s", f.Payload, want)
+	}
+}
+
 // The JSON names of a change not allowed are the contract between
 // versions: a session's Serve and the frame that reports the change.
 func TestRulesNotAllowedWireFormat(t *testing.T) {
@@ -213,6 +291,33 @@ func TestRulesNotAllowedWireFormat(t *testing.T) {
 	}
 	if want := (RulesNotAllowed{Digest: "d", Settings: true, NotChecked: true}); n != want {
 		t.Fatalf("got %+v, want %+v", n, want)
+	}
+}
+
+// The JSON names of the daemon's warnings are the contract between
+// versions: a daemon's DaemonInfo, a session's Serve and the frame of a
+// warning.
+func TestDaemonWarningWireFormat(t *testing.T) {
+	var info DaemonInfo
+	if err := DecodeJSON(Frame{Type: FrameDaemonInfo, Payload: []byte(`{"version":1,"warnings":["a","b"]}`)}, &info); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"a", "b"}; !slices.Equal(info.Warnings, want) {
+		t.Fatalf("got Warnings %q, want %q", info.Warnings, want)
+	}
+	var sv Serve
+	if err := DecodeJSON(Frame{Type: FrameServe, Payload: []byte(`{"warnings":true}`)}, &sv); err != nil {
+		t.Fatal(err)
+	}
+	if want := (Serve{Warnings: true}); sv != want {
+		t.Fatalf("got %+v, want %+v", sv, want)
+	}
+	var w DaemonWarning
+	if err := DecodeJSON(Frame{Type: FrameDaemonWarning, Payload: []byte(`{"text":"t"}`)}, &w); err != nil {
+		t.Fatal(err)
+	}
+	if want := (DaemonWarning{Text: "t"}); w != want {
+		t.Fatalf("got %+v, want %+v", w, want)
 	}
 }
 
@@ -238,6 +343,88 @@ func TestRulesNotAllowedText(t *testing.T) {
 				t.Errorf("got %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+// The description of an allowed dry run names the mounts the rule requires,
+// in the order given, after the other parts.
+func TestAllowedTextNamesTheRequiredMounts(t *testing.T) {
+	a := Allowed{Rule: "git", Mounts: []MountRequirement{{Path: ".git", Mode: "mounted"}, {Path: ".git/config", Mode: "read-only"}}}
+	want := `allowed by rule "git", requires mounts: .git mounted, .git/config read-only`
+	if got := a.String(); got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// A requirement of another rule than the one that allows the command, one
+// that names its rule, is told with it.
+func TestAllowedTextNamesTheRuleOfAMountOfAnotherRule(t *testing.T) {
+	a := Allowed{Rule: "git commit", Mounts: []MountRequirement{{Path: ".git", Mode: "mounted", Rule: "git"}, {Path: ".git/config", Mode: "read-only"}}}
+	want := `allowed by rule "git commit", requires mounts: .git mounted (rule "git"), .git/config read-only`
+	if got := a.String(); got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// The mounts come after the directory and the secrets, and a rule without
+// mounts adds nothing to the description.
+func TestAllowedTextOrdersTheMountsAfterTheOtherParts(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		a    Allowed
+		want string
+	}{
+		{"no mounts", Allowed{Rule: "git", Dir: "/w", Secrets: []string{"a"}},
+			`allowed by rule "git", runs in /w, injects secrets: a`},
+		{"all parts", Allowed{Rule: "git", Dir: "/w", Secrets: []string{"a", "b"}, Mounts: []MountRequirement{{Path: ".git", Mode: "mounted"}}},
+			`allowed by rule "git", runs in /w, injects secrets: a, b, requires mounts: .git mounted`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.a.String(); got != tt.want {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// The mounts of an Allowed are written under "mounts" with a path and a
+// mode each, and left out when there are none.
+func TestAllowedMountsWireFormat(t *testing.T) {
+	var buf bytes.Buffer
+	if err := WriteJSON(&buf, FrameAllowed, Allowed{Rule: "git", Mounts: []MountRequirement{{Path: ".git", Mode: "read-only"}}}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := ReadFrame(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"rule":"git","mounts":[{"path":".git","mode":"read-only"}]}`; string(f.Payload) != want {
+		t.Errorf("payload %s, want %s", f.Payload, want)
+	}
+	buf.Reset()
+	if err := WriteJSON(&buf, FrameAllowed, Allowed{Rule: "git"}); err != nil {
+		t.Fatal(err)
+	}
+	if f, err = ReadFrame(&buf); err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"rule":"git"}`; string(f.Payload) != want {
+		t.Errorf("payload %s, want %s", f.Payload, want)
+	}
+}
+
+// A requirement of another rule is written with that rule under "rule".
+func TestAllowedMountRuleWireFormat(t *testing.T) {
+	var buf bytes.Buffer
+	if err := WriteJSON(&buf, FrameAllowed, Allowed{Rule: "git commit", Mounts: []MountRequirement{{Path: ".git", Mode: "mounted", Rule: "git"}}}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := ReadFrame(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"rule":"git commit","mounts":[{"path":".git","mode":"mounted","rule":"git"}]}`; string(f.Payload) != want {
+		t.Errorf("payload %s, want %s", f.Payload, want)
 	}
 }
 
