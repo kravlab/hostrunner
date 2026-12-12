@@ -12,7 +12,9 @@ import (
 
 // Build builds the main packages pkgs of this module statically
 // (CGO_ENABLED=0) into dir, one binary per package. pkgs are import paths
-// or patterns relative to the module root, such as ./cmd/...; flags are
+// or patterns relative to the module root, such as ./cmd/..., or the
+// absolute paths of the .go files of one main package, also outside the
+// module, which build into one binary named after the first file; flags are
 // extra go build flags, such as -trimpath. It works from any package
 // directory of the module. On failure the error carries the output of
 // go build.

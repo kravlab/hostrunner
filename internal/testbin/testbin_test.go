@@ -37,6 +37,26 @@ func TestBuildBuildsCommandStaticallyIntoDirectory(t *testing.T) {
 	}
 }
 
+// A Go file outside the module builds into the directory, as a binary
+// named after the file.
+func TestBuildBuildsGoFileOutsideModuleIntoDirectory(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "helper.go")
+	if err := os.WriteFile(src, []byte("package main\nfunc main() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := testbin.Build(dir, []string{src}); err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	info, err := os.Stat(filepath.Join(dir, "helper"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&0o111 == 0 {
+		t.Errorf("helper is not executable: %v", info.Mode())
+	}
+}
+
 // A package that does not exist fails with an error that carries the build
 // output.
 func TestBuildFailsWithBuildOutputForMissingPackage(t *testing.T) {

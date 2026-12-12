@@ -31,6 +31,7 @@ import (
 	"github.com/kravlab/hostrunner/internal/rules"
 	"github.com/kravlab/hostrunner/internal/settings"
 	"github.com/kravlab/hostrunner/internal/shared"
+	"github.com/kravlab/hostrunner/internal/testbin"
 	"github.com/kravlab/hostrunner/internal/transport"
 	"github.com/kravlab/hostrunner/internal/watch"
 )
@@ -267,17 +268,14 @@ var staticBinary = sync.OnceValues(func() (string, error) {
 		return "", err
 	}
 	staticDir = dir
-	src := filepath.Join(dir, "main.go")
+	src := filepath.Join(dir, "static.go")
 	if err := os.WriteFile(src, []byte("package main\nfunc main() {}\n"), 0o600); err != nil {
 		return "", err
 	}
-	bin := filepath.Join(dir, "static")
-	cmd := exec.Command("go", "build", "-o", bin, src)
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return "", &exec.ExitError{Stderr: out}
+	if err := testbin.Build(dir, []string{src}); err != nil {
+		return "", err
 	}
-	return bin, nil
+	return filepath.Join(dir, "static"), nil
 })
 
 // hostrunnerDir holds the hostrunner binary; TestMain removes it.
@@ -291,11 +289,10 @@ var hostrunnerBinary = sync.OnceValues(func() (string, error) {
 		return "", err
 	}
 	hostrunnerDir = dir
-	bin := filepath.Join(dir, "hostrunner")
-	if out, err := exec.Command("go", "build", "-o", bin, "github.com/kravlab/hostrunner/cmd/hostrunner").CombinedOutput(); err != nil {
-		return "", &exec.ExitError{Stderr: out}
+	if err := testbin.Build(dir, []string{"./cmd/hostrunner"}); err != nil {
+		return "", err
 	}
-	return bin, nil
+	return filepath.Join(dir, "hostrunner"), nil
 })
 
 // mustHostrunner returns the hostrunner binary (see hostrunnerBinary).
