@@ -241,6 +241,10 @@ func (p *Prepared) armAllowed(ctx context.Context, info protocol.DaemonInfo, not
 type Prepared struct {
 	cfg            Config
 	socket, digest string
+	// content is the content of the rules file validated, of digest (none
+	// for a missing file), which process: per-request keeps (see
+	// upPerRequest).
+	content []byte
 }
 
 // Prepare readies cfg.Dir and validates cfg.RulesFile for an `up`; invalid
@@ -255,11 +259,11 @@ func Prepare(cfg Config) (*Prepared, error) {
 	}
 	// Invalid rules must fail `devcontainer up` visibly, even when a daemon
 	// with older rules is still running.
-	policy, err := rules.Load(cfg.RulesFile)
+	policy, content, err := rules.LoadContent(cfg.RulesFile)
 	if err != nil {
 		return nil, fmt.Errorf("rules file: %w", err)
 	}
-	return &Prepared{cfg: cfg, socket: socket, digest: policy.Digest()}, nil
+	return &Prepared{cfg: cfg, socket: socket, digest: policy.Digest(), content: content}, nil
 }
 
 // PrepareAllowed is Prepare, then the check that the rules and the daemon

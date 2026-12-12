@@ -306,8 +306,9 @@ type Policy struct {
 	digest  string // identifies the loaded file; see Digest
 }
 
-// missingDigest is the digest of a Policy loaded from a missing file.
-const missingDigest = "missing"
+// MissingDigest is the digest of a Policy loaded from a missing file, as
+// FileDigest gives it.
+const MissingDigest = "missing"
 
 // Digest identifies the file the Policy was loaded from (a SHA-256 of its
 // content, or a fixed value when it was missing), so a running daemon can
@@ -377,26 +378,41 @@ func (l *list) matches(s string) bool {
 // Load reads the config at path. A missing file yields a Policy that denies
 // every command; an unreadable or invalid one is an error naming path.
 func Load(path string) (*Policy, error) {
-	p, err := Read(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return &Policy{missing: true, digest: missingDigest}, nil
-	}
+	p, _, err := LoadContent(path)
 	return p, err
+}
+
+// LoadContent is Load that also returns the content it loaded, which has
+// the Policy's digest: none for a missing file. A caller that keeps the
+// content (a copy of the rules) keeps exactly what was validated, with no
+// second read of a file that may have changed meanwhile.
+func LoadContent(path string) (*Policy, []byte, error) {
+	p, data, err := readContent(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return &Policy{missing: true, digest: MissingDigest}, nil, nil
+	}
+	return p, data, err
 }
 
 // Read is Load for a config that has to exist: a missing file is an error
 // too, satisfying errors.Is(err, fs.ErrNotExist).
 func Read(path string) (*Policy, error) {
+	p, _, err := readContent(path)
+	return p, err
+}
+
+// readContent is Read that also returns the content it read.
+func readContent(path string) (*Policy, []byte, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	p, err := Parse(data)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return nil, nil, fmt.Errorf("%s: %w", path, err)
 	}
 	p.digest = ContentDigest(data)
-	return p, nil
+	return p, data, nil
 }
 
 // ContentDigest returns the digest Load gives a rules file with content
@@ -412,12 +428,36 @@ func ContentDigest(data []byte) string {
 func FileDigest(fsys fs.FS, name string) (string, []byte, error) {
 	data, err := fs.ReadFile(fsys, name)
 	if errors.Is(err, fs.ErrNotExist) {
-		return missingDigest, nil, nil
+		return MissingDigest, nil, nil
 	}
 	if err != nil {
 		return "", nil, err
 	}
 	return ContentDigest(data), data, nil
+}
+
+// FromContent returns the Policy of a rules file whose content is data
+// with digest, as FileDigest returned them, without reading the file
+// again: the Policy Load gives a missing file for the digest of no file,
+// otherwise data validated as Parse does, with digest. Data that does not
+// have digest is an error, so a damaged copy is never served under the
+// digest it claims.
+func FromContent(digest string, data []byte) (*Policy, error) {
+	if digest == MissingDigest {
+		if len(data) > 0 {
+			return nil, errors.New("content given with the digest of no rules file")
+		}
+		return &Policy{missing: true, digest: MissingDigest}, nil
+	}
+	if got := ContentDigest(data); got != digest {
+		return nil, fmt.Errorf("content of digest %s given as %s", got, digest)
+	}
+	p, err := Parse(data)
+	if err != nil {
+		return nil, err
+	}
+	p.digest = digest
+	return p, nil
 }
 
 // Raw YAML shapes; Parse validates them into rules.

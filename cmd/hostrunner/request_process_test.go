@@ -355,6 +355,33 @@ func TestRequestProcessRefusesAContainerThatCanWriteTheConfiguration(t *testing.
 	}
 }
 
+// The files beside the runtime directory a request process serves from are
+// protected as the workspace's configuration is: a container that can
+// write the copy of the allowed rules or the arm record, which holds the
+// rules a request process without reread serves, has its request refused
+// with 126 by the mount check, and nothing runs.
+func TestRequestProcessRefusesAContainerThatCanWriteTheRulesItServes(t *testing.T) {
+	point := writablePoint(t)
+	for name, file := range map[string]func(dir string) string{
+		"the copy of the allowed rules": activation.RulesCopyFile,
+		"the arm record":                activation.RecordFile,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPerRequest(t, requestRules)
+			p.runContainer(containerMount{Type: "bind", Source: file(p.dir), Destination: point, RW: true})
+			p.up()
+
+			code, _, stderr := p.run("sh", "-c", ": > ran")
+			if code != 126 || !strings.Contains(stderr, "mount_check: false in the host settings file") {
+				t.Errorf("got %d, %q; want 126 from the mount check", code, stderr)
+			}
+			if _, err := os.Stat(filepath.Join(p.workspace, "ran")); err == nil {
+				t.Error("the command ran")
+			}
+		})
+	}
+}
+
 // With mount_check off in the host settings, a request process checks no
 // mounts: the command of a container that can write the workspace's
 // configuration runs.
@@ -445,15 +472,95 @@ func TestRequestProcessRunsCommandsAndSecretSourcesWithTheEnvironmentOfUp(t *tes
 	}
 }
 
+// With reread, request processes follow the rules file as a daemon that
+// rereads it does: an edit not allowed keeps the rules allowed served,
+// through the copy up kept, with hostrun warned as a daemon warns it, and
+// is recorded as the pending request that hostrunner allow shows; once
+// allowed, the edit is served from the next request on.
+func TestRequestProcessesServeAnEditOnceAllowedAndTheAllowedRulesUntilThen(t *testing.T) {
+	p := newPerRequest(t, requestRules)
+	p.runContainer(p.safeMount())
+	p.up()
+	edited := requestRules + "  - command: date\n    args: none\n"
+	p.writeRules(edited)
+	digest := rules.ContentDigest([]byte(edited))
+	warning := "hostrun: warning: the rules file changed (digest " + digest +
+		"), but the change is not allowed, so the daemon keeps the old rules; a human on the host runs hostrunner allow to allow it\n"
+
+	if code, stdout, stderr := p.run("sh", "-c", "echo old"); code != 0 || stdout != "old\n" || stderr != warning {
+		t.Errorf("a command of the allowed rules: got %d, %q, %q; want it to run, with the warning %q", code, stdout, stderr, warning)
+	}
+	if code, _, _ := p.run("date"); code != 126 {
+		t.Errorf("a command only the edit allows: got %d, want 126", code)
+	}
+	stdout, stderr, ok := p.hostrunner("allow", p.workspace)
+	if !ok || !strings.Contains(stdout, "digest: "+digest) {
+		t.Fatalf("allow: %q, %q; want it to allow the edit of digest %s", stdout, stderr, digest)
+	}
+	if code, _, stderr := p.run("date"); code != 0 || stderr != "" {
+		t.Errorf("the command of the edit once allowed: got %d, %q; want it to run, without a warning", code, stderr)
+	}
+}
+
+// The copy of the allowed rules follows hostrunner allow: once an edit is
+// allowed, a further edit not allowed leaves request processes serving
+// the edit allowed, not the rules up armed with.
+func TestRequestProcessesServeTheRulesLastAllowedOverAFurtherEdit(t *testing.T) {
+	p := newPerRequest(t, requestRules)
+	p.runContainer(p.safeMount())
+	p.up()
+	allowedEdit := requestRules + "  - command: date\n    args: none\n"
+	p.writeRules(allowedEdit)
+	if code, _, _ := p.run("date"); code != 126 {
+		t.Fatalf("a command only the edit allows, before allow: got %d, want 126", code)
+	}
+	if stdout, stderr, ok := p.hostrunner("allow", p.workspace); !ok {
+		t.Fatalf("allow: %q, %q", stdout, stderr)
+	}
+	p.writeRules(allowedEdit + "  - command: id\n    args: none\n")
+
+	if code, _, stderr := p.run("date"); code != 0 || !strings.Contains(stderr, "the change is not allowed") {
+		t.Errorf("the command of the edit allowed: got %d, %q; want it to run, with the warning of a change not allowed", code, stderr)
+	}
+	if code, _, _ := p.run("id"); code != 126 {
+		t.Errorf("a command only the further edit allows: got %d, want 126", code)
+	}
+}
+
+// Without reread, request processes serve the rules of the last up, as a
+// daemon that does not reread serves the rules it loaded: an edit of the
+// rules file takes effect only once an up, allowed, arms it.
+func TestRequestProcessesWithoutRereadServeTheRulesOfTheLastUp(t *testing.T) {
+	p := newPerRequest(t, requestRules, "HOSTRUNNER_REREAD=false")
+	p.runContainer(p.safeMount())
+	p.up()
+	p.writeRules(requestRules + "  - command: date\n    args: none\n")
+
+	if code, stdout, stderr := p.run("sh", "-c", "echo old"); code != 0 || stdout != "old\n" || stderr != "" {
+		t.Errorf("a command of the rules of up: got %d, %q, %q; want it to run, without a warning", code, stdout, stderr)
+	}
+	if code, _, _ := p.run("date"); code != 126 {
+		t.Errorf("a command only the edit allows, before up: got %d, want 126", code)
+	}
+	p.up()
+	if code, _, stderr := p.run("date"); code != 0 {
+		t.Errorf("the command of the edit once up armed it: got %d, %q; want it to run", code, stderr)
+	}
+}
+
 // A request process serves only rules allowed for its runtime directory:
-// once the rules file is edited after up, a run and a dry run alike are
-// refused with 126 and what up says of rules not allowed, and the request
-// is recorded for hostrunner allow to allow.
+// once the rules file is edited after up, with no allowed copy of the
+// rules to serve instead, a run and a dry run alike are refused with 126
+// and what up says of rules not allowed, and the request is recorded for
+// hostrunner allow to allow.
 func TestRequestProcessRefusesRulesNotAllowedAndRecordsTheRequest(t *testing.T) {
 	p := newPerRequest(t, requestRules)
 	p.runContainer(p.safeMount())
 	p.up()
 	p.writeRules(requestRules + "  - command: date\n    args: none\n")
+	if err := os.Remove(activation.RulesCopyFile(p.dir)); err != nil {
+		t.Fatal(err)
+	}
 	policy, err := rules.Load(p.rulesFile)
 	if err != nil {
 		t.Fatal(err)

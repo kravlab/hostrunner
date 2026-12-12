@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kravlab/hostrunner/internal/activation"
 	"github.com/kravlab/hostrunner/internal/allow"
 	"github.com/kravlab/hostrunner/internal/launch"
 	"github.com/kravlab/hostrunner/internal/settings"
@@ -990,5 +991,34 @@ func TestDenyRemovesTheAllowOfEveryRuntimeDir(t *testing.T) {
 	}
 	if err := upAllowCheckIn(t, b, ws, "--grace", "1m"); !errors.As(err, &notAllowed) {
 		t.Errorf("up in B after deny: got %v, want a *launch.NotAllowedError", err)
+	}
+}
+
+// allow keeps the copy of the last allowed rules beside each runtime
+// directory it allows whose activation socket up armed (its arm record is
+// there), for its request processes to serve while the rules file holds
+// content not allowed: the content allow checked against the request. A
+// runtime directory without an arm record, served by a daemon, gets none.
+func TestAllowKeepsTheCopyOfTheRulesItAllowsBesideTheArmedActivationSockets(t *testing.T) {
+	isolate(t)
+	ws, _ := devcontainerWith(t, allowRules, "hostrunner-rules.yaml")
+	armed, daemon := runtimeDir(t, "a"), runtimeDir(t, "b")
+	refuseUpIn(t, armed, ws)
+	refuseUpIn(t, daemon, ws)
+	if err := activation.WriteRecord(activation.RecordFile(armed), activation.Record{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, err := runAllowCmd(t, "allow", ws); err != nil {
+		t.Fatalf("allow: %v, %s", err, stderr)
+	}
+	copied, err := os.ReadFile(activation.RulesCopyFile(armed))
+	if err != nil || string(copied) != allowRules {
+		t.Errorf("the copy beside the armed runtime directory: %q, %v; want the rules allowed, %q", copied, err, allowRules)
+	}
+	if info, err := os.Stat(activation.RulesCopyFile(armed)); err == nil && info.Mode().Perm() != 0o600 {
+		t.Errorf("the copy has mode %v, want 0600", info.Mode().Perm())
+	}
+	if _, err := os.Lstat(activation.RulesCopyFile(daemon)); !os.IsNotExist(err) {
+		t.Errorf("a copy beside the runtime directory of a daemon: %v, want none", err)
 	}
 }

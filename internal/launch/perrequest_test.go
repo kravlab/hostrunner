@@ -318,3 +318,34 @@ func TestUpWithProcessPerRequestFailsWhileADaemonServesTheRuntimeDirAlsoForRules
 		t.Error("the daemon did not keep running")
 	}
 }
+
+// up with process: per-request keeps the rules it armed with twice, both
+// beside the runtime directory: in the arm record, for request processes
+// that do not reread the rules file, and as the copy of the last allowed
+// rules, which request processes serve when the rules file holds content
+// not allowed.
+func TestUpWithProcessPerRequestKeepsTheRulesItArmedWith(t *testing.T) {
+	cfg, _, _ := perRequestConfig(t)
+	content := "rules:\n  - command: date\n    args: none\n"
+	if err := os.WriteFile(cfg.RulesFile, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	allowCurrent(t, cfg)
+	if err := Up(context.Background(), cfg); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	record, err := activation.ReadRecord(activation.RecordFile(cfg.Dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(record.Rules) != content {
+		t.Errorf("the rules of the arm record %q, want %q", record.Rules, content)
+	}
+	copied, err := os.ReadFile(activation.RulesCopyFile(cfg.Dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(copied) != content {
+		t.Errorf("the copy of the allowed rules %q, want %q", copied, content)
+	}
+}

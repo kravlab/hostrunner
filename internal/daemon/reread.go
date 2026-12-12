@@ -238,6 +238,27 @@ func (s *Server) refuseNotAllowed(digest string) error {
 	return refusal
 }
 
+// RulesNotAllowed tells the Server that its rules file holds content of
+// digest, which it does not serve: a request process serving the copy of
+// the last allowed rules (ADR 0014) tells it so of the rules file it found
+// not allowed. The Server reports that content as its watcher reports a
+// change it refuses (see refuseNotAllowed): unless it is allowed, it is
+// logged and gets an allow request, once for its content and reason, and
+// the hostrun of every exchange is warned of it while it stays not allowed
+// (see pendingAllowWarning). Without WithAllowed it does nothing.
+func (s *Server) RulesNotAllowed(digest string) {
+	_ = s.refuseNotAllowed(digest)
+}
+
+// rulesFile is the Server's rules file, the one WithApprovals names, for
+// its log; "" for a Server without approvals, as a request process's.
+func (s *Server) rulesFile() string {
+	if s.approvals == nil {
+		return ""
+	}
+	return s.approvals.rulesFile
+}
+
 // recordRefusal is refuseNotAllowed but for the notice: it returns the
 // refusal, nil when the content is allowed, and whether the refusal pending
 // changed. It holds notAllowedMu, which it releases before it returns.
@@ -258,13 +279,13 @@ func (s *Server) recordRefusal(digest string) (refusal *notAllowedError, changed
 	}
 	s.notAllowed = report
 	if checkErr != nil {
-		s.log.Warn("rules change not checked: the old rules stay", "file", s.approvals.rulesFile, "digest", digest, "error", checkErr)
+		s.log.Warn("rules change not checked: the old rules stay", "file", s.rulesFile(), "digest", digest, "error", checkErr)
 		return refusal, true
 	}
-	s.log.Warn("rules changed but not allowed: the old rules stay until `"+protocol.AllowCommand+"`", "file", s.approvals.rulesFile, "digest", digest)
+	s.log.Warn("rules changed but not allowed: the old rules stay until `"+protocol.AllowCommand+"`", "file", s.rulesFile(), "digest", digest)
 	if s.allowRequest != nil {
 		if err := s.allowRequest(digest); err != nil {
-			s.log.Warn("allow request not recorded", "file", s.approvals.rulesFile, "digest", digest, "error", err)
+			s.log.Warn("allow request not recorded", "file", s.rulesFile(), "digest", digest, "error", err)
 		}
 	}
 	return refusal, true

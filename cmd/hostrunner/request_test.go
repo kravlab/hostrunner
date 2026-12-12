@@ -15,6 +15,7 @@ import (
 
 	"github.com/kravlab/hostrunner/internal/activation"
 	"github.com/kravlab/hostrunner/internal/allow"
+	"github.com/kravlab/hostrunner/internal/allow/allowtest"
 	"github.com/kravlab/hostrunner/internal/protocol"
 	"github.com/kravlab/hostrunner/internal/rules"
 	"github.com/kravlab/hostrunner/internal/settings"
@@ -172,6 +173,12 @@ func TestPrepareRequestServesTheArmRecordWithTheEnvironmentOfUp(t *testing.T) {
 // it, and returns the frame that ends the answer, an Exit or an Error.
 func requestOverPipe(t *testing.T, cfg serveConfig, ft protocol.FrameType, argv ...string) protocol.Frame {
 	t.Helper()
+	return armedRequestOverPipe(t, cfg, activation.Record{}, ft, argv...)
+}
+
+// armedRequestOverPipe is requestOverPipe for the arm of record.
+func armedRequestOverPipe(t *testing.T, cfg serveConfig, record activation.Record, ft protocol.FrameType, argv ...string) protocol.Frame {
+	t.Helper()
 	client, server := net.Pipe()
 	defer client.Close()
 	done := make(chan struct{})
@@ -181,7 +188,7 @@ func requestOverPipe(t *testing.T, cfg serveConfig, ft protocol.FrameType, argv 
 			server,
 			cfg,
 			nil,
-			activation.Record{},
+			record,
 			slog.New(slog.DiscardHandler),
 		)
 		close(done)
@@ -253,6 +260,122 @@ func TestServeRequestRefusesWithAHostrunErrorWhenTheAllowStoreCannotBeRead(t *te
 	if f.Type != protocol.FrameError || protocol.DecodeJSON(f, &e) != nil || e.Code != protocol.ExitHostrunError {
 		t.Errorf("got frame %d %+v, want Error %d", f.Type, e, protocol.ExitHostrunError)
 	}
+}
+
+// The rules of the request tests of the copy of the allowed rules: those
+// printenvConfig writes, which the copy holds, and an edit of them.
+const (
+	printenvRules = "rules:\n  - command: printenv\n    args: any\n"
+	editedRules   = printenvRules + "  - command: date\n    args: none\n"
+)
+
+// allowAndCopy records content as allowed for the runtime directory of
+// cfg, with its daemon settings, and makes it the copy of the last allowed
+// rules there, as `hostrunner allow` and up with process: per-request do.
+func allowAndCopy(t *testing.T, cfg serveConfig, content string) {
+	t.Helper()
+	digest := rules.ContentDigest([]byte(content))
+	allowtest.Allow(t, cfg.allows, servePlace(cfg), allow.NewTarget(cfg.RulesFile, digest, cfg.Settings.AllowedSettings()))
+	if err := activation.WriteRulesCopy(activation.RulesCopyFile(servePlace(cfg).RuntimeDir), digest, []byte(content)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A request process with reread whose rules file changed to content not
+// allowed serves the copy of the last allowed rules instead, as a daemon
+// keeps serving its allowed rules, and records the content not allowed as
+// the pending request for hostrunner allow.
+func TestServeRequestServesTheCopyOfTheAllowedRulesWhenTheRulesFileIsNotAllowed(t *testing.T) {
+	cfg := printenvConfig(t)
+	cfg.allows = allow.Store{Dir: t.TempDir()}
+	allowAndCopy(t, cfg, printenvRules)
+	if err := os.WriteFile(cfg.RulesFile, []byte(editedRules), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var exit protocol.Exit
+	if f := requestOverPipe(t, cfg, protocol.FrameRequest, "printenv", "PATH"); f.Type != protocol.FrameExit || protocol.DecodeJSON(f, &exit) != nil || exit.Code != 0 {
+		t.Fatalf("got frame %d %s, want the command of the copy to exit 0", f.Type, f.Payload)
+	}
+	pending, err := cfg.allows.PendingAll(cfg.workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if edited := rules.ContentDigest([]byte(editedRules)); len(pending) != 1 || pending[0].Digest != edited {
+		t.Errorf("pending requests %+v, want one of the edited digest %s", pending, edited)
+	}
+}
+
+// requireExit fails the test unless f is the Exit frame of code.
+func requireExit(t *testing.T, f protocol.Frame, code int) {
+	t.Helper()
+	var exit protocol.Exit
+	if f.Type != protocol.FrameExit || protocol.DecodeJSON(f, &exit) != nil || exit.Code != code {
+		t.Errorf("got frame %d %s, want Exit %d", f.Type, f.Payload, code)
+	}
+}
+
+// A copy of rules that are not allowed is not served either: the request
+// is refused as when there is no copy, with 126, and the content of the
+// rules file recorded as the pending request.
+func TestServeRequestRefusesRulesNotAllowedWhenTheCopyIsNotAllowedEither(t *testing.T) {
+	cfg := printenvConfig(t)
+	cfg.allows = allow.Store{Dir: t.TempDir()}
+	digest := rules.ContentDigest([]byte(printenvRules))
+	if err := activation.WriteRulesCopy(activation.RulesCopyFile(servePlace(cfg).RuntimeDir), digest, []byte(printenvRules)); err != nil {
+		t.Fatal(err)
+	}
+	f := requestOverPipe(t, cfg, protocol.FrameRequest, "printenv", "PATH")
+	requireError(t, f, protocol.ExitRejected, notAllowedMessage(digest))
+	if pending, err := cfg.allows.PendingAll(cfg.workspace); err != nil || len(pending) != 1 || pending[0].Digest != digest {
+		t.Errorf("pending requests %+v, %v; want one of digest %s", pending, err, digest)
+	}
+}
+
+// Content of the rules file that does not even load is refused as content
+// not allowed, as a daemon's watcher refuses it: the copy of the allowed
+// rules is served.
+func TestServeRequestServesTheCopyOverARulesFileThatDoesNotLoad(t *testing.T) {
+	cfg := printenvConfig(t)
+	cfg.allows = allow.Store{Dir: t.TempDir()}
+	allowAndCopy(t, cfg, printenvRules)
+	if err := os.WriteFile(cfg.RulesFile, []byte("rules:\n  - command: printenv\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	requireExit(t, requestOverPipe(t, cfg, protocol.FrameRequest, "printenv", "PATH"), 0)
+}
+
+// Without reread a request process serves the rules up armed with, which
+// its arm record holds, as a daemon that does not reread serves the rules
+// it loaded: whatever the rules file holds now, and whatever the allow
+// store allows since.
+func TestServeRequestWithoutRereadServesTheRulesUpArmedWith(t *testing.T) {
+	cfg := printenvConfig(t)
+	cfg.Reread = false
+	cfg.allows = allow.Store{Dir: t.TempDir()}
+	if err := os.WriteFile(cfg.RulesFile, []byte(editedRules), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	record := activation.Record{RulesDigest: rules.ContentDigest([]byte(printenvRules)), Rules: []byte(printenvRules)}
+	requireExit(t, armedRequestOverPipe(t, cfg, record, protocol.FrameRequest, "printenv", "PATH"), 0)
+	f := armedRequestOverPipe(t, cfg, record, protocol.FrameRequest, "date")
+	var e protocol.Error
+	if f.Type != protocol.FrameError || protocol.DecodeJSON(f, &e) != nil || e.Code != protocol.ExitRejected || !strings.Contains(e.Message, "date") {
+		t.Errorf("a command only the rules file allows now: got frame %d %s, want it refused by the rules armed with", f.Type, f.Payload)
+	}
+	if pending, err := cfg.allows.PendingAll(cfg.workspace); err != nil || len(pending) != 0 {
+		t.Errorf("pending requests %+v, %v; want none", pending, err)
+	}
+}
+
+// Rules in the arm record that do not have the digest it gives are not
+// served: the request is refused as a failure of hostrunner, 125.
+func TestServeRequestWithoutRereadRefusesADamagedArmRecord(t *testing.T) {
+	cfg := printenvConfig(t)
+	cfg.Reread = false
+	record := activation.Record{RulesDigest: rules.ContentDigest([]byte(editedRules)), Rules: []byte(printenvRules)}
+	f := armedRequestOverPipe(t, cfg, record, protocol.FrameRequest, "printenv", "PATH")
+	requireError(t, f, protocol.ExitHostrunError, "the request process cannot load the rules up armed with (see the daemon log)")
 }
 
 // request takes the runtime directory it serves, which it needs.

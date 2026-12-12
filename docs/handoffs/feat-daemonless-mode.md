@@ -212,3 +212,118 @@ for any failure the live e2e shows.
   serves the runtime directory still leaves a request for
   `hostrunner allow`. The spec does not say whether it should; decide it
   in #177, with stop and the mode change.
+
+# Handoff: #176 (reread and the copy of the allowed rules)
+
+- Branch: `feat/daemonless-mode`
+- Fixed point: `5a7a79e` (docs(handoff): record the review follow-ups).
+- Spec: #174 and `docs/adr/0014-per-request-process.md` (status:
+  proposed). Ticket: #176. Left to the sibling tickets: #177 (stop,
+  restart, mode change, `up` with rules not allowed), #178 (approvals),
+  #179 (README, e2e, ADR accepted).
+- Plan: decisions P1 to P9 and test seams S1 to S7, agreed in the
+  session; the plan file was a session scratch file and is not in the
+  repository.
+
+## What was built
+
+- `internal/rules`: `MissingDigest` (exported), `LoadContent` (the
+  policy and the bytes it was parsed from) and `FromContent(digest,
+  data)`, which rebuilds the policy `Load` gives from those bytes and
+  refuses bytes of another digest.
+- `internal/activation`:
+  - `RulesCopyFile(dir)` is `<dir>.rules.yaml`, beside the runtime dir,
+    outside the container's mounts, like `<dir>.env` and
+    `<dir>.arm.json`;
+  - `WriteRulesCopy` writes it 0600 atomically, or removes it for a
+    missing rules file (`MissingDigest`); `ReadRulesCopy` refuses a
+    symlink and reads a missing copy as a missing rules file;
+  - `Record.Rules`: the content of the rules up armed with
+    (`rules_digest` is its digest). `RecordVersion` stays 1 (no
+    compatibility with older records, user's decision).
+- `internal/launch`: `upPerRequest` writes the content into the record
+  and the copy beside the runtime dir.
+- `internal/daemon`: `(*Server).RulesNotAllowed(digest)` marks the
+  rules file as holding content not allowed while older rules are
+  served: the log line, the pending request and the hostrun warning, as
+  the daemon's watcher does. `recordRefusal` now reads the rules file
+  through `rulesFile()`, which a request process (no approvals) has.
+- `cmd/hostrunner request` (`selectRules`):
+  - `reread: false`: serves the rules of the arm record, without an
+    allow check (the rules up armed with were allowed by up);
+  - `reread: true`: reads the rules file once, checks the allow by its
+    digest before parsing; allowed → served; not allowed → the copy is
+    served when it is allowed, with `RulesNotAllowed`; no copy, or a
+    copy not allowed → the request is recorded and refused with 126.
+  - The arm record and the copy are added to the protected paths of
+    the mount check (`serveConfig.servesFrom`).
+- `cmd/hostrunner allow`: after `AllowAll`, beside each allowed runtime
+  dir that has an arm record, writes the exact bytes it checked against
+  the request digest as the copy (`keepRulesCopies`). A copy it cannot
+  write is returned as an error after it prints what it allowed (P8).
+
+## Problems found and what was decided
+
+- Where the copy lives: beside the runtime dir as `<dir>.rules.yaml`
+  (user's decision).
+- `reread: false`: a snapshot of up in the arm record, no allow check
+  (user's decision).
+- `allow` writes the copy only where an arm record exists (user's
+  decision): a daemon's runtime dir gets none.
+- Acceptance criterion 5 is met by the location of the files plus the
+  write check of the mount check (user's decision); a mount that only
+  reads them is not refused.
+- A missing rules file is the same as no copy file (P2).
+- `up` per-request with rules not allowed is unchanged (P3, #177).
+  Request processes never write the copy (P4).
+- `poll_interval` needs nothing in per-request mode (P6); its README
+  note is #179.
+- `daemon.recordRefusal` would dereference nil approvals in a request
+  process; fixed with `rulesFile()`, shown by a mutation that panicked.
+
+## Deviations and decisions made during implementation
+
+- The existing test `TestRequestProcessRefusesRulesNotAllowedAndRecordsTheRequest`
+  now removes the copy after up, so it still covers "nothing allowed to
+  serve" (P7).
+- TDD: the branches of `selectRules` were written with the first S7
+  test; RED for the later S7 tests and for the S1 scenario tests was
+  shown by temporary mutations. The S1 tests of rules and activation
+  passed on their first run; their RED was shown by mutation too.
+- The edits were made in the main session, not by subagents.
+
+## Risks: what the reviewer should check
+
+- `allow` writes the copy at `<entry.RuntimeDir>.rules.yaml`, the
+  canonical runtime dir the store keeps; `up` and the request process
+  use `filepath.Clean(dir)`. If the runtime dir is reached through a
+  symlink, `allow` writes a copy the request processes do not read
+  (P9).
+- The environment file `<dir>.env` is not in the protected paths.
+- The mount check refuses mounts that can write the copy and the
+  record, not mounts that can read them.
+- `RulesNotAllowed` records the pending request on each request while
+  the content stays not allowed; the store keeps one entry per runtime
+  dir, which a test checks (`TestRulesNotAllowedKeepsTheRulesServedAndWarns`).
+- The live systemd path still has not run (see the risks of #175).
+
+## Test and linter results
+
+- `gofmt -l` on the changed Go files: clean.
+- `go vet -tags e2e ./...`: ok.
+- `CGO_ENABLED=0 go build -trimpath ./cmd/...`: ok.
+- `go test -race -count=1 ./...`: 31 packages ok, exit 0.
+- `go test -tags e2e -count=1 -v ./e2e/`: every test skipped (no
+  devcontainer CLI; `TestDevcontainerPerRequest`: "XDG_RUNTIME_DIR is
+  not set, so there is no user service manager unit directory").
+- Not run: `go mod tidy` (go.mod, go.sum and external imports did not
+  change), `goreleaser check` (its config did not change), `bats
+  scripts/` (no script changed).
+- After the runs, no request process or fake activator was left
+  running.
+
+## Suggested skills for the next session
+
+`code-review`, `review-feedback`, `golang-how-to` (with
+`golang-security`, `golang-testing`, `golang-error-handling`),
+`debugging` for any failure.

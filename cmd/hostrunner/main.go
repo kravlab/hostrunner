@@ -575,6 +575,7 @@ type serveConfig struct {
 	allows            allow.Store         // where a hand edit of the rules file is checked as allowed
 	environment       *daemon.Environment // what its commands and secret sources run with; never nil: the process's as parseServe sets it (see daemon.WithEnvironment)
 	runsIn            settings.Process    // the process it runs in: ProcessOwn, ProcessShared once newSharedDaemon made it, or ProcessPerRequest once prepareRequest made it; its hello reports it, not the process setting (which the arm compares)
+	servesFrom        []string            // the files beside the runtime directory a request process serves its rules from, which prepareRequest sets (see protectedPaths); none for a daemon
 	settings.Settings                     // the daemon's settings
 }
 
@@ -1192,9 +1193,10 @@ func daemonWarning(w watch.Warning) daemon.Warning {
 // protectedPaths are the host paths of cfg's daemon configuration that the
 // armed container must not be able to write (see mountcheck.Mounts.Check): the
 // workspace's .devcontainer directory, the rules file and the workspace
-// settings file, wherever these two lie.
+// settings file, wherever these two lie, and, for a request process, the
+// files it serves its rules from (serveConfig.servesFrom).
 func protectedPaths(cfg serveConfig) []string {
-	return []string{filepath.Join(cfg.workspace, rulesfile.Dir), cfg.RulesFile, cfg.workspaceSettings}
+	return append([]string{filepath.Join(cfg.workspace, rulesfile.Dir), cfg.RulesFile, cfg.workspaceSettings}, cfg.servesFrom...)
 }
 
 // servePlace returns the Place of the daemon serve runs for cfg: its

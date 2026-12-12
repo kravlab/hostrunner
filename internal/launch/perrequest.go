@@ -41,8 +41,10 @@ func (p *Prepared) refuseServingDaemon(ctx context.Context) error {
 
 // upPerRequest is UpLocked with process: per-request (ADR 0014): no daemon
 // is started or armed. It installs the client, writes the environment file
-// (cfg.Environ, see Config) and the arm record (see activation.Record) beside
-// cfg.Dir, and the .socket unit file and its template service into the unit
+// (cfg.Environ, see Config), the arm record (see activation.Record), which
+// holds the content of the rules validated, and the copy of those rules as
+// the last allowed (see activation.RulesCopyFile) beside cfg.Dir, and the
+// .socket unit file and its template service into the unit
 // directory of the user service manager (see activation.InstallUnits); then
 // it reloads the manager, starts the activation socket and waits until the
 // socket exists, all within one deadline, cfg.ReadyTimeout from when it
@@ -65,11 +67,15 @@ func (p *Prepared) upPerRequest(ctx context.Context) error {
 	record := activation.Record{
 		ArmedAt:     time.Now(),
 		RulesDigest: p.digest,
+		Rules:       p.content,
 		Settings:    cfg.Settings.ArmSettings(),
 		ServeArgs:   serveArgs(cfg, socket)[1:], // without the subcommand
 	}
 	if err := activation.WriteRecord(activation.RecordFile(cfg.Dir), record); err != nil {
 		return fmt.Errorf("write the arm record: %w", err)
+	}
+	if err := activation.WriteRulesCopy(activation.RulesCopyFile(cfg.Dir), p.digest, p.content); err != nil {
+		return fmt.Errorf("write the copy of the allowed rules: %w", err)
 	}
 	unitDir, err := activation.UnitDir(os.Getenv("XDG_RUNTIME_DIR"))
 	if err != nil {

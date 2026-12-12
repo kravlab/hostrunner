@@ -5,12 +5,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
+	"github.com/kravlab/hostrunner/internal/activation"
 	"github.com/kravlab/hostrunner/internal/allow"
 	"github.com/kravlab/hostrunner/internal/hostterm"
 	"github.com/kravlab/hostrunner/internal/rules"
@@ -89,65 +91,100 @@ func parseWorkspaceArg(fs *flag.FlagSet, args []string, usage string) (string, e
 // an error, as in `hostrunner up`, and record nothing; a missing rules
 // file is allowed, as the daemon would serve it, denying every command.
 // When the allows are recorded but a request answered cannot be removed,
-// it prints what it allowed and then returns the error.
+// it prints what it allowed and then returns the error. Beside each
+// runtime directory it allowed whose activation socket up armed it keeps
+// the content it allowed as the copy of the last allowed rules (see
+// keepRulesCopies); a copy it cannot keep is an error returned likewise,
+// once it printed what it allowed.
 func runAllow(cfg allowConfig, stdout io.Writer) error {
-	requests, err := allowRequests(cfg)
+	requests, contents, err := allowRequests(cfg)
 	if err != nil {
 		return err
 	}
 	allowed, allowErr := cfg.store.AllowAll(cfg.workspace, requests)
+	copyErr := keepRulesCopies(allowed, contents)
 	var b strings.Builder
 	for _, e := range allowed {
 		b.WriteString(allowMessage(cfg.workspace, e))
 	}
 	_, err = io.WriteString(stdout, b.String())
-	return errors.Join(allowErr, err)
+	return errors.Join(allowErr, copyErr, err)
+}
+
+// keepRulesCopies keeps, for each of allowed, the allows runAllow recorded,
+// the content of its rules file allowed, the one of contents at its index
+// (allowRequests checked it against the request), as the copy of the last
+// allowed rules of its runtime directory (activation.RulesCopyFile) when an
+// arm record lies beside that directory (activation.RecordFile): up with
+// process: per-request armed its activation socket, whose request
+// processes serve that copy while the rules file holds content not
+// allowed. A runtime directory without one, served by a daemon, gets no
+// copy. It keeps every copy it can and returns the errors of those it
+// cannot, each naming its runtime directory.
+func keepRulesCopies(allowed []allow.Entry, contents [][]byte) error {
+	var errs []error
+	for i, e := range allowed {
+		_, err := os.Lstat(activation.RecordFile(e.RuntimeDir))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err == nil {
+			err = activation.WriteRulesCopy(activation.RulesCopyFile(e.RuntimeDir), e.Digest, contents[i])
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("keep the copy of the allowed rules of the runtime directory %s: %w", hostterm.Display(e.RuntimeDir), err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // allowRequests returns what runAllow allows for cfg's workspace: the
 // pending requests in the store, each checked against its rules file as it
-// is now (see staleRequest). No pending request is an error naming
+// is now (see staleRequest), and the content of the rules file of each, at
+// the same index, as it was checked. No pending request is an error naming
 // `hostrunner up`, which asks for the allow; so is any request whose rules
 // file changed since, every such one named.
-func allowRequests(cfg allowConfig) ([]allow.Entry, error) {
-	requests, err := cfg.store.PendingAll(cfg.workspace)
+func allowRequests(cfg allowConfig) (requests []allow.Entry, contents [][]byte, err error) {
+	requests, err = cfg.store.PendingAll(cfg.workspace)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(requests) == 0 {
-		return nil, fmt.Errorf("nothing asked to allow %s: start the container first, hostrunner up asks for the allow", hostterm.Display(cfg.workspace))
+		return nil, nil, fmt.Errorf("nothing asked to allow %s: start the container first, hostrunner up asks for the allow", hostterm.Display(cfg.workspace))
 	}
 	var changed []string
 	for _, req := range requests {
-		stale, err := staleRequest(req)
+		stale, content, err := staleRequest(req)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if stale != "" {
 			changed = append(changed, stale)
 		}
+		contents = append(contents, content)
 	}
 	if len(changed) > 0 {
-		return nil, fmt.Errorf("%s: nothing allowed, run hostrunner up again", strings.Join(changed, "; "))
+		return nil, nil, fmt.Errorf("%s: nothing allowed, run hostrunner up again", strings.Join(changed, "; "))
 	}
-	return requests, nil
+	return requests, contents, nil
 }
 
 // staleRequest checks the pending request req against its rules file as
 // it is now, and returns what changed since `hostrunner up` asked for it,
 // naming its runtime directory, its rules file and both digests, or ""
-// when the file still has the digest of req. Rules that do not load are
-// an error naming the runtime directory of req.
-func staleRequest(req allow.Entry) (string, error) {
-	policy, err := rules.Load(req.RulesFile)
+// when the file still has the digest of req, with the content it checked
+// (none for a missing file). Rules that do not load are an error naming
+// the runtime directory of req.
+func staleRequest(req allow.Entry) (stale string, content []byte, err error) {
+	policy, content, err := rules.LoadContent(req.RulesFile)
 	if err != nil {
-		return "", fmt.Errorf("rules file of the runtime directory %s: %w", hostterm.Display(req.RuntimeDir), err)
+		return "", nil, fmt.Errorf("rules file of the runtime directory %s: %w", hostterm.Display(req.RuntimeDir), err)
 	}
 	if policy.Digest() == req.Digest {
-		return "", nil
+		return "", content, nil
 	}
 	return fmt.Sprintf("the rules file %s changed since hostrunner up asked to allow it for the runtime directory %s (digest %s, now %s)",
-		hostterm.Display(req.RulesFile), hostterm.Display(req.RuntimeDir), req.Digest, policy.Digest()), nil
+		hostterm.Display(req.RulesFile), hostterm.Display(req.RuntimeDir), req.Digest, policy.Digest()), content, nil
 }
 
 // allowMessage is what `allow` prints for the allow e of workspace: the

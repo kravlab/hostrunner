@@ -49,3 +49,22 @@ func TestReadRecordRefusesAnotherVersion(t *testing.T) {
 		t.Fatalf("ReadRecord of version 2 = %+v, want an error", got)
 	}
 }
+
+// The arm record keeps the content of the rules up armed with, beside
+// their digest, so request processes that do not reread the rules file
+// serve those rules; it reads back as written.
+func TestRecordKeepsTheContentOfTheRulesArmedWith(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "id.arm.json")
+	content := []byte("rules:\n  - command: date\n    args: none\n")
+	r := activation.Record{RulesDigest: "abc", Rules: content}
+	if err := activation.WriteRecord(path, r); err != nil {
+		t.Fatal(err)
+	}
+	got, err := activation.ReadRecord(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got.Rules) != string(content) || got.RulesDigest != "abc" {
+		t.Fatalf("ReadRecord = rules %q, digest %q; want %q, abc", got.Rules, got.RulesDigest, content)
+	}
+}

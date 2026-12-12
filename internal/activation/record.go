@@ -18,7 +18,7 @@ const RecordVersion = 1
 // it. Its JSON form is, for example:
 //
 //	{"version":1,"armed_at":"2026-12-12T10:11:12.123456789Z","rules_digest":"…",
-//	 "settings":{"process":"per-request",…},"serve_args":["--socket",…]}
+//	 "rules":"<base64>","settings":{"process":"per-request",…},"serve_args":["--socket",…]}
 type Record struct {
 	// Version is RecordVersion; WriteRecord sets it.
 	Version int `json:"version"`
@@ -27,6 +27,11 @@ type Record struct {
 	ArmedAt time.Time `json:"armed_at"`
 	// RulesDigest is the digest of the rules up armed with.
 	RulesDigest string `json:"rules_digest"`
+	// Rules is the content of the rules up armed with, of RulesDigest
+	// (none for a missing rules file), which request processes that do
+	// not reread the rules file (reread: false) serve, as a daemon serves
+	// the rules it loaded (see rules.FromContent).
+	Rules []byte `json:"rules,omitempty"`
 	// Settings are the daemon settings up armed with, by key name, as
 	// settings.Settings.ArmSettings returns them, process included.
 	Settings map[string]string `json:"settings"`
