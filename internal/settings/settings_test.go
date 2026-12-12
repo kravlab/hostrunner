@@ -422,7 +422,7 @@ func TestResolveRefusesATildeWithoutHome(t *testing.T) {
 }
 
 func TestUsageNamesEveryFlagServeTakes(t *testing.T) {
-	want := "[--settings <path>] [--workspace-settings <path>] [--rules-file <path>] [--startup-timeout <duration>] [--grace <duration>] [--reread | --no-reread] [--poll-interval <duration>] [--stopped-inspection-max-age <duration>] [--ask-timeout <duration>] [--request-timeout <duration>] [--mount-check | --no-mount-check] [--id-label <name=value>]... [--config-file <path>] [--devcontainer-id <id>] [--process <own|shared>]"
+	want := "[--settings <path>] [--workspace-settings <path>] [--rules-file <path>] [--startup-timeout <duration>] [--grace <duration>] [--reread | --no-reread] [--poll-interval <duration>] [--stopped-inspection-max-age <duration>] [--ask-timeout <duration>] [--request-timeout <duration>] [--mount-check | --no-mount-check] [--id-label <name=value>]... [--config-file <path>] [--devcontainer-id <id>] [--process <own|shared|per-request>]"
 	if got := settings.Usage(); got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
@@ -438,7 +438,7 @@ func TestMountCheckOffHint(t *testing.T) {
 }
 
 func TestUpUsageAlsoNamesTheReadyTimeout(t *testing.T) {
-	want := strings.TrimSuffix(settings.Usage(), " [--process <own|shared>]") + " [--ready-timeout <duration>] [--process <own|shared>]"
+	want := strings.TrimSuffix(settings.Usage(), " [--process <own|shared|per-request>]") + " [--ready-timeout <duration>] [--process <own|shared|per-request>]"
 	if got := settings.UpUsage(); got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
@@ -475,10 +475,35 @@ func TestProcessIsSetByAFlagOverAVariable(t *testing.T) {
 	}
 }
 
-// A value that is neither own nor shared is an error naming its source and
+// per-request is accepted as the process from a flag, a variable, the host
+// settings file and the workspace settings file.
+func TestProcessAcceptsPerRequestFromEverySource(t *testing.T) {
+	ws := newWorkspace(t, "process: per-request\n")
+	tests := []struct {
+		name string
+		args []string
+		vars map[string]string
+		ws   string
+	}{
+		{"flag", []string{"--process", "per-request"}, nil, noWorkspace},
+		{"variable", nil, map[string]string{"HOSTRUNNER_PROCESS": "per-request"}, noWorkspace},
+		{"host file", []string{"--settings", writeFile(t, "process: per-request\n")}, nil, noWorkspace},
+		{"workspace file", nil, nil, ws},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseUp(t, tt.args...).Resolve(env(tt.vars), tt.ws)
+			if err != nil || got.Process != "per-request" {
+				t.Fatalf("got %q, %v; want %q", got.Process, err, "per-request")
+			}
+		})
+	}
+}
+
+// A value that is none of own, shared and per-request is an error naming its source and
 // key and the values it may take, in a variable, a flag and a file.
 func TestProcessRefusesAnInvalidValue(t *testing.T) {
-	const want = `invalid value "x" (want own or shared)`
+	const want = `invalid value "x" (want own or shared or per-request)`
 	_, err := parseUp(t).Resolve(env(map[string]string{"HOSTRUNNER_PROCESS": "x"}), noWorkspace)
 	if err == nil || err.Error() != "HOSTRUNNER_PROCESS: "+want {
 		t.Errorf("variable: got %v, want HOSTRUNNER_PROCESS: %s", err, want)
@@ -522,6 +547,19 @@ func TestAllowedSettingsAreTheArmSettingsWithoutTheProcess(t *testing.T) {
 	}
 }
 
+// With per-request, ArmSettings still names the process and AllowedSettings
+// still leaves it out.
+func TestPerRequestProcessStaysInTheArmSettingsAndOutOfTheAllowedSettings(t *testing.T) {
+	s := defaults
+	s.Process = "per-request"
+	if got := s.ArmSettings()["process"]; got != "per-request" {
+		t.Errorf("ArmSettings: got process %q, want %q", got, "per-request")
+	}
+	if got, ok := s.AllowedSettings()["process"]; ok {
+		t.Errorf("AllowedSettings: got process %q, want none", got)
+	}
+}
+
 // serve takes the process from the variable.
 func TestServeTakesTheProcessFromAVariable(t *testing.T) {
 	got, err := parse(t).Resolve(env(map[string]string{"HOSTRUNNER_PROCESS": "own"}), noWorkspace)
@@ -540,7 +578,7 @@ func TestServeTakesTheProcessFromAFlag(t *testing.T) {
 
 // up's usage names --process with the values it takes.
 func TestUpUsageNamesTheProcess(t *testing.T) {
-	if got := settings.UpUsage(); !strings.Contains(got, "[--process <own|shared>]") {
-		t.Errorf("UpUsage: got %q, want [--process <own|shared>] in it", got)
+	if got := settings.UpUsage(); !strings.Contains(got, "[--process <own|shared|per-request>]") {
+		t.Errorf("UpUsage: got %q, want [--process <own|shared|per-request>] in it", got)
 	}
 }

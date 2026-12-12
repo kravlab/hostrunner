@@ -265,7 +265,7 @@ func approvedRunLastCheck(
 	t.Cleanup(cancel)
 	daemonEnd, client := net.Pipe()
 	t.Cleanup(func() { client.Close() })
-	go s.handle(daemonCtx, daemonEnd)
+	go s.ServeConn(daemonCtx, daemonEnd)
 	if err := protocol.WriteJSON(client, protocol.FrameAsk, protocol.Ask{Request: echoRequest("echo", "hi")}); err != nil {
 		t.Fatal(err)
 	}

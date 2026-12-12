@@ -11,7 +11,9 @@
 // /run/hostrunner. It starts or arms a daemon only for rules and daemon
 // settings a human on the host has allowed: with rules or settings not
 // allowed, it arms a running daemon that serves allowed ones, which keeps
-// serving them, and otherwise fails.
+// serving them, and otherwise fails. With process: per-request it starts
+// and arms no daemon: it leaves an arm record and a user systemd socket
+// unit that starts a request process per connection (see upPerRequest).
 package launch
 
 import (
@@ -99,8 +101,15 @@ type Config struct {
 	// ReadyTimeout, up's own, is how long to wait for the daemon's socket
 	// (with process: shared, for its whole add, see addShared) and is not
 	// passed to the daemon; a shared process up starts gets what remains
-	// of it (see startShared).
+	// of it (see startShared). With process: per-request it bounds the
+	// reload of the user service manager, the start of the activation
+	// socket and the wait for it (see upPerRequest).
 	settings.Settings
+	// Environ is the environment of this up, which, with process:
+	// per-request, the request processes run commands with (see
+	// activation.WriteEnv); nil is os.Environ(), as main leaves it. Other
+	// processes ignore it.
+	Environ []string
 }
 
 // Up makes sure an armed daemon serves cfg.Dir with the current rules. It
@@ -115,7 +124,9 @@ type Config struct {
 // *NotAllowedError, starting nothing. It returns once the daemon has
 // answered an arm request, or an error carrying the daemon's log output if
 // it did not come up. Concurrent calls for the same directory are
-// serialized, so they end up sharing one daemon.
+// serialized, so they end up sharing one daemon. With allowed rules and
+// process: per-request it returns once the activation socket exists
+// instead, having started no daemon (see upPerRequest).
 func Up(ctx context.Context, cfg Config) error {
 	p, err := Prepare(cfg)
 	if err != nil {
@@ -335,9 +346,13 @@ func (cfg Config) allowed(sc allow.Scope) (bool, error) {
 // that does not take the arm there (one older than arms on the approval
 // socket, which refuses it, or one with no approval socket while its
 // socket still listens) fails the up as any arm that fails, naming the
-// socket to free.
+// socket to free. With process: per-request it arms no daemon and starts
+// none: see upPerRequest.
 func (p *Prepared) UpLocked(ctx context.Context) error {
 	cfg, socket := p.cfg, p.socket
+	if cfg.Process == settings.ProcessPerRequest {
+		return p.upPerRequest(ctx)
+	}
 	a := upArm(p.digest, cfg.Settings)
 	stepAside, err := arm(ctx, ApprovalSocket(cfg.Dir), a)
 	if errors.Is(err, errNotListening) && listening(ctx, socket) {

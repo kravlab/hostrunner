@@ -1,0 +1,67 @@
+package activation
+
+import (
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/kravlab/hostrunner/internal/hostterm"
+)
+
+// RecordVersion is the version of the arm record format WriteRecord
+// writes and ReadRecord reads.
+const RecordVersion = 1
+
+// Record is the arm record of a runtime directory with process:
+// per-request (see RecordFile): the arm `up` gives its activation socket,
+// for the request processes it starts, which have no daemon to receive
+// it. Its JSON form is, for example:
+//
+//	{"version":1,"armed_at":"2026-12-12T10:11:12.123456789Z","rules_digest":"…",
+//	 "settings":{"process":"per-request",…},"serve_args":["--socket",…]}
+type Record struct {
+	// Version is RecordVersion; WriteRecord sets it.
+	Version int `json:"version"`
+	// ArmedAt is when up armed, RFC 3339 with nanoseconds: the start-time
+	// rule picks the armed containers by it.
+	ArmedAt time.Time `json:"armed_at"`
+	// RulesDigest is the digest of the rules up armed with.
+	RulesDigest string `json:"rules_digest"`
+	// Settings are the daemon settings up armed with, by key name, as
+	// settings.Settings.ArmSettings returns them, process included.
+	Settings map[string]string `json:"settings"`
+	// ServeArgs are the arguments `hostrunner serve` would get after the
+	// subcommand to serve as a daemon of this up: the workspace, the
+	// container workspace, the socket, --watch and every setting serve
+	// takes as its flag.
+	ServeArgs []string `json:"serve_args"`
+}
+
+// WriteRecord writes r, its Version set to RecordVersion, to the arm
+// record at path as one line of JSON, replacing the file atomically,
+// owner-only (see writeFile).
+func WriteRecord(path string, r Record) error {
+	r.Version = RecordVersion
+	data, err := json.Marshal(r)
+	if err != nil {
+		return fmt.Errorf("arm record %s: %w", hostterm.Display(path), err)
+	}
+	return writeFile(path, append(data, '\n'))
+}
+
+// ReadRecord reads the arm record at path, as WriteRecord wrote it; a
+// record of another version is an error.
+func ReadRecord(path string) (Record, error) {
+	data, err := readFile(path)
+	if err != nil {
+		return Record{}, err
+	}
+	var r Record
+	if err := json.Unmarshal(data, &r); err != nil {
+		return Record{}, fmt.Errorf("arm record %s: %w", hostterm.Display(path), err)
+	}
+	if r.Version != RecordVersion {
+		return Record{}, fmt.Errorf("arm record %s has version %d, want %d", hostterm.Display(path), r.Version, RecordVersion)
+	}
+	return r, nil
+}

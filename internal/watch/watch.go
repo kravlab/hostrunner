@@ -213,9 +213,7 @@ type Config struct {
 // that picks none of the workspace's containers Grace after the arm is
 // warned of once per arm, and the watcher keeps waiting (see Warning).
 type Watcher struct {
-	runtimes  []Runtime
-	cfg       Config
-	log       *slog.Logger
+	inspector
 	armSignal chan struct{}    // tells Run about an arm
 	failing   map[Runtime]bool // runtimes whose last query failed; Run's goroutine only
 
@@ -234,6 +232,15 @@ type Watcher struct {
 	// warnings is the warnings of the latest arm, which Warnings reads;
 	// each arm resets it.
 	warnings []Warning
+}
+
+// inspector queries runtimes and reads live mount tables by cfg, keeping
+// no state of its own: what a Watcher's polls and Live calls and FindArmed's
+// one-shot lookup share.
+type inspector struct {
+	runtimes []Runtime
+	cfg      Config
+	log      *slog.Logger
 }
 
 // attachment is the armed containers of one attach, each with the
@@ -270,9 +277,7 @@ func New(runtimes []Runtime, cfg Config, log *slog.Logger) *Watcher {
 		cfg.Selector = workspaceSelector(cfg.Workspace)
 	}
 	return &Watcher{
-		runtimes:  runtimes,
-		cfg:       cfg,
-		log:       log,
+		inspector: inspector{runtimes: runtimes, cfg: cfg, log: log},
 		armSignal: make(chan struct{}, 1),
 		failing:   make(map[Runtime]bool),
 		armedAt:   time.Now(),
@@ -699,7 +704,7 @@ func containersOf(ts []tracked) []Container {
 // more keeps its data, inspected at the inspection's time, and gets no Live
 // either. If no runtime answers, each keeps its data and gets why as its
 // Live.Err.
-func (w *Watcher) refresh(ctx context.Context, armed []tracked, stale []int, noProcessID bool) {
+func (w *inspector) refresh(ctx context.Context, armed []tracked, stale []int, noProcessID bool) {
 	inspected := merge(time.Now(), w.pollRuntimes(ctx))
 	for _, i := range stale {
 		if !inspected.answered {
@@ -724,7 +729,7 @@ func (w *Watcher) refresh(ctx context.Context, armed []tracked, stale []int, noP
 
 // mountTable reads the live mount table of t's process through t's
 // runtime, within QueryTimeout.
-func (w *Watcher) mountTable(ctx context.Context, t tracked) *LiveMounts {
+func (w *inspector) mountTable(ctx context.Context, t tracked) *LiveMounts {
 	qctx, cancel := context.WithTimeout(ctx, w.cfg.QueryTimeout)
 	defer cancel()
 	points, err := t.rt.MountTable(qctx, t.Pid)
@@ -796,7 +801,7 @@ type runtimeAnswer struct {
 // containers of the container selector's filter, and returns their
 // answers in the order of the runtimes, each with only the containers the
 // selector picks. It keeps no state, so it is safe for concurrent use.
-func (w *Watcher) pollRuntimes(ctx context.Context) []runtimeAnswer {
+func (w *inspector) pollRuntimes(ctx context.Context) []runtimeAnswer {
 	answers := make([]runtimeAnswer, 0, len(w.runtimes))
 	for _, rt := range w.runtimes {
 		qctx, cancel := context.WithTimeout(ctx, w.cfg.QueryTimeout)

@@ -356,19 +356,29 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 			return err
 		}
 		backoff = 0
-		contain.GoIn(ctx, &wg, func() { s.handle(ctx, conn) })
+		contain.GoIn(ctx, &wg, func() { s.ServeConn(ctx, conn) })
 	}
 }
 
-// handle serves one connection to the container's socket: a dry run or
-// one command. An arm is refused (see readOpening): only the approval
-// socket takes it (see handleSession).
-// Cancelling ctx, or the client going away, kills the command without
-// reporting a result.
-func (s *Server) handle(ctx context.Context, conn net.Conn) {
+// ServeConn serves conn, one connection accepted on the container's
+// socket: its opening frame, then a dry run, an approval request (see
+// ask) or one command; an arm is refused (see readOpening): only the
+// approval socket takes it (see handleSession). It closes conn and
+// returns once the request is done, its command finished and the
+// goroutines it started for it ended. Serve serves each connection it
+// accepts with it; a request process, which serves the one connection its
+// activation socket handed it, does so through ServeRequest. ctx is the
+// daemon's: cancelling it, or the client going away, kills the command
+// without reporting a result. A panic in the calling goroutine is
+// recovered and reported to the client as an internal error; one in a
+// goroutine started for the request is contained by ctx's containment, if
+// any (see contain.Within). ServeConn serves no
+// approval socket, does not reread the rules file by itself and is not
+// stopped by a stop request: those come with Serve.
+func (s *Server) ServeConn(ctx context.Context, conn net.Conn) {
 	daemon := ctx // the daemon's context, which the request's is derived from
 	// The goroutines reading conn (see readFrames) end once it is closed
-	// and ctx cancelled, below: handle returns after them.
+	// and ctx cancelled, below: ServeConn returns after them.
 	var reads sync.WaitGroup
 	defer reads.Wait()
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -418,6 +428,46 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		return
 	}
 	s.run(ctx, x, req)
+}
+
+// ServeRequest serves conn, the one connection an activation socket
+// handed a request process, with a new Server of mapper, policy, log and
+// opts (see New), as ServeConn does, and returns once it is done. A request
+// process calls it once, for its one connection, so no state of the Server
+// (the running commands, a reread's rules, the pending refusals) outlives
+// the request. ctx is the request process's: cancelling it kills the
+// command without reporting a result.
+func ServeRequest(ctx context.Context, conn net.Conn, mapper *workspace.Mapper, policy Policy, log *slog.Logger, opts ...Option) {
+	New(mapper, policy, log, opts...).ServeConn(ctx, conn)
+}
+
+// RefuseRequest answers conn, the one connection an activation socket
+// handed a request process that cannot serve it, with a refusal, as
+// ServeConn refuses a request: it reads the opening frame within the
+// request timeout (see WithRequestTimeout; the other options, those of
+// New, change nothing here), and answers one it cannot take with why, as
+// ServeConn does; otherwise it refuses the run, dry run or --ask with code
+// and message, which must not reveal host paths, and logs err to log, a
+// dry run marked. It closes conn before it returns.
+func RefuseRequest(conn net.Conn, log *slog.Logger, code int, message string, err error, opts ...Option) {
+	s := &Server{log: log, requestTimeout: defaultRequestTimeout}
+	for _, opt := range opts {
+		opt(s)
+	}
+	defer conn.Close()
+	out := &frameWriter{conn: conn}
+	_ = conn.SetReadDeadline(time.Now().Add(s.requestTimeout))
+	f, openErr := readOpening(conn)
+	_ = conn.SetReadDeadline(time.Time{})
+	if openErr != nil {
+		s.reject(out, protocol.ExitHostrunError, openErr.Error(), openErr)
+		return
+	}
+	var logArgs []any
+	if f.Type == protocol.FrameDryRun {
+		logArgs = dryRunLogArgs
+	}
+	s.reject(out, code, message, err, logArgs...)
 }
 
 // dryRunLogArgs mark a dry run's lines in the daemon log.
@@ -661,7 +711,7 @@ func (s *Server) prepareAllowed(ctx context.Context, req protocol.Request, allow
 // context of the daemon (see Serve), which what runs for the request
 // before its command starts, a secret's command source, runs under: it
 // ends with the daemon, not with the request. reads counts the
-// goroutines reading conn (see readFrames), which handle waits for.
+// goroutines reading conn (see readFrames), which ServeConn waits for.
 // requester identifies the armed container conn comes from, for the
 // refusals of a failed mount check (see WithRequester); nil identifies
 // none.

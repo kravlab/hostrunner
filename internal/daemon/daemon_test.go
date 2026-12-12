@@ -389,3 +389,79 @@ func TestApprovalHelloCarriesTheDaemonSettings(t *testing.T) {
 		t.Fatalf("hello settings %v, want %v", info.Settings, want)
 	}
 }
+
+// ServeConn serves the one connection it is handed, as Serve serves each
+// it accepts, and returns once that connection is done.
+func TestServeConnServesOneConnectionAndReturns(t *testing.T) {
+	srv := newServer(t)
+	client, server := net.Pipe()
+	defer client.Close()
+	done := make(chan struct{})
+	go func() {
+		srv.ServeConn(context.Background(), server)
+		close(done)
+	}()
+
+	client.SetDeadline(time.Now().Add(5 * time.Second))
+	sendRequest(t, client, "sh", "-c", "exit 3")
+	f := statusFrame(t, client)
+	var e protocol.Exit
+	if f.Type != protocol.FrameExit || protocol.DecodeJSON(f, &e) != nil || e.Code != 3 {
+		t.Fatalf("got frame %d %+v, want Exit 3", f.Type, e)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ServeConn did not return once its connection was done")
+	}
+}
+
+// RefuseRequest answers the request of a connection, a run and a dry run
+// alike, with the refusal it is given, once it has read the opening
+// frame, and logs why; the client is told the message, not the error.
+func TestRefuseRequestRefusesARunAndADryRunWithTheGivenRefusal(t *testing.T) {
+	for _, ft := range []protocol.FrameType{protocol.FrameRequest, protocol.FrameDryRun} {
+		var log syncBuffer
+		client, server := net.Pipe()
+		done := make(chan struct{})
+		go func() {
+			daemon.RefuseRequest(server, slog.New(slog.NewTextHandler(&log, nil)), 126, "not allowed here", errors.New("the host's reason"))
+			close(done)
+		}()
+		client.SetDeadline(time.Now().Add(5 * time.Second))
+		if err := protocol.WriteJSON(client, ft, protocol.Request{Version: protocol.Version, Argv: []string{"true"}, Cwd: containerRoot}); err != nil {
+			t.Fatal(err)
+		}
+		f := statusFrame(t, client)
+		var e protocol.Error
+		if f.Type != protocol.FrameError || protocol.DecodeJSON(f, &e) != nil || e.Code != 126 || e.Message != "not allowed here" {
+			t.Errorf("frame type %d: got frame %d %+v, want Error 126 %q", ft, f.Type, e, "not allowed here")
+		}
+		if _, err := protocol.ReadFrame(client); err == nil {
+			t.Errorf("frame type %d: the connection stays open after the refusal", ft)
+		}
+		<-done
+		client.Close()
+		if !strings.Contains(log.String(), "request rejected") || !strings.Contains(log.String(), "the host's reason") {
+			t.Errorf("frame type %d: the log %q lacks the refusal and its reason", ft, log.String())
+		}
+		if dry := strings.Contains(log.String(), "dry_run=true"); dry != (ft == protocol.FrameDryRun) {
+			t.Errorf("frame type %d: the log %q marks a dry run: %v", ft, log.String(), dry)
+		}
+	}
+}
+
+// A connection whose opening frame RefuseRequest cannot take, here one
+// that sends none within the request timeout, is told why, as ServeConn
+// tells it, rather than the refusal.
+func TestRefuseRequestAnswersAFailedOpeningAsServeConnDoes(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	go daemon.RefuseRequest(server, slog.New(slog.DiscardHandler), 126, "not allowed here", nil, daemon.WithRequestTimeout(50*time.Millisecond))
+	client.SetDeadline(time.Now().Add(5 * time.Second))
+	f := statusFrame(t, client)
+	var e protocol.Error
+	if f.Type != protocol.FrameError || protocol.DecodeJSON(f, &e) != nil || e.Code != protocol.ExitHostrunError || !strings.Contains(e.Message, "read request") {
+		t.Fatalf("got frame %d %+v, want Error %d reading the request", f.Type, e, protocol.ExitHostrunError)
+	}
+}

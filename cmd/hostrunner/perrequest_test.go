@@ -1,0 +1,534 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/kravlab/hostrunner/internal/activation/activationtest"
+	"github.com/kravlab/hostrunner/internal/allow"
+	"github.com/kravlab/hostrunner/internal/client"
+	"github.com/kravlab/hostrunner/internal/launch"
+	"github.com/kravlab/hostrunner/internal/rules"
+	"github.com/kravlab/hostrunner/internal/selector"
+	"github.com/kravlab/hostrunner/internal/transport"
+	"github.com/kravlab/hostrunner/internal/watch"
+)
+
+// binariesDir holds the hostrunner and hostrun binaries built them for
+// the tests of a request process; removeBinaries removes it.
+var binariesDir string
+
+// binaries builds hostrunner and hostrun once per test run, statically, as
+// up installs the client only so, into one directory, which it returns:
+// up installs the hostrun beside its hostrunner.
+var binaries = sync.OnceValues(func() (string, error) {
+	dir, err := os.MkdirTemp("", "hr-bin")
+	if err != nil {
+		return "", err
+	}
+	binariesDir = dir
+	cmd := exec.Command("go", "build", "-o", dir+string(os.PathSeparator),
+		"github.com/kravlab/hostrunner/cmd/hostrunner", "github.com/kravlab/hostrunner/cmd/hostrun")
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", errors.New(string(out))
+	}
+	return dir, nil
+})
+
+// removeBinaries removes what binaries built, if it ran.
+func removeBinaries() {
+	if binariesDir != "" {
+		os.RemoveAll(binariesDir)
+	}
+}
+
+// The container workspace of the tests of a request process, and the
+// command timeout of each step they drive.
+const (
+	requestContainerWorkspace = "/workspaces/app"
+	requestStepTimeout        = 30 * time.Second
+)
+
+// perRequest is a workspace served with process: per-request by the real
+// hostrunner, end to end: its up writes the units for the fake systemctl,
+// whose activator runs the real request process for each connection, and
+// the watch finds the containers of a fake docker.
+type perRequest struct {
+	t         *testing.T
+	bin       string   // the directory of hostrunner and hostrun
+	base      string   // a short temporary directory holding the rest
+	workspace string   // the workspace on the host
+	rulesFile string   // its rules file
+	dir       string   // the runtime directory
+	dockerDir string   // the directory of the fake docker and of its containers
+	upEnv     []string // what up runs with besides the test's environment
+	systemctl *activationtest.Systemctl
+}
+
+// fakeDocker answers `ps` with the ID of each container in containers.json
+// beside it and `inspect` with containers.json, as {{json}} lines; it has
+// no volumes.
+const fakeDocker = `#!/bin/sh
+dir=$(dirname "$0")
+case "$1" in
+ps) [ -f "$dir/ids" ] && cat "$dir/ids"; exit 0 ;;
+inspect) cat "$dir/containers.json"; exit 0 ;;
+esac
+echo "fake docker: unsupported $*" >&2
+exit 1
+`
+
+// newPerRequest prepares a workspace with rules, the fake systemctl and
+// docker first on PATH and XDG_RUNTIME_DIR, XDG_DATA_HOME (the allow store)
+// and XDG_CONFIG_HOME (the host settings) in a temporary directory; up
+// and the other commands of hostrunner run with the test's environment as
+// they start, and upEnv. It uses t.Setenv, so the
+// test cannot be parallel.
+func newPerRequest(t *testing.T, rules string, upEnv ...string) *perRequest {
+	t.Helper()
+	bin, err := binaries()
+	if err != nil {
+		t.Fatalf("build hostrunner and hostrun: %v", err)
+	}
+	base, err := os.MkdirTemp("", "hrq") // short: the socket's path has a limit
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(base) })
+	p := &perRequest{t: t, bin: bin, base: base, workspace: filepath.Join(base, "ws"), dir: filepath.Join(base, "rt"), dockerDir: filepath.Join(base, "docker")}
+	p.rulesFile = filepath.Join(p.workspace, ".devcontainer", "hostrunner-rules.yaml")
+	for _, d := range []string{filepath.Dir(p.rulesFile), p.dockerDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.writeRules(rules)
+	if err := os.WriteFile(filepath.Join(p.dockerDir, "docker"), []byte(fakeDocker), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p.systemctl = activationtest.Install(t)
+	t.Setenv("PATH", p.dockerDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(base, "xdg"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(base, "data"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+	t.Setenv("HOSTRUNNER_SETTINGS", "")
+	t.Setenv("HOSTRUNNER_MOUNT_CHECK", "")
+	p.upEnv = upEnv
+	t.Cleanup(func() {
+		if t.Failed() {
+			if data, err := os.ReadFile(p.systemctl.RequestLog()); err == nil {
+				t.Logf("stderr of the request processes:\n%s", data)
+			}
+			if data, err := os.ReadFile(filepath.Join(p.dir, launch.LogName)); err == nil {
+				t.Logf("daemon log:\n%s", data)
+			}
+		}
+	})
+	return p
+}
+
+// writeRules writes rules to the rules file of p.
+func (p *perRequest) writeRules(rules string) {
+	p.t.Helper()
+	if err := os.WriteFile(p.rulesFile, []byte(rules), 0o600); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+// hostrunner runs the hostrunner of p with args in its workspace, with the
+// environment of up (see newPerRequest), and returns its stdout, its stderr and whether it
+// exited 0.
+func (p *perRequest) hostrunner(args ...string) (stdout, stderr string, ok bool) {
+	p.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), requestStepTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, filepath.Join(p.bin, "hostrunner"), args...)
+	cmd.Dir, cmd.Env = p.workspace, append(os.Environ(), p.upEnv...)
+	var out, errOut bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	err := cmd.Run()
+	if err != nil && !errors.As(err, new(*exec.ExitError)) {
+		p.t.Fatalf("hostrunner %q: %v", args, err)
+	}
+	return out.String(), errOut.String(), err == nil
+}
+
+// up runs `hostrunner up` with process: per-request for p and, when the
+// rules and settings are not allowed yet, `hostrunner allow` and up again,
+// as a human on the host would.
+func (p *perRequest) up() {
+	p.t.Helper()
+	args := []string{"up", "--process", "per-request", "--dir", p.dir, "--workspace", p.workspace, "--container-workspace", requestContainerWorkspace}
+	if _, stderr, ok := p.hostrunner(args...); ok {
+		return
+	} else if !strings.Contains(stderr, "are not allowed") {
+		p.t.Fatalf("up: %s", stderr)
+	}
+	if _, stderr, ok := p.hostrunner("allow", p.workspace); !ok {
+		p.t.Fatalf("allow: %s", stderr)
+	}
+	if _, stderr, ok := p.hostrunner(args...); !ok {
+		p.t.Fatalf("up once allowed: %s", stderr)
+	}
+}
+
+// container is a container of the fake docker, as its inspection prints it.
+type container struct {
+	ID        string            `json:"Id"`
+	Name      string            `json:"Name"`
+	Running   bool              `json:"Running"`
+	Pid       int               `json:"Pid"`
+	StartedAt time.Time         `json:"StartedAt"`
+	Labels    map[string]string `json:"Labels"`
+	Mounts    []containerMount  `json:"Mounts"`
+}
+
+// containerMount is a mount of a container of the fake docker.
+type containerMount struct {
+	Type        string `json:"Type"`
+	Source      string `json:"Source"`
+	Destination string `json:"Destination"`
+	RW          bool   `json:"RW"`
+}
+
+// runContainer has the fake docker report one container of p's workspace
+// running, started now, with mounts; its init process is the test's, so
+// its live mount table is the test's (see writablePoint).
+func (p *perRequest) runContainer(mounts ...containerMount) {
+	p.t.Helper()
+	c := container{
+		ID: "c1", Name: "/c1", Running: true, Pid: os.Getpid(), StartedAt: time.Now(),
+		Labels: map[string]string{selector.LocalFolderLabel: p.workspace}, Mounts: mounts,
+	}
+	line, err := json.Marshal(c)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(p.dockerDir, "containers.json"), append(line, '\n'), 0o600); err != nil {
+		p.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(p.dockerDir, "ids"), []byte(c.ID+"\n"), 0o600); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+// safeMount mounts a directory outside the workspace writable at the
+// container's root, which every mount table has: a container with it
+// alone cannot write the workspace's configuration.
+func (p *perRequest) safeMount() containerMount {
+	p.t.Helper()
+	other := filepath.Join(p.base, "other")
+	if err := os.MkdirAll(other, 0o700); err != nil {
+		p.t.Fatal(err)
+	}
+	return containerMount{Type: "bind", Source: other, Destination: "/", RW: true}
+}
+
+// writablePoint returns a mount point of the test process's live mount
+// table whose topmost mount is writable, where a mount of the fake docker's
+// container counts as writable (see mountcheck.Mounts.Check); it skips the
+// test when there is none.
+func writablePoint(t *testing.T) string {
+	t.Helper()
+	table, err := watch.CLI{}.MountTable(context.Background(), os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, m := range slices.Backward(table) {
+		if m.ReadOnly {
+			continue
+		}
+		// The topmost mount at a point is the last in the table.
+		if !slices.ContainsFunc(table[i+1:], func(later watch.MountPoint) bool { return later.Path == m.Path }) {
+			return m.Path
+		}
+	}
+	t.Skip("no writable mount point in the mount table of the test process")
+	return ""
+}
+
+// run runs argv with the real client on the socket of p in the container
+// workspace and returns its exit code, its stdout and its stderr.
+func (p *perRequest) run(argv ...string) (code int, stdout, stderr string) {
+	p.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), requestStepTimeout)
+	defer cancel()
+	var out, errOut strings.Builder
+	code = client.Run(ctx, transport.Unix{Path: launch.Socket(p.dir)}, argv, requestContainerWorkspace, strings.NewReader(""), &out, &errOut)
+	return code, out.String(), errOut.String()
+}
+
+// requestRules are the rules of the tests of a request process.
+const requestRules = "rules:\n  - command: sh\n    args: any\n  - command: printenv\n    args: any\n"
+
+// A request process runs a command on the host and answers with its
+// output and exit code; it answers a dry run too.
+func TestRequestProcessRunsACommandAndADryRun(t *testing.T) {
+	p := newPerRequest(t, requestRules)
+	p.runContainer(p.safeMount())
+	p.up()
+
+	if code, stdout, stderr := p.run("sh", "-c", "echo on the host; exit 3"); code != 3 || stdout != "on the host\n" {
+		t.Errorf("run: got %d, %q, %q; want 3, the command's output", code, stdout, stderr)
+	}
+	if code, stdout, stderr := p.run("--dry-run", "sh", "-c", "exit 3"); code != 0 || stderr != "hostrun: dry run: allowed by rule \"sh\"\n" {
+		t.Errorf("dry run: got %d, %q, %q; want 0 and the dry run's report", code, stdout, stderr)
+	}
+}
+
+// Two requests at once are served at once, each by a request process of
+// its own: each command, started by its request process, prints that
+// process's pid, creates its file and waits for the other's, which it
+// sees only while both run.
+func TestRequestProcessesServeConcurrentRequestsInProcessesOfTheirOwn(t *testing.T) {
+	p := newPerRequest(t, requestRules)
+	p.runContainer(p.safeMount())
+	p.up()
+
+	const waitForOther = `echo $PPID; : > "$1"; i=0; until [ -e "$2" ]; do i=$((i+1)); [ $i -gt 1000 ] && exit 9; sleep 0.01; done`
+	type result struct {
+		code           int
+		stdout, stderr string
+	}
+	results := make([]result, 2)
+	var wg sync.WaitGroup
+	for i, files := range [][2]string{{"a", "b"}, {"b", "a"}} {
+		wg.Go(func() {
+			code, stdout, stderr := p.run("sh", "-c", waitForOther, "sh", files[0], files[1])
+			results[i] = result{code, stdout, stderr}
+		})
+	}
+	wg.Wait()
+	for i, r := range results {
+		if r.code != 0 {
+			t.Errorf("request %d: got %d, %q, %q; want 0 once it saw the other's file", i, r.code, r.stdout, r.stderr)
+		}
+	}
+	if results[0].stdout == "" || results[0].stdout == results[1].stdout {
+		t.Errorf("the commands ran in request processes %q and %q, want two", results[0].stdout, results[1].stdout)
+	}
+}
+
+// writableWorkspace mounts the workspace of p writable at point, a
+// writable point of the live mount table (see writablePoint), so that the
+// container can write the workspace's configuration.
+func (p *perRequest) writableWorkspace(point string) containerMount {
+	return containerMount{Type: "bind", Source: p.workspace, Destination: point, RW: true}
+}
+
+// A request process checks the mounts of the armed container before its
+// request, as a daemon does: one that can write the workspace's
+// configuration has a run and a dry run alike refused with 126, telling
+// how a human on the host turns the check off, and nothing runs.
+func TestRequestProcessRefusesAContainerThatCanWriteTheConfiguration(t *testing.T) {
+	point := writablePoint(t)
+	p := newPerRequest(t, requestRules)
+	p.runContainer(p.writableWorkspace(point))
+	p.up()
+
+	for _, argv := range [][]string{{"sh", "-c", ": > ran"}, {"--dry-run", "sh", "-c", ": > ran"}} {
+		code, _, stderr := p.run(argv...)
+		if code != 126 || !strings.Contains(stderr, "mount_check: false in the host settings file") {
+			t.Errorf("%q: got %d, %q; want 126 telling how to turn the mount check off", argv, code, stderr)
+		}
+		if strings.Contains(stderr, p.workspace) {
+			t.Errorf("%q: the refusal %q names the host workspace", argv, stderr)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(p.workspace, "ran")); err == nil {
+		t.Error("the command ran")
+	}
+}
+
+// With mount_check off in the host settings, a request process checks no
+// mounts: the command of a container that can write the workspace's
+// configuration runs.
+func TestRequestProcessWithTheMountCheckOffRunsTheCommand(t *testing.T) {
+	point := writablePoint(t)
+	p := newPerRequest(t, requestRules)
+	hostSettings := filepath.Join(p.base, "config", "hostrunner", "settings.yaml")
+	if err := os.MkdirAll(filepath.Dir(hostSettings), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hostSettings, []byte("mount_check: false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.runContainer(p.writableWorkspace(point))
+	p.up()
+
+	if code, stdout, stderr := p.run("sh", "-c", "echo ran"); code != 0 || stdout != "ran\n" {
+		t.Errorf("got %d, %q, %q; want the command to run", code, stdout, stderr)
+	}
+}
+
+// Values of the variables the environment test sets: each distinct, so
+// that the daemon log can be searched for it.
+const (
+	upOnlyValue      = "up-only-5d1e"
+	bothUpValue      = "both-up-3a7c"
+	bothManagerValue = "both-manager-8b21"
+	managerOnlyValue = "manager-only-0f94"
+	secretValue      = "secret-value-91c2"
+)
+
+// envRules are requestRules and a rule for date whose secret source, a
+// command, writes what it sees of the variables of the environment test to
+// the file $HR_SEEN names, then prints secretValue.
+const envRules = requestRules + `  - command: date
+    args: none
+    secrets:
+      tok:
+        command: [sh, -c, 'printenv HR_UP_ONLY HR_BOTH > "$HR_SEEN"; printenv HR_MANAGER_ONLY >> "$HR_SEEN"; echo ` + secretValue + `']
+    inject:
+      env: { HR_TOKEN: "${tok}" }
+`
+
+// perRequestWithEnv is newPerRequest with envRules, up given HR_UP_ONLY,
+// HR_BOTH and HR_SEEN, the service manager HR_MANAGER_ONLY and HR_BOTH
+// with another value, and a safe container running, once up has run; it
+// returns the file HR_SEEN names too.
+func perRequestWithEnv(t *testing.T) (*perRequest, string) {
+	t.Helper()
+	seen := filepath.Join(t.TempDir(), "seen")
+	p := newPerRequest(t, envRules, "HR_UP_ONLY="+upOnlyValue, "HR_BOTH="+bothUpValue, "HR_SEEN="+seen)
+	p.systemctl.SetManagerEnv("HR_MANAGER_ONLY", managerOnlyValue)
+	p.systemctl.SetManagerEnv("HR_BOTH", bothManagerValue)
+	p.runContainer(p.safeMount())
+	p.up()
+	return p, seen
+}
+
+// A request process runs commands and secret sources with the environment
+// of up, not with its own, the service manager's: a variable only up has
+// is set, one only the manager has is not, and one both have has up's
+// value.
+func TestRequestProcessRunsCommandsAndSecretSourcesWithTheEnvironmentOfUp(t *testing.T) {
+	p, seen := perRequestWithEnv(t)
+
+	for _, tt := range []struct {
+		name   string
+		code   int
+		stdout string
+	}{
+		{"HR_UP_ONLY", 0, upOnlyValue + "\n"},
+		{"HR_MANAGER_ONLY", 1, ""},
+		{"HR_BOTH", 0, bothUpValue + "\n"},
+	} {
+		if code, stdout, stderr := p.run("printenv", tt.name); code != tt.code || stdout != tt.stdout {
+			t.Errorf("printenv %s: got %d, %q, %q; want %d, %q", tt.name, code, stdout, stderr, tt.code, tt.stdout)
+		}
+	}
+	if code, _, stderr := p.run("date"); code != 0 {
+		t.Fatalf("date with the secret: got %d, %q; want 0", code, stderr)
+	}
+	data, err := os.ReadFile(seen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := upOnlyValue + "\n" + bothUpValue + "\n"; string(data) != want {
+		t.Errorf("the secret source saw %q, want %q", data, want)
+	}
+}
+
+// A request process serves only rules allowed for its runtime directory:
+// once the rules file is edited after up, a run and a dry run alike are
+// refused with 126 and what up says of rules not allowed, and the request
+// is recorded for hostrunner allow to allow.
+func TestRequestProcessRefusesRulesNotAllowedAndRecordsTheRequest(t *testing.T) {
+	p := newPerRequest(t, requestRules)
+	p.runContainer(p.safeMount())
+	p.up()
+	p.writeRules(requestRules + "  - command: date\n    args: none\n")
+	policy, err := rules.Load(p.rulesFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "hostrun: the rules file (digest " + policy.Digest() + ") and the daemon settings are not allowed for this workspace: a human on the host runs hostrunner allow to allow them\n"
+
+	for _, argv := range [][]string{{"sh", "-c", "echo ran"}, {"--dry-run", "sh", "-c", "echo ran"}} {
+		code, stdout, stderr := p.run(argv...)
+		if code != 126 || stdout != "" || stderr != want {
+			t.Errorf("%q: got %d, %q, %q; want 126, %q", argv, code, stdout, stderr, want)
+		}
+		for _, hostPath := range []string{p.workspace, p.rulesFile} {
+			if strings.Contains(stderr, hostPath) {
+				t.Errorf("%q: the message to the client holds the host path %q: %q", argv, hostPath, stderr)
+			}
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(p.dir, launch.LogName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if full := (&launch.NotAllowedError{Workspace: p.workspace, RulesFile: p.rulesFile, Digest: policy.Digest()}).Error(); !strings.Contains(string(data), strconv.Quote(full)) && !strings.Contains(string(data), full) {
+		t.Errorf("the daemon log lacks the full error %q:\n%s", full, data)
+	}
+	pending, err := allow.Store{Dir: filepath.Join(p.base, "data", "hostrunner", "allow")}.PendingAll(p.workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].Digest != policy.Digest() {
+		t.Errorf("pending requests %+v, want one for the digest %s of the edited rules", pending, policy.Digest())
+	}
+}
+
+// Request processes log to the daemon log in the runtime directory, as a
+// daemon does: one text record per line, each marked with the pid of its
+// request process, holding neither a secret's value nor the values of the
+// environment of up.
+func TestRequestProcessesLogToTheDaemonLogWithoutSecretsOrTheEnvironment(t *testing.T) {
+	p, _ := perRequestWithEnv(t)
+	for _, argv := range [][]string{{"printenv", "HR_UP_ONLY"}, {"date"}, {"--dry-run", "date"}} {
+		if code, _, stderr := p.run(argv...); code != 0 {
+			t.Fatalf("%q: got %d, %q; want 0", argv, code, stderr)
+		}
+	}
+
+	data, err := os.ReadFile(filepath.Join(p.dir, launch.LogName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pids := map[string]bool{}
+	for line := range strings.Lines(string(data)) {
+		if !strings.HasPrefix(line, "time=") || !strings.Contains(line, " level=") || !strings.Contains(line, " msg=") {
+			t.Errorf("the log line %q is not a text record", line)
+		}
+		_, pid, ok := strings.Cut(line, " request_pid=")
+		if !ok {
+			t.Errorf("the log line %q does not name its request process", line)
+			continue
+		}
+		pids[strings.Fields(pid)[0]] = true
+	}
+	if len(pids) != 3 {
+		t.Errorf("the log names the request processes %v, want 3, one per request:\n%s", slices.Collect(maps.Keys(pids)), data)
+	}
+	for _, value := range []string{secretValue, upOnlyValue, bothUpValue} {
+		if strings.Contains(string(data), value) {
+			t.Errorf("the log holds %q:\n%s", value, data)
+		}
+	}
+}
+
+// hostrunner request run by hand, without a connection socket activation
+// handed it, fails, saying why, and serves nothing.
+func TestRequestWithoutSocketActivationFails(t *testing.T) {
+	p := newPerRequest(t, requestRules)
+	_, stderr, ok := p.hostrunner("request", "--runtime-dir", p.dir)
+	if ok || !strings.Contains(stderr, "LISTEN_PID is not set") || !strings.Contains(stderr, "socket activation") {
+		t.Errorf("got ok %v, %q; want a failure saying socket activation handed it no connection", ok, stderr)
+	}
+}

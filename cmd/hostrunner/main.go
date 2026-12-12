@@ -29,7 +29,12 @@
 // when its first is not added within --ready-timeout, what remains of up's
 // ready_timeout as up starts it (see internal/shared). With process: own it
 // starts a detached `serve --watch` there instead, which exits by itself
-// once its armed container stops. With --restart it replaces a daemon
+// once its armed container stops. With process: per-request it starts no
+// daemon: the user service manager holds the socket, and the template
+// service it runs for each connection runs the hidden `hostrunner request
+// --runtime-dir <runtime-dir>`, which serves that one connection as a
+// daemon would (see runRequest); only that service runs it, so usage does
+// not name it. With --restart it replaces a daemon
 // already serving it. `stop` stops a daemon from the host, the one serving
 // the current directory by default, asking what becomes of the commands it
 // runs unless --kill or --wait says; `restart` then starts a new one for it
@@ -187,7 +192,8 @@ func exitCode(err error) int {
 // run dispatches the subcommand in args; stdout receives `version`'s,
 // `update`'s, `instructions`', `allow`'s and `deny`'s output and the
 // approval session, which reads the human's answers from stdin; stderr
-// flag help, the daemon's log or the shared process's, the Rules test's
+// flag help, the daemon's log or the shared process's, a request
+// process's errors, the Rules test's
 // verdict, the warning of `allow` and the questions of `instructions
 // --append`, answered on stdin.
 // The caller prints a returned error; see exitCode for the exit code.
@@ -250,6 +256,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return shared.Serve(ctx, l, func(args, env []string) (shared.Daemon, error) {
 			return sharedDaemon(args, env, version)
 		}, firstAdd, slog.New(slog.NewTextHandler(stderr, nil)))
+	case "request":
+		return runRequest(ctx, args[1:], stderr, version)
 	case "test":
 		cfg, err := parseTest(args[1:], os.Getenv, stderr)
 		if err != nil {
@@ -561,7 +569,7 @@ type serveConfig struct {
 	version           string              // the build version the daemon reports (see buildVersion)
 	allows            allow.Store         // where a hand edit of the rules file is checked as allowed
 	environment       *daemon.Environment // what its commands and secret sources run with; never nil: the process's as parseServe sets it (see daemon.WithEnvironment)
-	runsIn            settings.Process    // the process it runs in: ProcessOwn, or ProcessShared once newSharedDaemon made it; its hello reports it, not the process setting (which the arm compares)
+	runsIn            settings.Process    // the process it runs in: ProcessOwn, ProcessShared once newSharedDaemon made it, or ProcessPerRequest once prepareRequest made it; its hello reports it, not the process setting (which the arm compares)
 	settings.Settings                     // the daemon's settings
 }
 
@@ -986,18 +994,10 @@ func serve(ctx context.Context, cfg serveConfig, log *slog.Logger, runtimes []wa
 		}
 		return p, p.Digest(), nil
 	}
-	opts := []daemon.Option{
+	opts := append(serverOptions(cfg),
 		daemon.WithArmHandler(armHandler(cfg.RulesFile, cfg.Reread, cfg.Settings.ArmSettings(), watcher, log)),
 		daemon.WithApprovals(al, cfg.RulesFile),
-		daemon.WithReread(policy.Digest(), reread),
-		daemon.WithAskTimeout(cfg.AskTimeout),
-		daemon.WithRequestTimeout(cfg.RequestTimeout),
-		daemon.WithBuildVersion(cfg.version),
-		daemon.WithSettings(cfg.Settings.AllowedSettings()),
-		daemon.WithProcess(cfg.runsIn),
-		daemon.WithEnvironment(cfg.environment),
-	}
-	opts = append(opts, allowOptions(cfg)...)
+		daemon.WithReread(policy.Digest(), reread))
 	if cfg.Reread {
 		opts = append(opts, daemon.WithRereadEvery(cfg.PollInterval))
 	}
@@ -1016,6 +1016,26 @@ func serve(ctx context.Context, cfg serveConfig, log *slog.Logger, runtimes []wa
 		})
 	}
 	return srv.Serve(ctx, l)
+}
+
+// serverOptions returns the options of the Server of cfg that a daemon
+// (see serve) and a request process (see serveRequest) share, so that both
+// serve a request alike: the timeouts, the build version, the settings
+// and the process reported, the environment commands run with and the
+// allow (see allowOptions). What only a daemon has, its arm handler, its
+// approval socket, the rereading of its rules file and its watch, serve
+// adds; the mount check each adds as it finds the armed containers (see
+// wireMountCheck and wireRequestMountCheck).
+func serverOptions(cfg serveConfig) []daemon.Option {
+	opts := []daemon.Option{
+		daemon.WithAskTimeout(cfg.AskTimeout),
+		daemon.WithRequestTimeout(cfg.RequestTimeout),
+		daemon.WithBuildVersion(cfg.version),
+		daemon.WithSettings(cfg.Settings.AllowedSettings()),
+		daemon.WithProcess(cfg.runsIn),
+		daemon.WithEnvironment(cfg.environment),
+	}
+	return append(opts, allowOptions(cfg)...)
 }
 
 // watcherConfig returns the configuration of the watcher of a `serve
@@ -1041,37 +1061,56 @@ func watcherConfig(cfg serveConfig) (watch.Config, error) {
 }
 
 // wireMountCheck sets up the mount check of a `serve --watch` of cfg, the
-// one place that looks at cfg.MountCheck: with it on, it sets in wc the
-// callbacks that bring the Server each arm and the check of each attach,
-// and returns the option that has the Server refuse commands by the
-// check's results and check the live mount tables of the watcher before
-// every request: it reads the tables once (mountcheck.Read) and judges
-// what it read for the protected paths first, the protected-path stage of
-// daemon.MountCheck, then for the mount requirements of one rule that
-// starts the request, relative to the host workspace root, its
-// requirements stage; with it off, it leaves wc as it is and returns none,
-// so nothing is checked, mount requirements included. The caller calls
-// bind once with the Server made with the options and the watcher made
-// with wc, before the watcher runs and the Server serves.
+// one place of a daemon that looks at cfg.MountCheck: with it on, it sets
+// in wc the callbacks that bring the Server each arm and the check of each
+// attach (see attachCheck), and returns the option that has the Server
+// refuse commands by the check's results and check the live mount tables
+// of the watcher before every request (see mountCheckOption); with it off,
+// it leaves wc as it is and returns none, so nothing is checked, mount
+// requirements included. The caller calls bind once with the Server made
+// with the options and the watcher made with wc, before the watcher runs
+// and the Server serves.
 func wireMountCheck(cfg serveConfig, wc *watch.Config) (opts []daemon.Option, bind func(*daemon.Server, *watch.Watcher)) {
 	if !cfg.MountCheck {
 		return nil, func(*daemon.Server, *watch.Watcher) {}
 	}
 	b := new(watchBinding)
 	wc.Attached = func(armedAt time.Time, armed []watch.Container) {
-		b.srv.MountChecked(armedAt, mountcheck.Read(armed).Check(protectedPaths(cfg)))
+		b.srv.MountChecked(armedAt, attachCheck(cfg, armed))
 	}
 	// Before `up` gets its reply, so before its container starts.
 	wc.Armed = func(armedAt time.Time) { b.srv.MountRearmed(armedAt) }
-	liveCheck := func(ctx context.Context) (daemon.MountRequirementsCheck, error) {
-		live, err := b.watcher.Live(ctx)
-		if errors.Is(err, watch.ErrNotAttached) {
+	live := func(ctx context.Context) ([]watch.Container, error) { return b.watcher.Live(ctx) }
+	return []daemon.Option{mountCheckOption(cfg, live, watch.ErrNotAttached)}, b.bind
+}
+
+// attachCheck is the mount check of armed, the armed containers an arm of
+// cfg's daemon or request process attached to, that the Server is told
+// (daemon.Server.MountChecked): whether they can write the protected paths
+// of cfg (see protectedPaths).
+func attachCheck(cfg serveConfig, armed []watch.Container) error {
+	return mountcheck.Read(armed).Check(protectedPaths(cfg))
+}
+
+// mountCheckOption is the option that has the Server of cfg check the
+// mounts (daemon.WithMountCheck), live being the per-request lookup of the
+// armed containers with their live mount tables: it reads them once
+// (mountcheck.Read) and judges what it read for the protected paths first,
+// the protected-path stage of daemon.MountCheck, then for the mount
+// requirements of one rule that starts the request, relative to the host
+// workspace root, its requirements stage. live failing with notAttached,
+// which says no armed container is known yet, leaves the check pending
+// (daemon.ErrMountCheckPending), as before the first attach.
+func mountCheckOption(cfg serveConfig, live func(context.Context) ([]watch.Container, error), notAttached error) daemon.Option {
+	check := func(ctx context.Context) (daemon.MountRequirementsCheck, error) {
+		armed, err := live(ctx)
+		if errors.Is(err, notAttached) {
 			return nil, daemon.ErrMountCheckPending
 		}
 		if err != nil {
 			return nil, err
 		}
-		mounts := mountcheck.Read(live)
+		mounts := mountcheck.Read(armed)
 		if err := mounts.Check(protectedPaths(cfg)); err != nil {
 			return nil, err
 		}
@@ -1079,7 +1118,7 @@ func wireMountCheck(cfg serveConfig, wc *watch.Config) (opts []daemon.Option, bi
 			return mounts.CheckRequirements(cfg.workspace, reqs)
 		}, nil
 	}
-	return []daemon.Option{daemon.WithMountCheck(settings.MountCheckOffHint(), liveCheck)}, b.bind
+	return daemon.WithMountCheck(settings.MountCheckOffHint(), check)
 }
 
 // wireWatch ties the Server of a `serve --watch` of cfg to its watcher:

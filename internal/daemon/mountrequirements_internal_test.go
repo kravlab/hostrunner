@@ -70,14 +70,14 @@ func (r *requirementsSeen) calls() (checks int, seen [][]rules.MountRequirement)
 	return r.checks, append([][]rules.MountRequirement(nil), r.seen...)
 }
 
-// served has s handle a connection of its own whose client sends a frame
+// served has s serve a connection of its own whose client sends a frame
 // of type ft carrying v, and returns the frames the client gets until the
 // connection closes.
 func served(t *testing.T, s *Server, ft protocol.FrameType, v any) <-chan []protocol.Frame {
 	t.Helper()
 	daemonEnd, client := net.Pipe()
 	t.Cleanup(func() { client.Close() })
-	go s.handle(context.Background(), daemonEnd)
+	go s.ServeConn(context.Background(), daemonEnd)
 	if err := protocol.WriteJSON(client, ft, v); err != nil {
 		t.Fatal(err)
 	}

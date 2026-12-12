@@ -71,9 +71,9 @@ type Settings struct {
 	// for what remains of it then. Up's own, not passed to the daemon.
 	ReadyTimeout time.Duration
 	// Process (process) is whether up starts the daemon in a process of its
-	// own (ProcessOwn) or adds it to the shared process of its build
-	// (ProcessShared, the default); the daemon takes it too, to compare it
-	// with the one the arm carries.
+	// own (ProcessOwn), adds it to the shared process of its build
+	// (ProcessShared, the default) or keeps no daemon (ProcessPerRequest);
+	// the daemon takes it too, to compare it with the one the arm carries.
 	Process Process
 	// RuntimeRoot (runtime_root) is where stop, restart and approve look
 	// for daemons' runtime directories; empty when no source gives one
@@ -104,15 +104,18 @@ type Settings struct {
 	DevcontainerID string
 }
 
-// Process is the value of the setting process: where up runs the daemon.
+// Process is the value of the setting process: where up runs the daemon,
+// or that no daemon is kept and each request gets a process of its own.
 type Process string
 
 // The values of the setting process: ProcessOwn starts a daemon in a
 // process of its own, ProcessShared adds it to the shared process of its
-// build.
+// build, ProcessPerRequest keeps no daemon: each request runs in a process
+// of its own.
 const (
-	ProcessOwn    Process = "own"
-	ProcessShared Process = "shared"
+	ProcessOwn        Process = "own"
+	ProcessShared     Process = "shared"
+	ProcessPerRequest Process = "per-request"
 )
 
 // Resolved is what resolving settings found: the Settings and, besides
@@ -461,8 +464,8 @@ var keys = []key{
 	},
 	{
 		name: processKey, kind: kindChoice, scope: scopeDaemon, outsideAllow: true,
-		values: []string{string(ProcessOwn), string(ProcessShared)},
-		usage:  "whether the daemon runs in a process of its own or in the shared process of its build",
+		values: []string{string(ProcessOwn), string(ProcessShared), string(ProcessPerRequest)},
+		usage:  "whether the daemon runs in a process of its own or in the shared process of its build, or no daemon is kept and each request runs in a process of its own",
 		field:  func(s *Settings) any { return &s.Process },
 	},
 	{
@@ -576,7 +579,7 @@ func mustLookup(name string) key {
 func Usage() string { return usageOf(keysOf(scopeDaemon)) }
 
 // UpUsage is Usage for the flags RegisterUp adds, as up's usage line
-// shows them: those of Usage, including [--process <own|shared>], and
+// shows them: those of Usage, including [--process <own|shared|per-request>], and
 // [--ready-timeout <duration>].
 func UpUsage() string { return usageOf(keysOf(scopeDaemon, scopeUp)) }
 
@@ -620,7 +623,7 @@ const (
 )
 
 // usageOf is k's flag as a usage line shows it: [--grace <duration>]; a
-// choice lists its values: [--process <own|shared>]; a key's own arg
+// choice lists its values: [--process <own|shared|per-request>]; a key's own arg
 // replaces its kind, and a list's flag repeats: [--id-label
 // <name=value>]....
 func (k key) usageOf() string {
@@ -655,7 +658,7 @@ var errNegative = errors.New("must not be negative")
 // parse reads raw, the text a variable or a file gives, as a value of
 // k's kind that k's own check (valid) accepts; the error describes the
 // problem without naming the source. A kindChoice value must be one of
-// k's values: `invalid value "x" (want own or shared)`.
+// k's values: `invalid value "x" (want own or shared or per-request)`.
 func (k key) parse(raw string) (any, error) {
 	v, err := k.kind.parse(raw, k.values)
 	if err != nil {

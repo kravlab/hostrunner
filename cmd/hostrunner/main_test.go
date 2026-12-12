@@ -21,6 +21,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/kravlab/hostrunner/internal/activation/activationtest"
 	"github.com/kravlab/hostrunner/internal/allow"
 	"github.com/kravlab/hostrunner/internal/allow/allowtest"
 	"github.com/kravlab/hostrunner/internal/client"
@@ -39,6 +40,17 @@ import (
 	"github.com/kravlab/hostrunner/internal/watch"
 	"github.com/kravlab/hostrunner/internal/watch/watchtest"
 )
+
+// TestMain runs the fake systemctl, or its activator, when the test binary
+// was started as one (see activationtest.Main), and otherwise the tests,
+// removing the binaries the tests of a request process built (see
+// binaries) once they have run.
+func TestMain(m *testing.M) {
+	activationtest.Main()
+	code := m.Run()
+	removeBinaries()
+	os.Exit(code)
+}
 
 func TestBuildVersionReportsTheModuleVersion(t *testing.T) {
 	tests := []struct {

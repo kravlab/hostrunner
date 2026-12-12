@@ -197,7 +197,7 @@ type armedRead struct {
 // process is gone and those that do not run for which mode.stale returns
 // true. It passes mode.noProcessID on to refresh, and reports whether it
 // inspected any container again.
-func (w *Watcher) readArmed(ctx context.Context, armed []tracked, mode armedRead) (refreshed bool) {
+func (w *inspector) readArmed(ctx context.Context, armed []tracked, mode armedRead) (refreshed bool) {
 	var again []int
 	for i := range armed {
 		t := &armed[i]
@@ -220,7 +220,7 @@ func (w *Watcher) readArmed(ctx context.Context, armed []tracked, mode armedRead
 
 // readTable sets t's Live to its live mount table (see mountTable) and
 // reports whether its process is gone, so that t must be inspected again.
-func (w *Watcher) readTable(ctx context.Context, t *tracked) (gone bool) {
+func (w *inspector) readTable(ctx context.Context, t *tracked) (gone bool) {
 	t.Live = w.mountTable(ctx, *t)
 	if !errors.Is(t.Live.Err, ErrProcessGone) {
 		return false

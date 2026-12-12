@@ -373,7 +373,7 @@ func (f *Flags) setChecked(l layer, name, flagName string) error {
 
 // setChoice sets the choice key named name in l to the value of its flag,
 // flagName; a value that is none of the key's values (`--process: invalid
-// value "x" (want own or shared)`) is a *FlagError.
+// value "x" (want own or shared or per-request)`) is a *FlagError.
 func (f *Flags) setChoice(l layer, name, flagName string) error {
 	v, err := mustLookup(name).parse(*f.choices[name])
 	if err != nil {

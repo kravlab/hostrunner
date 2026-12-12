@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kravlab/hostrunner/internal/activation/activationtest"
 	"github.com/kravlab/hostrunner/internal/allow"
 	"github.com/kravlab/hostrunner/internal/allow/allowtest"
 	"github.com/kravlab/hostrunner/internal/client"
@@ -50,6 +51,7 @@ const runUpEnv = "HOSTRUNNER_LAUNCH_RUN_UP"
 const addSharedEnv = "HOSTRUNNER_LAUNCH_ADD_SHARED"
 
 func TestMain(m *testing.M) {
+	activationtest.Main()
 	switch {
 	case os.Getenv(addSharedEnv) != "":
 		if err := shared.Add(context.Background(), os.Getenv(addSharedEnv), protocol.AddDaemon{}); err != nil {

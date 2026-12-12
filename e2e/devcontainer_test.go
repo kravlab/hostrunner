@@ -15,7 +15,10 @@
 // and an agent one that runs `hostrunner up`: without a container selector
 // the agent's daemon refuses every command naming the everyday container,
 // with `--config-file` or `--devcontainer-id` it follows its own container
-// alone and runs them.
+// alone and runs them. A last scenario runs the daemonless mode
+// (process: per-request) through the real user systemd, where it is
+// available: no daemon runs, and each hostrun command is served by a request
+// process that the activation socket starts.
 package e2e
 
 import (
@@ -36,6 +39,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kravlab/hostrunner/internal/activation"
 	"github.com/kravlab/hostrunner/internal/transport"
 )
 
@@ -47,6 +51,8 @@ const (
 	// slowBuild makes an image build outlast the daemon's 15 s grace period,
 	// as real rebuilds often do.
 	slowBuild = "FROM docker.io/library/alpine:3\nRUN sleep 20\n"
+	// systemdProbeTimeout bounds the probe of the user service manager.
+	systemdProbeTimeout = 10 * time.Second
 )
 
 // env is the environment the devcontainer CLI (and so initializeCommand)
@@ -673,6 +679,62 @@ func TestDevcontainerTwoConfigs(t *testing.T) {
 	}
 }
 
+// TestDevcontainerPerRequest brings up the example with process: per-request
+// (HOSTRUNNER_PROCESS=per-request) through the real user systemd, which it
+// needs: the test skips where `systemctl --user` is unavailable. No daemon
+// runs; hostrun reaches the host through the activation socket, whose units
+// the test removes itself, as hostrunner has no command for that yet.
+func TestDevcontainerPerRequest(t *testing.T) {
+	requireUserSystemd(t)
+	eachRuntime(t, func(t *testing.T) string { return newWorkspaceWith(t, false, nil) }, func(t *testing.T, e env) {
+		e.extra = []string{"HOSTRUNNER_PROCESS=per-request"}
+		testPerRequest(t, e)
+	})
+}
+
+// requireUserSystemd skips the test unless the user service manager answers:
+// XDG_RUNTIME_DIR is set, which holds its unit directory, and `systemctl
+// --user show-environment` succeeds within systemdProbeTimeout. The reason
+// names what is missing.
+func requireUserSystemd(t *testing.T) {
+	t.Helper()
+	if os.Getenv("XDG_RUNTIME_DIR") == "" {
+		t.Skip("XDG_RUNTIME_DIR is not set, so there is no user service manager unit directory")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), systemdProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "systemctl", "--user", "show-environment")
+	cmd.WaitDelay = time.Second
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Skipf("`systemctl --user show-environment` failed, so the user service manager is unavailable: %v: %s", err, lastLines(string(out), 3))
+	}
+}
+
+// removeActivation undoes what a per-request `hostrunner up` left for the
+// runtime directory runtimeDir: it stops the socket unit, removes the unit
+// files from unitDir and the environment and arm record files beside the
+// runtime directory, and reloads the user service manager. Each failure is
+// reported, and the steps after it still run.
+func removeActivation(t *testing.T, unitDir, runtimeDir string) {
+	t.Helper()
+	if _, err := run(t, os.Environ(), "systemctl", "--user", "stop", activation.SocketUnit(runtimeDir)); err != nil {
+		t.Errorf("stop the socket unit: %v", err)
+	}
+	for _, file := range []string{
+		filepath.Join(unitDir, activation.SocketUnit(runtimeDir)),
+		filepath.Join(unitDir, activation.ServiceUnit(runtimeDir)),
+		activation.EnvFile(runtimeDir),
+		activation.RecordFile(runtimeDir),
+	} {
+		if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
+			t.Errorf("remove %s: %v", file, err)
+		}
+	}
+	if _, err := run(t, os.Environ(), "systemctl", "--user", "daemon-reload"); err != nil {
+		t.Errorf("reload the user service manager: %v", err)
+	}
+}
+
 // cleanUp removes everything a run left behind for the workspace, whether
 // or not `devcontainer up` succeeded: its containers (found by label), its
 // daemons (one armed by the last up would otherwise wait up to 30 min for a
@@ -1153,6 +1215,51 @@ func testTwoConfigs(t *testing.T, e env, refused bool) {
 		}
 	}
 	e.expectRunning(t, everydayContainer)
+}
+
+// testPerRequest brings the container up with e.extra holding
+// HOSTRUNNER_PROCESS=per-request and checks what the mode promises: hostrun
+// runs host commands, returning their output and exit code, with no daemon,
+// and `up` left the socket unit, active, and its template service in the
+// user unit directory.
+func testPerRequest(t *testing.T, e env) {
+	t.Cleanup(func() { e.cleanUp(t) })
+	e.allowAfterRefusedUp(t)
+	container := e.up(t)
+	runtimeDir := e.runtimeDirOf(t, container)
+	unitDir, err := activation.UnitDir(os.Getenv("XDG_RUNTIME_DIR"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Registered once the runtime directory, which names the units, is
+	// known, and after cleanUp's, so it runs before the container is removed.
+	t.Cleanup(func() { removeActivation(t, unitDir, runtimeDir) })
+
+	t.Run("hostrun runs in the host workspace", func(t *testing.T) {
+		e.expectHostrunWorks(t)
+	})
+
+	t.Run("hostrun returns the output and exit code of a host command", func(t *testing.T) {
+		got, err := e.exec(t, "hostrun", "sh", "-c", "echo from-host; exit 3")
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 3 {
+			t.Fatalf("hostrun sh -c = %v, want exit 3", err)
+		}
+		if got != "from-host\n" {
+			t.Fatalf("hostrun sh -c output = %q, want %q", got, "from-host\n")
+		}
+	})
+
+	t.Run("up leaves the socket unit and the template service", func(t *testing.T) {
+		for _, unit := range []string{activation.SocketUnit(runtimeDir), activation.ServiceUnit(runtimeDir)} {
+			if _, err := os.Stat(filepath.Join(unitDir, unit)); err != nil {
+				t.Errorf("unit file: %v", err)
+			}
+		}
+		if out, err := run(t, os.Environ(), "systemctl", "--user", "is-active", activation.SocketUnit(runtimeDir)); err != nil || strings.TrimSpace(out) != "active" {
+			t.Errorf("socket unit state = %q, %v, want active", strings.TrimSpace(out), err)
+		}
+	})
 }
 
 // stopAndExpectDaemonExit stops the container and waits for the daemon

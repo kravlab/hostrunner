@@ -1,0 +1,120 @@
+package launch
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	"github.com/kravlab/hostrunner/internal/activation"
+	"github.com/kravlab/hostrunner/internal/hostterm"
+)
+
+// systemctlWaitDelay bounds how long a systemctl killed at the deadline
+// may keep its output open (see exec.Cmd.WaitDelay).
+const systemctlWaitDelay = 200 * time.Millisecond
+
+// socketPollInterval is how often upPerRequest looks for the activation
+// socket.
+const socketPollInterval = 20 * time.Millisecond
+
+// upPerRequest is UpLocked with process: per-request (ADR 0014): no daemon
+// is started or armed. A daemon answering on the approval socket of cfg.Dir
+// fails it, telling to stop that daemon first. Otherwise it installs the
+// client, writes the environment file (cfg.Environ, see Config) and the arm
+// record (see activation.Record) beside cfg.Dir, and the socket unit and
+// its template service into the unit directory of the user service manager
+// (see activation.InstallUnits); then it reloads the manager, starts the
+// socket unit and waits until the socket exists, all within one deadline,
+// cfg.ReadyTimeout from when it reloads. It makes no connection to the
+// socket, which would start a request process. Each step that fails fails
+// it, named in the error; it never falls back to a daemon.
+func (p *Prepared) upPerRequest(ctx context.Context) error {
+	cfg, socket := p.cfg, p.socket
+	if listening(ctx, ApprovalSocket(cfg.Dir)) {
+		dir := hostterm.Display(cfg.Dir)
+		return fmt.Errorf("a daemon serves the runtime directory %s: stop it first (hostrunner stop --dir %s), then run up with process: per-request again", dir, dir)
+	}
+	if err := installClient(cfg.Client, cfg.Dir); err != nil {
+		return err
+	}
+	env := cfg.Environ
+	if env == nil {
+		env = os.Environ()
+	}
+	if err := activation.WriteEnv(activation.EnvFile(cfg.Dir), env); err != nil {
+		return fmt.Errorf("write the environment file: %w", err)
+	}
+	record := activation.Record{
+		ArmedAt:     time.Now(),
+		RulesDigest: p.digest,
+		Settings:    cfg.Settings.ArmSettings(),
+		ServeArgs:   serveArgs(cfg, socket)[1:], // without the subcommand
+	}
+	if err := activation.WriteRecord(activation.RecordFile(cfg.Dir), record); err != nil {
+		return fmt.Errorf("write the arm record: %w", err)
+	}
+	unitDir, err := activation.UnitDir(os.Getenv("XDG_RUNTIME_DIR"))
+	if err != nil {
+		return fmt.Errorf("write the units: %w", err)
+	}
+	if err := activation.InstallUnits(unitDir, cfg.Dir, socket, cfg.Daemon); err != nil {
+		return fmt.Errorf("write the units into %s: %w", hostterm.Display(unitDir), err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, cfg.ReadyTimeout)
+	defer cancel()
+	if err := systemctl(ctx, cfg.ReadyTimeout, "daemon-reload"); err != nil {
+		return fmt.Errorf("reload the user service manager: %w", err)
+	}
+	if err := systemctl(ctx, cfg.ReadyTimeout, "start", activation.SocketUnit(cfg.Dir)); err != nil {
+		return fmt.Errorf("start the activation socket: %w", err)
+	}
+	return waitSocket(ctx, socket, cfg.ReadyTimeout)
+}
+
+// systemctl runs `systemctl --user args…` until ctx ends, killing it then.
+// When it fails, the error names the command line and quotes its stderr,
+// trimmed; when ctx's deadline ended it, the ready timeout, timeout.
+func systemctl(ctx context.Context, timeout time.Duration, args ...string) error {
+	argv := append([]string{"--user"}, args...)
+	cmd := exec.CommandContext(ctx, "systemctl", argv...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	cmd.WaitDelay = systemctlWaitDelay
+	err := cmd.Run()
+	if err == nil {
+		return nil
+	}
+	name := hostterm.Display("systemctl " + strings.Join(argv, " "))
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("%s did not finish within the ready timeout %v", name, timeout)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return fmt.Errorf("%s: %v: %s", name, err, hostterm.Display(strings.TrimSpace(stderr.String())))
+}
+
+// waitSocket waits until socket exists and is a socket, until ctx ends: a
+// deadline that ends it is an error naming the ready timeout, timeout.
+func waitSocket(ctx context.Context, socket string, timeout time.Duration) error {
+	ticker := time.NewTicker(socketPollInterval)
+	defer ticker.Stop()
+	for {
+		if info, err := os.Lstat(socket); err == nil && info.Mode().Type() == os.ModeSocket {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return fmt.Errorf("the activation socket %s did not appear within the ready timeout %v", hostterm.Display(socket), timeout)
+			}
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}

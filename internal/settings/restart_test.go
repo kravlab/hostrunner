@@ -27,7 +27,7 @@ func TestRegisterRestartAddsTheFlagsOfStopAndTheDaemonsPaths(t *testing.T) {
 	if want := []string{"config", "config-file", "devcontainer-id", "id-label", "mount-check", "no-mount-check", "process", "rules-file", "runtime-root", "settings", "stop-timeout", "workspace-settings"}; !slices.Equal(got, want) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
-	if got, want := settings.RestartUsage(), "[--settings <path>] [--workspace-settings <path>] [--rules-file <path>] [--mount-check | --no-mount-check] [--process <own|shared>] [--id-label <name=value>]... [--config-file <path>] [--devcontainer-id <id>] [--runtime-root <path>] [--stop-timeout <duration>]"; got != want {
+	if got, want := settings.RestartUsage(), "[--settings <path>] [--workspace-settings <path>] [--rules-file <path>] [--mount-check | --no-mount-check] [--process <own|shared|per-request>] [--id-label <name=value>]... [--config-file <path>] [--devcontainer-id <id>] [--runtime-root <path>] [--stop-timeout <duration>]"; got != want {
 		t.Fatalf("RestartUsage: got %q, want %q", got, want)
 	}
 }

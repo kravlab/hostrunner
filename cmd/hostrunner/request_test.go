@@ -1,0 +1,249 @@
+package main
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/kravlab/hostrunner/internal/activation"
+	"github.com/kravlab/hostrunner/internal/allow"
+	"github.com/kravlab/hostrunner/internal/protocol"
+	"github.com/kravlab/hostrunner/internal/rules"
+	"github.com/kravlab/hostrunner/internal/settings"
+	"github.com/kravlab/hostrunner/internal/watch"
+)
+
+// A request process serves only the one connection socket activation
+// handed it, for it: LISTEN_PID must be its own pid and LISTEN_FDS 1, or
+// it serves nothing and says why.
+func TestCheckActivationNeedsOneDescriptorForThisProcess(t *testing.T) {
+	const pid = 4242
+	tests := []struct {
+		name string
+		env  map[string]string
+		want string // a part of the error; "" for none
+	}{
+		{"passed", map[string]string{"LISTEN_PID": "4242", "LISTEN_FDS": "1"}, ""},
+		{"no LISTEN_PID", map[string]string{"LISTEN_FDS": "1"}, "LISTEN_PID is not set"},
+		{"another process's", map[string]string{"LISTEN_PID": "4243", "LISTEN_FDS": "1"}, `LISTEN_PID is "4243", not this process (4242)`},
+		{"no number", map[string]string{"LISTEN_PID": "x", "LISTEN_FDS": "1"}, `LISTEN_PID is "x", not this process (4242)`},
+		{"no LISTEN_FDS", map[string]string{"LISTEN_PID": "4242"}, "LISTEN_FDS is not set"},
+		{"two descriptors", map[string]string{"LISTEN_PID": "4242", "LISTEN_FDS": "2"}, `LISTEN_FDS is "2", want 1`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := checkActivation(envOf(tt.env), pid)
+			if tt.want == "" {
+				if err != nil {
+					t.Fatalf("got %v, want none", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("got %v, want an error containing %q", err, tt.want)
+			}
+			if !strings.Contains(err.Error(), "socket activation") {
+				t.Errorf("the error %q does not say a request process is started by socket activation", err)
+			}
+		})
+	}
+}
+
+// activatedConn makes the descriptor socket activation handed the process
+// its connection, closing the descriptor itself, and unsets the variables
+// of the activation, so that no command the request runs inherits them.
+func TestActivatedConnTakesTheDescriptorAndTheVariables(t *testing.T) {
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := os.NewFile(uintptr(fds[1]), "peer")
+	defer peer.Close()
+	for _, name := range []string{"LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"} {
+		t.Setenv(name, "set")
+	}
+
+	conn, err := activatedConn(uintptr(fds[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := peer.WriteString("ping"); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 4)
+	if _, err := io.ReadFull(conn, got); err != nil || string(got) != "ping" {
+		t.Errorf("read %q, %v from the connection; want what the peer wrote", got, err)
+	}
+	if _, err := syscall.Getpeername(fds[0]); err != syscall.EBADF {
+		t.Errorf("the handed descriptor is still open: %v", err)
+	}
+	for _, name := range []string{"LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"} {
+		if v, ok := os.LookupEnv(name); ok {
+			t.Errorf("%s is still set to %q", name, v)
+		}
+	}
+}
+
+// prepareRequest prepares the request process of a runtime directory as
+// serve would be prepared with the arguments of its arm record, but with
+// the environment of up, which the environment file holds, in place of the
+// process's: the settings and the allow store are resolved in it, the
+// commands run with it, and the container runtimes are found in its PATH.
+func TestPrepareRequestServesTheArmRecordWithTheEnvironmentOfUp(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "rt")
+	upBin := filepath.Join(base, "upbin")
+	if err := os.Mkdir(upBin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upBin, "docker"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_DATA_HOME", "/process-data")
+	t.Setenv("HR_MARKER", "the process's")
+	upEnv := []string{"PATH=" + upBin, "XDG_DATA_HOME=/up-data", "HR_MARKER=up's"}
+	if err := activation.WriteEnv(activation.EnvFile(dir), upEnv); err != nil {
+		t.Fatal(err)
+	}
+	armedAt := time.Date(2026, 12, 12, 10, 11, 12, 0, time.UTC)
+	record := activation.Record{ArmedAt: armedAt, ServeArgs: []string{
+		"--socket", filepath.Join(dir, "hostrunner.sock"), "--workspace", "/home/u/app", "--container-workspace", "/workspaces/app",
+		"--rules-file", "/home/u/app/rules.yaml", "--watch", "--process", "per-request", "--no-mount-check",
+	}}
+	if err := activation.WriteRecord(activation.RecordFile(dir), record); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, runtimes, gotRecord, err := prepareRequest(dir, "v1.2.3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name      string
+		got, want any
+	}{
+		{"socket", cfg.socket, filepath.Join(dir, "hostrunner.sock")},
+		{"workspace", cfg.workspace, "/home/u/app"},
+		{"rules file", cfg.RulesFile, "/home/u/app/rules.yaml"},
+		{"watch", cfg.watch, true},
+		{"mount check", cfg.MountCheck, false},
+		{"process", cfg.Process, settings.ProcessPerRequest},
+		{"runs in", cfg.runsIn, settings.ProcessPerRequest},
+		{"version", cfg.version, "v1.2.3"},
+		{"allow store", cfg.allows, allow.Store{Dir: "/up-data/hostrunner/allow"}},
+		{"environment", cfg.environment.Getenv("HR_MARKER"), "up's"},
+		{"armed at", gotRecord.ArmedAt.Equal(armedAt), true},
+	} {
+		if !reflect.DeepEqual(tt.got, tt.want) {
+			t.Errorf("%s: got %v, want %v", tt.name, tt.got, tt.want)
+		}
+	}
+	if len(runtimes) != 1 {
+		t.Fatalf("runtimes %v, want the docker in the PATH of up", runtimes)
+	}
+	if cli, ok := runtimes[0].(watch.CLI); !ok || cli.Binary != filepath.Join(upBin, "docker") {
+		t.Errorf("runtimes %v, want the docker in the PATH of up", runtimes)
+	}
+}
+
+// requestOverPipe has serveRequest serve cfg for one request of frame type
+// ft running argv in the container workspace, written as a client writes
+// it, and returns the frame that ends the answer, an Exit or an Error.
+func requestOverPipe(t *testing.T, cfg serveConfig, ft protocol.FrameType, argv ...string) protocol.Frame {
+	t.Helper()
+	client, server := net.Pipe()
+	defer client.Close()
+	done := make(chan struct{})
+	go func() {
+		serveRequest(context.Background(), server, cfg, nil, time.Time{}, slog.New(slog.DiscardHandler))
+		close(done)
+	}()
+	defer func() { <-done }()
+	client.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := protocol.WriteJSON(client, ft, protocol.Request{Version: protocol.Version, Argv: argv, Cwd: cfg.containerWorkspace}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		f, err := protocol.ReadFrame(client)
+		if err != nil {
+			t.Fatalf("no Exit or Error frame: %v", err)
+		}
+		if f.Type == protocol.FrameExit || f.Type == protocol.FrameError {
+			return f
+		}
+	}
+}
+
+// requireError fails the test unless f is an Error frame with code and
+// message.
+func requireError(t *testing.T, f protocol.Frame, code int, message string) {
+	t.Helper()
+	var e protocol.Error
+	if f.Type != protocol.FrameError || protocol.DecodeJSON(f, &e) != nil || e.Code != code || e.Message != message {
+		t.Errorf("got frame %d %+v, want Error %d %q", f.Type, e, code, message)
+	}
+}
+
+// A request process whose rules file, with its daemon settings, is not
+// allowed for its runtime directory refuses its request, a run and a dry
+// run alike, with 126 and what up says when it is refused, and records the
+// request for hostrunner allow to allow.
+func TestServeRequestRefusesRulesNotAllowedAndRecordsTheRequest(t *testing.T) {
+	cfg := printenvConfig(t)
+	cfg.allows = allow.Store{Dir: t.TempDir()}
+	policy, err := rules.Load(cfg.RulesFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "the rules file (digest " + policy.Digest() + ") and the daemon settings are not allowed for this workspace: a human on the host runs hostrunner allow to allow them"
+
+	for _, ft := range []protocol.FrameType{protocol.FrameRequest, protocol.FrameDryRun} {
+		f := requestOverPipe(t, cfg, ft, "printenv", "PATH")
+		requireError(t, f, protocol.ExitRejected, want)
+		for _, hostPath := range []string{cfg.workspace, cfg.RulesFile} {
+			if strings.Contains(string(f.Payload), hostPath) {
+				t.Errorf("the message to the client holds the host path %q: %s", hostPath, f.Payload)
+			}
+		}
+	}
+	pending, err := cfg.allows.PendingAll(cfg.workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].Digest != policy.Digest() || pending[0].RuntimeDir != filepath.Dir(cfg.socket) {
+		t.Errorf("pending requests %+v, want one of digest %s for %s", pending, policy.Digest(), filepath.Dir(cfg.socket))
+	}
+}
+
+// A request process that cannot read its allow store refuses its request
+// as a failure of hostrunner itself, 125, not as a refusal of its rules.
+func TestServeRequestRefusesWithAHostrunErrorWhenTheAllowStoreCannotBeRead(t *testing.T) {
+	cfg := printenvConfig(t)
+	cfg.allows = allow.Store{Dir: "relative"} // which every method of a Store refuses
+	f := requestOverPipe(t, cfg, protocol.FrameRequest, "printenv", "PATH")
+	var e protocol.Error
+	if f.Type != protocol.FrameError || protocol.DecodeJSON(f, &e) != nil || e.Code != protocol.ExitHostrunError {
+		t.Errorf("got frame %d %+v, want Error %d", f.Type, e, protocol.ExitHostrunError)
+	}
+}
+
+// request takes the runtime directory it serves, which it needs.
+func TestParseRequestNeedsTheRuntimeDirectory(t *testing.T) {
+	if dir, err := parseRequest([]string{"--runtime-dir", "/run/user/1000/hostrunner/id"}, io.Discard); err != nil || dir != "/run/user/1000/hostrunner/id" {
+		t.Errorf("got %q, %v; want the runtime directory", dir, err)
+	}
+	for _, args := range [][]string{nil, {"--runtime-dir", ""}, {"--runtime-dir", "/d", "extra"}} {
+		if _, err := parseRequest(args, io.Discard); err == nil || !strings.Contains(err.Error(), "usage: hostrunner request --runtime-dir <dir>") {
+			t.Errorf("args %q: got %v, want the usage", args, err)
+		}
+	}
+}

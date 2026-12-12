@@ -101,13 +101,15 @@ func TestDryRunAndAskRefuseAnArgumentThatIsNotUTF8(t *testing.T) {
 }
 
 func TestRunPassesValidUTF8AsGiven(t *testing.T) {
-	h := startDaemon(t)
-	// U+FFFD itself, non-ASCII text and an empty argument are valid UTF-8.
-	args := []string{string(utf8.RuneError), "été", ""}
-	got := h.run(t, containerRoot, "", append([]string{"printf", "%s|%s|%s"}, args...)...)
-	if want := (result{stdout: strings.Join(args, "|")}); got != want {
-		t.Fatalf("got %+v, want %+v", got, want)
-	}
+	forEachMode(t, func(t *testing.T, m mode) {
+		h := m.startDaemon(t)
+		// U+FFFD itself, non-ASCII text and an empty argument are valid UTF-8.
+		args := []string{string(utf8.RuneError), "été", ""}
+		got := h.run(t, containerRoot, "", append([]string{"printf", "%s|%s|%s"}, args...)...)
+		if want := (result{stdout: strings.Join(args, "|")}); got != want {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
 }
 
 // requestJSON is a request, as another client may write it, that runs
@@ -139,29 +141,31 @@ func expectError(t *testing.T, f protocol.Frame, want protocol.Error) {
 }
 
 func TestDaemonRefusesARequestThatIsNotUTF8(t *testing.T) {
-	payloads := map[string]string{
-		"invalid byte in an argument":       requestJSON(`"touch"`, `"marker"`, "\"a\xffb\""),
-		"invalid byte in the directory":     `{"version":1,"argv":["touch","marker"],"cwd":"` + containerRoot + "/\xff\"}",
-		"lone high surrogate":               requestJSON(`"touch"`, `"marker"`, `"a`+esc(0xd800)+`b"`),
-		"lone low surrogate":                requestJSON(`"touch"`, `"marker"`, `"a`+esc(0xdc00)+`b"`),
-		"high surrogate at the end":         requestJSON(`"touch"`, `"marker"`, `"a`+esc(0xd800)+`"`),
-		"two high surrogates":               requestJSON(`"touch"`, `"marker"`, `"`+esc(0xd800)+esc(0xd800)+`"`),
-		"high surrogate before an escape":   requestJSON(`"touch"`, `"marker"`, `"`+esc(0xd800)+`\n"`),
-		"high surrogate before a character": requestJSON(`"touch"`, `"marker"`, `"`+esc(0xd800)+`A"`),
-	}
-	frames := map[string]protocol.FrameType{"run": protocol.FrameRequest, "dry run": protocol.FrameDryRun, "ask": protocol.FrameAsk}
-	for fname, typ := range frames {
-		for pname, payload := range payloads {
-			t.Run(fname+"/"+pname, func(t *testing.T) {
-				h := startDaemon(t)
-				f, _ := h.rawFrame(t, typ, payload)
-				expectError(t, f, protocol.Error{Code: protocol.ExitHostrunError, Message: notUTF8Message})
-				if typ == protocol.FrameRequest { // the others would not run it anyway
-					assertNotRun(t, h, "marker")
-				}
-			})
+	forEachMode(t, func(t *testing.T, m mode) {
+		payloads := map[string]string{
+			"invalid byte in an argument":       requestJSON(`"touch"`, `"marker"`, "\"a\xffb\""),
+			"invalid byte in the directory":     `{"version":1,"argv":["touch","marker"],"cwd":"` + containerRoot + "/\xff\"}",
+			"lone high surrogate":               requestJSON(`"touch"`, `"marker"`, `"a`+esc(0xd800)+`b"`),
+			"lone low surrogate":                requestJSON(`"touch"`, `"marker"`, `"a`+esc(0xdc00)+`b"`),
+			"high surrogate at the end":         requestJSON(`"touch"`, `"marker"`, `"a`+esc(0xd800)+`"`),
+			"two high surrogates":               requestJSON(`"touch"`, `"marker"`, `"`+esc(0xd800)+esc(0xd800)+`"`),
+			"high surrogate before an escape":   requestJSON(`"touch"`, `"marker"`, `"`+esc(0xd800)+`\n"`),
+			"high surrogate before a character": requestJSON(`"touch"`, `"marker"`, `"`+esc(0xd800)+`A"`),
 		}
-	}
+		frames := map[string]protocol.FrameType{"run": protocol.FrameRequest, "dry run": protocol.FrameDryRun, "ask": protocol.FrameAsk}
+		for fname, typ := range frames {
+			for pname, payload := range payloads {
+				t.Run(fname+"/"+pname, func(t *testing.T) {
+					h := m.startDaemon(t)
+					f, _ := h.rawFrame(t, typ, payload)
+					expectError(t, f, protocol.Error{Code: protocol.ExitHostrunError, Message: notUTF8Message})
+					if typ == protocol.FrameRequest { // the others would not run it anyway
+						assertNotRun(t, h, "marker")
+					}
+				})
+			}
+		}
+	})
 }
 
 func TestDaemonAsksNoApprovalForARequestThatIsNotUTF8(t *testing.T) {
@@ -175,36 +179,40 @@ func TestDaemonAsksNoApprovalForARequestThatIsNotUTF8(t *testing.T) {
 }
 
 func TestDaemonLogsARefusedRequestThatIsNotUTF8(t *testing.T) {
-	var log lockedBuffer
-	h := startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)))
-	f, _ := h.rawFrame(t, protocol.FrameRequest, requestJSON(`"true"`, "\"\xff\""))
-	expectError(t, f, protocol.Error{Code: protocol.ExitHostrunError, Message: notUTF8Message})
-	h.stop()
-	if got := log.String(); !strings.Contains(got, `msg="request rejected"`) || !strings.Contains(got, notUTF8Message) {
-		t.Fatalf("the log %q does not record the refusal", got)
-	}
+	forEachMode(t, func(t *testing.T, m mode) {
+		var log lockedBuffer
+		h := m.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)))
+		f, _ := h.rawFrame(t, protocol.FrameRequest, requestJSON(`"true"`, "\"\xff\""))
+		expectError(t, f, protocol.Error{Code: protocol.ExitHostrunError, Message: notUTF8Message})
+		h.stop()
+		if got := log.String(); !strings.Contains(got, `msg="request rejected"`) || !strings.Contains(got, notUTF8Message) {
+			t.Fatalf("the log %q does not record the refusal", got)
+		}
+	})
 }
 
 func TestDaemonRunsARequestOfValidUTF8(t *testing.T) {
-	cases := map[string]struct{ arg, stdout string }{
-		"surrogate pair":                 {`"` + esc(0xd83d) + esc(0xde00) + `"`, "\U0001F600"},
-		"escaped backslash before ud800": {`"\\ud800"`, `\ud800`},
-		"U+FFFD as UTF-8":                {`"` + string(utf8.RuneError) + `"`, string(utf8.RuneError)},
-	}
-	for name, c := range cases {
-		t.Run(name, func(t *testing.T) {
-			h := startDaemon(t)
-			f, stdout := h.rawFrame(t, protocol.FrameRequest, requestJSON(`"printf"`, `"%s"`, c.arg))
-			var exit protocol.Exit
-			if f.Type != protocol.FrameExit {
-				t.Fatalf("got frame type %d, want FrameExit", f.Type)
-			}
-			if err := protocol.DecodeJSON(f, &exit); err != nil {
-				t.Fatal(err)
-			}
-			if exit.Code != 0 || stdout != c.stdout {
-				t.Fatalf("got code %d, stdout %q; want 0, %q", exit.Code, stdout, c.stdout)
-			}
-		})
-	}
+	forEachMode(t, func(t *testing.T, m mode) {
+		cases := map[string]struct{ arg, stdout string }{
+			"surrogate pair":                 {`"` + esc(0xd83d) + esc(0xde00) + `"`, "\U0001F600"},
+			"escaped backslash before ud800": {`"\\ud800"`, `\ud800`},
+			"U+FFFD as UTF-8":                {`"` + string(utf8.RuneError) + `"`, string(utf8.RuneError)},
+		}
+		for name, c := range cases {
+			t.Run(name, func(t *testing.T) {
+				h := m.startDaemon(t)
+				f, stdout := h.rawFrame(t, protocol.FrameRequest, requestJSON(`"printf"`, `"%s"`, c.arg))
+				var exit protocol.Exit
+				if f.Type != protocol.FrameExit {
+					t.Fatalf("got frame type %d, want FrameExit", f.Type)
+				}
+				if err := protocol.DecodeJSON(f, &exit); err != nil {
+					t.Fatal(err)
+				}
+				if exit.Code != 0 || stdout != c.stdout {
+					t.Fatalf("got code %d, stdout %q; want 0, %q", exit.Code, stdout, c.stdout)
+				}
+			})
+		}
+	})
 }

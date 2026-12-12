@@ -963,10 +963,10 @@ func (s *Server) sessionRefused(out *frameWriter, pid int, err error) {
 // A waiting request ends unanswered when its client goes away, its limit
 // runs out, its session leaves or the daemon stops; but for the first,
 // the client is told why. To tell it the daemon stops, ask closes the
-// connection on ctx's end itself, once nothing waits (handle does not).
+// connection on ctx's end itself, once nothing waits (ServeConn does not).
 // The waiting frame carries the warning of the daemon (see pendingAllowWarning).
 func (s *Server) ask(ctx context.Context, x exchange, f protocol.Frame) {
-	// The connection closes when the daemon stops, as handle closes it for
+	// The connection closes when the daemon stops, as ServeConn closes it for
 	// other requests, but while a request waits: ask then tells its client
 	// that the daemon stops first.
 	closeOnStop := contain.AfterFunc(ctx, func() { x.conn.Close() })
