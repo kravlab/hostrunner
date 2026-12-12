@@ -191,3 +191,10 @@
 `code-review`, `review-feedback`, `golang-how-to` (with
 `golang-concurrency`, `golang-security`, `golang-testing`), `debugging`
 for any failure the live e2e shows.
+
+## Review
+- Branch: `feat/daemonless-mode`
+- Fixed point: `f5004d5`
+- Reviewed commit: `63106b6`
+- Fix decision: Fix all confirmed findings
+- Fix commits: `0b4a1f8`
