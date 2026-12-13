@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,7 +27,7 @@ func TestWriteRecordWritesVersionedJSONOwnerOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := `{"version":1,"armed_at":"2026-12-12T10:11:12.123456789Z","rules_digest":"abc",` +
-		`"settings":{"process":"per-request","reread":"true"},"serve_args":["--socket","/run/d/hostrunner.sock","--watch"]}` + "\n"
+		`"settings":{"process":"per-request","reread":"true"},"serve_args":["--socket","/run/d/hostrunner.sock","--watch"],"workspace":"","container_workspace":""}` + "\n"
 	if string(data) != want {
 		t.Fatalf("arm record:\n%s\nwant:\n%s", data, want)
 	}
@@ -66,5 +67,46 @@ func TestRecordKeepsTheContentOfTheRulesArmedWith(t *testing.T) {
 	}
 	if string(got.Rules) != string(content) || got.RulesDigest != "abc" {
 		t.Fatalf("ReadRecord = rules %q, digest %q; want %q, abc", got.Rules, got.RulesDigest, content)
+	}
+}
+
+// The arm record names the workspace, the container workspace and the build
+// version of the hostrunner of the up that wrote it, under the keys of
+// the format, and reads them back; an empty build version is no key.
+func TestRecordKeepsTheWorkspacesAndTheBuildVersionOfTheUp(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "id.arm.json")
+	r := activation.Record{
+		ArmedAt:            time.Date(2026, 12, 12, 10, 11, 12, 0, time.UTC),
+		Workspace:          "/home/u/app",
+		ContainerWorkspace: "/workspaces/app",
+		BuildVersion:       "v1.2.3",
+	}
+	if err := activation.WriteRecord(path, r); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"workspace":"/home/u/app"`, `"container_workspace":"/workspaces/app"`, `"build_version":"v1.2.3"`} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("arm record %s lacks %s", data, want)
+		}
+	}
+	got, err := activation.ReadRecord(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Workspace != "/home/u/app" || got.ContainerWorkspace != "/workspaces/app" || got.BuildVersion != "v1.2.3" {
+		t.Errorf("ReadRecord = workspace %q, container workspace %q, build version %q; want /home/u/app, /workspaces/app, v1.2.3",
+			got.Workspace, got.ContainerWorkspace, got.BuildVersion)
+	}
+
+	r.BuildVersion = ""
+	if err := activation.WriteRecord(path, r); err != nil {
+		t.Fatal(err)
+	}
+	if data, err = os.ReadFile(path); err != nil || strings.Contains(string(data), "build_version") {
+		t.Errorf("arm record without a build version %s, %v; want no build_version key", data, err)
 	}
 }

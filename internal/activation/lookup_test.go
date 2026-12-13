@@ -1,0 +1,116 @@
+package activation_test
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kravlab/hostrunner/internal/activation"
+)
+
+// armed leaves what `up` leaves for the runtime directory dir, armed as r,
+// when withRecord and withUnits: its arm record beside it and its units in
+// unitDir.
+func armed(t *testing.T, unitDir, dir string, r activation.Record, withRecord, withUnits bool) {
+	t.Helper()
+	if withRecord {
+		if err := activation.WriteRecord(activation.RecordFile(dir), r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if withUnits {
+		if err := activation.InstallUnits(unitDir, dir, filepath.Join(dir, "hostrunner.sock"), "/opt/hostrunner"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestLookupReturnsTheArmRecordOfAnArmedRuntimeDir(t *testing.T) {
+	root, unitDir := t.TempDir(), t.TempDir()
+	dir := filepath.Join(root, "a")
+	want := activation.Record{ArmedAt: time.Date(2026, 12, 12, 10, 11, 12, 0, time.UTC), RulesDigest: "abc", Workspace: "/home/u/app"}
+	armed(t, unitDir, dir, want, true, true)
+
+	got, ok, err := activation.Lookup(dir, unitDir)
+	if err != nil || !ok {
+		t.Fatalf("Lookup = %v, %v; want the record", ok, err)
+	}
+	if got.RulesDigest != "abc" || got.Workspace != "/home/u/app" || !got.ArmedAt.Equal(want.ArmedAt) {
+		t.Errorf("Lookup record = %+v, want %+v", got, want)
+	}
+}
+
+func TestLookupFindsNothingWhenTheArmRecordOrTheSocketUnitIsMissing(t *testing.T) {
+	for _, c := range []struct {
+		name                 string
+		withRecord, withUnit bool
+	}{
+		{"neither", false, false},
+		{"no socket unit", true, false},
+		{"no arm record", false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root, unitDir := t.TempDir(), t.TempDir()
+			dir := filepath.Join(root, "a")
+			armed(t, unitDir, dir, activation.Record{RulesDigest: "abc"}, c.withRecord, c.withUnit)
+			if got, ok, err := activation.Lookup(dir, unitDir); ok || err != nil {
+				t.Errorf("Lookup = %+v, %v, %v; want none and no error", got, ok, err)
+			}
+		})
+	}
+}
+
+func TestLookupFailsOnAnArmRecordItCannotRead(t *testing.T) {
+	root, unitDir := t.TempDir(), t.TempDir()
+	dir := filepath.Join(root, "a")
+	armed(t, unitDir, dir, activation.Record{}, false, true)
+	if err := os.WriteFile(activation.RecordFile(dir), []byte("not json\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, ok, err := activation.Lookup(dir, unitDir)
+	if ok || err == nil || !strings.Contains(err.Error(), activation.RecordFile(dir)) {
+		t.Errorf("Lookup = %v, %v; want an error naming %s", ok, err, activation.RecordFile(dir))
+	}
+}
+
+func TestFindReturnsTheArmedRuntimeDirsUnderTheRootSortedByDirectory(t *testing.T) {
+	root, unitDir := t.TempDir(), t.TempDir()
+	// "a-b" sorts before "a" by file name ("a-b.arm.json" < "a.arm.json")
+	// but after it by directory.
+	for _, name := range []string{"b", "a-b", "a"} {
+		armed(t, unitDir, filepath.Join(root, name), activation.Record{RulesDigest: name}, true, true)
+	}
+	// Not armed with process: per-request, or not found by it:
+	armed(t, unitDir, filepath.Join(root, "no-unit"), activation.Record{}, true, false)
+	armed(t, unitDir, filepath.Join(root, "no-record"), activation.Record{}, false, true)
+	armed(t, unitDir, filepath.Join(root, "unreadable"), activation.Record{}, false, true)
+	if err := os.WriteFile(activation.RecordFile(filepath.Join(root, "unreadable")), []byte("not json\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	armed(t, unitDir, filepath.Join(t.TempDir(), "elsewhere"), activation.Record{}, true, true)
+	for _, name := range []string{"x.env", "y.rules.yaml", ".arm.json", "sub.arm.json.bak"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	found := activation.Find(root, unitDir)
+	var dirs, digests []string
+	for _, f := range found {
+		dirs = append(dirs, f.Dir)
+		digests = append(digests, f.Record.RulesDigest)
+	}
+	wantDirs := []string{filepath.Join(root, "a"), filepath.Join(root, "a-b"), filepath.Join(root, "b")}
+	if !slices.Equal(dirs, wantDirs) || !slices.Equal(digests, []string{"a", "a-b", "b"}) {
+		t.Errorf("Find = dirs %q with rules digests %q; want %q with a, a-b, b", dirs, digests, wantDirs)
+	}
+}
+
+func TestFindFindsNothingUnderARootThatCannotBeRead(t *testing.T) {
+	if found := activation.Find(filepath.Join(t.TempDir(), "missing"), t.TempDir()); len(found) != 0 {
+		t.Errorf("Find under a missing root = %+v, want none", found)
+	}
+}

@@ -13,7 +13,6 @@ import (
 	"github.com/kravlab/hostrunner/internal/activation"
 	"github.com/kravlab/hostrunner/internal/allow"
 	"github.com/kravlab/hostrunner/internal/hostterm"
-	"github.com/kravlab/hostrunner/internal/settings"
 )
 
 // systemctlWaitDelay bounds how long a systemctl killed at the deadline
@@ -21,23 +20,66 @@ import (
 const systemctlWaitDelay = 200 * time.Millisecond
 
 // socketPollInterval is how often upPerRequest looks for the activation
-// socket.
+// socket, and ActivationSocket.Remove for it to be gone.
 const socketPollInterval = 20 * time.Millisecond
 
-// refuseServingDaemon is the check Up makes, under the lock and before it
-// looks at the allow, for process: per-request (ADR 0014): a daemon answering
-// on the approval socket of cfg.Dir fails the up, telling to stop that daemon
-// first, whether or not the rules and settings are allowed, so that it is
-// never armed to keep serving. Other processes, and no daemon answering, give
-// nil. It lives here, not in upPerRequest, which UpLocked's other callers
-// (restart) reach only once the daemon they replaced has stopped.
-func (p *Prepared) refuseServingDaemon(ctx context.Context) error {
+// stepAsideDaemon is UpLocked with process: per-request before it installs
+// the activation socket (ADR 0014): it arms the daemon answering on the
+// approval socket of cfg.Dir with up's settings, which carry process:
+// per-request, so that the daemon steps aside, and waits, within
+// cfg.ReadyTimeout, until the daemon has closed its socket, which the
+// activation socket then takes. No daemon answering is nothing to do; it
+// then dials nothing but the approval socket, never Socket(cfg.Dir), where
+// an activation socket installed before would start a request process. An
+// arm that fails, or a daemon that keeps serving or does not stop, is an
+// error naming the socket.
+func (p *Prepared) stepAsideDaemon(ctx context.Context) error {
+	cfg, socket := p.cfg, p.socket
+	stepAside, err := arm(ctx, ApprovalSocket(cfg.Dir), upArm(p.digest, cfg.Settings))
+	switch {
+	case errors.Is(err, errNotListening):
+		return nil
+	case err != nil:
+		return fmt.Errorf("%w; stop the process serving %s and retry", err, hostterm.Display(socket))
+	case !stepAside:
+		return fmt.Errorf("the daemon on %s did not step aside for process: per-request; stop it and retry", hostterm.Display(socket))
+	}
+	if err := WaitStopped(ctx, socket, cfg.ReadyTimeout); err != nil {
+		return fmt.Errorf("%w after stepping aside", err)
+	}
+	return nil
+}
+
+// endActivationSocket is UpLocked with process own or shared before it
+// arms or starts a daemon (ADR 0014): when `up` installed an activation
+// socket for cfg.Dir (see activation.Lookup, in the unit directory of
+// $XDG_RUNTIME_DIR; unset, there is none to look for, as up installs none),
+// it stops it as a drain, its running request processes left to finish on
+// their own, and removes it (see ActivationSocket.Stop and Remove), each
+// within cfg.StopTimeout, so that the daemon takes its socket. It looks
+// before any connection to Socket(cfg.Dir), which would start a request
+// process. A step that fails is an error naming it.
+func (p *Prepared) endActivationSocket(ctx context.Context) error {
 	cfg := p.cfg
-	if cfg.Process != settings.ProcessPerRequest || !listening(ctx, ApprovalSocket(cfg.Dir)) {
+	xdgRuntimeDir := os.Getenv("XDG_RUNTIME_DIR")
+	if xdgRuntimeDir == "" {
 		return nil
 	}
-	dir := hostterm.Display(cfg.Dir)
-	return fmt.Errorf("a daemon serves the runtime directory %s: stop it first (hostrunner stop --dir %s), then run up with process: per-request again", dir, dir)
+	unitDir, err := activation.UnitDir(xdgRuntimeDir)
+	if err != nil {
+		return err
+	}
+	a, err := NewActivationSocket(cfg.Dir, unitDir)
+	if err != nil {
+		return err
+	}
+	if _, found, err := activation.Lookup(a.base, unitDir); err != nil || !found {
+		return err
+	}
+	if err := a.Stop(ctx, cfg.StopTimeout); err != nil {
+		return err
+	}
+	return a.Remove(ctx, cfg.StopTimeout)
 }
 
 // upPerRequest is UpLocked with process: per-request (ADR 0014): no daemon
@@ -48,12 +90,13 @@ func (p *Prepared) refuseServingDaemon(ctx context.Context) error {
 // allow store keys it (allow.Canonical, so that a cfg.Dir reached through a
 // symbolic link has its files where the request processes and
 // `hostrunner allow` look for them), and the .socket unit file and its
-// template service into the unit directory of the user service manager
-// (see activation.InstallUnits); then
+// template service, named by that canonical path too so that every spelling
+// of the directory names the same units, into the unit directory of the user
+// service manager (see activation.InstallUnits); then
 // it reloads the manager, starts the activation socket and waits until the
 // socket exists, all within one deadline, cfg.ReadyTimeout from when it
-// reloads. It does not look for a daemon serving cfg.Dir: Up refused one
-// before (see refuseServingDaemon), and restart stopped it. It makes no
+// reloads. It does not look for a daemon serving cfg.Dir: UpLocked made one
+// step aside before (see stepAsideDaemon), and restart stopped it. It makes no
 // connection to the socket, which would start a request process. Each step
 // that fails fails it, named in the error; it never falls back to a daemon.
 func (p *Prepared) upPerRequest(ctx context.Context) error {
@@ -78,6 +121,10 @@ func (p *Prepared) upPerRequest(ctx context.Context) error {
 		Rules:       p.content,
 		Settings:    cfg.Settings.ArmSettings(),
 		ServeArgs:   serveArgs(cfg, socket)[1:], // without the subcommand
+
+		Workspace:          cfg.Workspace,
+		ContainerWorkspace: cfg.ContainerWorkspace,
+		BuildVersion:       cfg.BuildVersion,
 	}
 	if err := activation.WriteRecord(activation.RecordFile(base), record); err != nil {
 		return fmt.Errorf("write the arm record: %w", err)
@@ -89,41 +136,175 @@ func (p *Prepared) upPerRequest(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("write the units: %w", err)
 	}
-	if err := activation.InstallUnits(unitDir, cfg.Dir, socket, cfg.Daemon); err != nil {
+	if err := activation.InstallUnits(unitDir, base, socket, cfg.Daemon); err != nil {
 		return fmt.Errorf("write the units into %s: %w", hostterm.Display(unitDir), err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, cfg.ReadyTimeout)
 	defer cancel()
-	if err := systemctl(ctx, cfg.ReadyTimeout, "daemon-reload"); err != nil {
+	if _, err := systemctl(ctx, readyTimeoutName, cfg.ReadyTimeout, "daemon-reload"); err != nil {
 		return fmt.Errorf("reload the user service manager: %w", err)
 	}
-	if err := systemctl(ctx, cfg.ReadyTimeout, "start", activation.SocketUnit(cfg.Dir)); err != nil {
+	if _, err := systemctl(ctx, readyTimeoutName, cfg.ReadyTimeout, "start", activation.SocketUnit(base)); err != nil {
 		return fmt.Errorf("start the activation socket: %w", err)
 	}
 	return waitSocket(ctx, socket, cfg.ReadyTimeout)
 }
 
-// systemctl runs `systemctl --user args…` until ctx ends, killing it then.
-// When it fails, the error names the command line and quotes its stderr,
-// trimmed; when ctx's deadline ended it, the ready timeout, timeout.
-func systemctl(ctx context.Context, timeout time.Duration, args ...string) error {
+// The names of the timeouts a systemctl call runs within, for its error
+// (see systemctl).
+const (
+	readyTimeoutName = "the ready timeout"
+	stopTimeoutName  = "the stop timeout"
+)
+
+// systemctl runs `systemctl --user args…` until ctx ends, killing it then,
+// and returns its stdout. When it fails, the error names the command line
+// and quotes its stderr, trimmed; when ctx's deadline ended it, the
+// timeout it ran within, timeoutName of the duration timeout.
+func systemctl(ctx context.Context, timeoutName string, timeout time.Duration, args ...string) (string, error) {
 	argv := append([]string{"--user"}, args...)
 	cmd := exec.CommandContext(ctx, "systemctl", argv...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	cmd.WaitDelay = systemctlWaitDelay
 	err := cmd.Run()
 	if err == nil {
-		return nil
+		return stdout.String(), nil
 	}
 	name := hostterm.Display("systemctl " + strings.Join(argv, " "))
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return fmt.Errorf("%s did not finish within the ready timeout %v", name, timeout)
+		return "", fmt.Errorf("%s did not finish within %s %v", name, timeoutName, timeout)
 	}
 	if ctx.Err() != nil {
-		return ctx.Err()
+		return "", ctx.Err()
 	}
-	return fmt.Errorf("%s: %w: %s", name, err, hostterm.Display(strings.TrimSpace(stderr.String())))
+	return "", fmt.Errorf("%s: %w: %s", name, err, hostterm.Display(strings.TrimSpace(stderr.String())))
+}
+
+// ActivationSocket is the activation socket `up` installed with process:
+// per-request for one runtime directory (see upPerRequest), for a stop,
+// a restart or a mode change to end it: its methods list and stop its
+// request processes, stop it and remove what `up` left of it. Each
+// systemctl call of a method runs within the timeout the method is
+// given, killed past it.
+type ActivationSocket struct {
+	dir     string // the runtime directory, as given; its socket is Socket(dir)
+	base    string // allow.Canonical(dir), which names its units and the files beside it, as up names them
+	unitDir string // the unit directory of the user service manager
+}
+
+// NewActivationSocket returns the activation socket of the runtime
+// directory dir, whose units are in unitDir, the unit directory of the
+// user service manager (activation.UnitDir of $XDG_RUNTIME_DIR, as up
+// writes them there). It names the units and the files beside dir by
+// allow.Canonical(dir), as up does, so that every spelling of dir names
+// the same ones; a dir that cannot be resolved is an error.
+func NewActivationSocket(dir, unitDir string) (ActivationSocket, error) {
+	base, err := allow.Canonical(dir)
+	if err != nil {
+		return ActivationSocket{}, fmt.Errorf("resolve the runtime directory: %w", err)
+	}
+	return ActivationSocket{dir: dir, base: base, unitDir: unitDir}, nil
+}
+
+// liveStates are the values of the ACTIVE column of list-units that name a
+// unit with a running process.
+var liveStates = map[string]bool{"active": true, "activating": true, "deactivating": true, "reloading": true}
+
+// RequestProcesses returns the unit names of the running request
+// processes of a, the live instances of its template service the user
+// service manager lists (`systemctl --user list-units --plain --no-legend
+// --full <activation.InstancePattern>`, the first field of each line whose
+// third, the ACTIVE column, is active, activating, deactivating or
+// reloading), within timeout; none when none runs. A failed or inactive
+// instance, which the manager lists too, runs no request and is not one.
+func (a ActivationSocket) RequestProcesses(ctx context.Context, timeout time.Duration) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	out, err := systemctl(ctx, stopTimeoutName, timeout, "list-units", "--plain", "--no-legend", "--full", activation.InstancePattern(a.base))
+	if err != nil {
+		return nil, fmt.Errorf("list the running request processes: %w", err)
+	}
+	var names []string
+	for line := range strings.Lines(out) {
+		if fields := strings.Fields(line); len(fields) >= 3 && liveStates[fields[2]] {
+			names = append(names, fields[0])
+		}
+	}
+	return names, nil
+}
+
+// Stop stops a (`systemctl --user stop <activation.SocketUnit>`) within
+// timeout: it takes no new connection, and the user service manager
+// removes its socket file (RemoveOnStop=yes); its running request
+// processes keep running until they end or StopRequestProcesses stops
+// them. Its units and files stay, for Remove.
+func (a ActivationSocket) Stop(ctx context.Context, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if _, err := systemctl(ctx, stopTimeoutName, timeout, "stop", activation.SocketUnit(a.base)); err != nil {
+		return fmt.Errorf("stop the activation socket: %w", err)
+	}
+	return nil
+}
+
+// StopRequestProcesses stops the request processes named names, unit names
+// as RequestProcesses returns them (`systemctl --user stop <names…>`, only
+// those names, never a pattern), within timeout: the user service manager
+// ends each, SIGTERM then SIGKILL. No names is nothing to do.
+func StopRequestProcesses(ctx context.Context, timeout time.Duration, names []string) error {
+	if len(names) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if _, err := systemctl(ctx, stopTimeoutName, timeout, append([]string{"stop"}, names...)...); err != nil {
+		return fmt.Errorf("stop the request processes: %w", err)
+	}
+	return nil
+}
+
+// Remove removes what up left of a, stopped (see Stop), all within
+// timeout: its unit files (activation.RemoveUnits), then reloads the user
+// service manager so that it drops them, then removes the files beside
+// the runtime directory (activation.RemoveFiles), and waits until the
+// socket file is gone, which the manager removes as the socket stops. A
+// step that fails ends it, the error naming the step, and leaves what
+// the later steps would remove.
+func (a ActivationSocket) Remove(ctx context.Context, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if err := activation.RemoveUnits(a.unitDir, a.base); err != nil {
+		return fmt.Errorf("remove the units: %w", err)
+	}
+	if _, err := systemctl(ctx, stopTimeoutName, timeout, "daemon-reload"); err != nil {
+		return fmt.Errorf("reload the user service manager: %w", err)
+	}
+	if err := activation.RemoveFiles(a.base); err != nil {
+		return fmt.Errorf("remove the files beside the runtime directory: %w", err)
+	}
+	return waitSocketGone(ctx, Socket(a.dir), timeout)
+}
+
+// waitSocketGone waits until nothing is at socket, polling it, until ctx
+// ends: a deadline that ends it is an error naming the file and the stop
+// timeout, timeout.
+func waitSocketGone(ctx context.Context, socket string, timeout time.Duration) error {
+	ticker := time.NewTicker(socketPollInterval)
+	defer ticker.Stop()
+	for {
+		if _, err := os.Lstat(socket); errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return fmt.Errorf("the activation socket %s is still there after the stop timeout %v", hostterm.Display(socket), timeout)
+			}
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 // waitSocket waits until socket exists and is a socket, until ctx ends: a

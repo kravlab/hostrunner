@@ -4,7 +4,13 @@
 // commands it runs: they are killed, or the daemon drains, taking no new
 // requests until they finish. The approvals the daemon holds end with it.
 // A restart then starts a new daemon in its place, as `hostrunner up`
-// does.
+// does. Stop, restart and `up --restart` also stop the activation socket
+// `up` installed with process: per-request (ADR 0014), through the user
+// service manager:
+// it takes no new connection at once, its running request processes are
+// killed or finish, and what `up` left of it (units and the files beside
+// the runtime directory) is removed; a restart then runs `up` again in
+// its place, per-request or with a daemon as the settings now say.
 package stop
 
 import (
@@ -19,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kravlab/hostrunner/internal/activation"
 	"github.com/kravlab/hostrunner/internal/allow"
 	"github.com/kravlab/hostrunner/internal/daemonlist"
 	"github.com/kravlab/hostrunner/internal/hostterm"
@@ -30,8 +37,8 @@ import (
 	"github.com/kravlab/hostrunner/internal/watch"
 )
 
-// Answer is what becomes of the commands a daemon runs when it is
-// stopped.
+// Answer is what becomes of the commands a daemon runs, or the request
+// processes an activation socket runs, when it is stopped.
 type Answer int
 
 const (
@@ -69,14 +76,19 @@ func (c Commands) withStopTimeout() Commands {
 }
 
 // Config describes one `hostrunner stop` or `hostrunner restart`. Dir,
-// All and Choose exclude each other; without any, the daemon whose host
-// workspace holds Cwd is stopped.
+// All and Choose exclude each other; without any, the daemon or
+// activation socket whose host workspace holds Cwd is stopped.
 type Config struct {
-	Root   string // the runtime root, under which the daemons' runtime directories are
-	Dir    string // the runtime directory of the daemon to stop
-	All    bool   // stop every daemon under Root
-	Choose bool   // let the human choose from the daemons under Root
+	Root   string // the runtime root, under which the runtime directories of the daemons and activation sockets are
+	Dir    string // the runtime directory of the daemon or activation socket to stop
+	All    bool   // stop every daemon and activation socket under Root
+	Choose bool   // let the human choose from the daemons and activation sockets under Root
 	Cwd    string // the directory the human runs stop in
+	// UnitDir is the unit directory of the user service manager (see
+	// activation.UnitDir), where `up` put the units of the activation
+	// sockets it installed; empty, as without XDG_RUNTIME_DIR, finds no
+	// activation sockets.
+	UnitDir string
 	// BuildVersion is this hostrunner's build version, as `hostrunner
 	// version` prints it: Choose's list marks the daemons of another one.
 	// "" is hostterm.DevVersion, as for a build without one.
@@ -102,7 +114,9 @@ type Config struct {
 // is about to exit, is only stopped, its settings and rules unchecked,
 // and so is one that stops by itself meanwhile; the next `up` starts a
 // new one. Rules or settings not allowed in Allows fail the restart, as
-// they fail `up`, before the old daemon stops: it keeps running.
+// they fail `up`, before the old daemon stops: it keeps running. An
+// activation socket is restarted the same way from what its arm record
+// holds, always replaced, as it cannot tell whether its container runs.
 type Restart struct {
 	Daemon string // hostrunner executable to start as the daemon
 	Client string // hostrun binary to install into the runtime directory
@@ -175,9 +189,9 @@ var (
 	errClosed = errors.New("the daemon closed the connection")
 )
 
-// Run stops the daemons cfg chooses, writing what it does to out and
-// reading the human's answers from in. It returns an error unless every
-// daemon chosen was stopped; with All, one failing does not keep the
+// Run stops the daemons and activation sockets cfg chooses, writing what
+// it does to out and reading the human's answers from in. It returns an
+// error unless every one chosen was stopped; with All, one failing does not keep the
 // others from being stopped, a daemon gone meanwhile is not a failure, and
 // Ctrl+C stops no more.
 func Run(ctx context.Context, cfg Config, in io.Reader, out io.Writer) error {
@@ -190,7 +204,12 @@ func Run(ctx context.Context, cfg Config, in io.Reader, out io.Writer) error {
 	}
 	failed := 0
 	for _, d := range chosen {
-		err := t.stopDaemon(ctx, cfg, d.Socket)
+		var err error
+		if d.activation {
+			err = t.stopActivation(ctx, cfg, d.dir)
+		} else {
+			err = t.stopDaemon(ctx, cfg, launch.ApprovalSocket(d.dir))
+		}
 		switch {
 		case err == nil:
 		case !cfg.All || errors.Is(err, errInterrupted):
@@ -207,15 +226,35 @@ func Run(ctx context.Context, cfg Config, in io.Reader, out io.Writer) error {
 	return nil
 }
 
-// choose returns the daemons cfg chooses: the one of cfg.Dir, every one
-// under cfg.Root, the one the human chooses from them, or the one whose
-// host workspace holds cfg.Cwd. None found, or several holding cfg.Cwd,
-// is an error; the daemons found are printed then.
-func (t *term) choose(ctx context.Context, cfg Config) ([]daemonlist.Daemon, error) {
+// target is a daemon or an activation socket a stop chose.
+type target struct {
+	dir string // the runtime directory
+	// info is what the daemon said of itself (zero for a daemon from
+	// before approvals), or what the arm record of an activation socket
+	// says of it (see activationInfo).
+	info       protocol.DaemonInfo
+	activation bool // an activation socket, not a daemon
+}
+
+// choose returns the daemons and activation sockets cfg chooses: the one
+// of cfg.Dir, every one under cfg.Root, the one the human chooses from
+// them, or the one whose host workspace holds cfg.Cwd. None found, or
+// several holding cfg.Cwd, is an error; those found are printed then.
+// For cfg.Dir, a daemon answering on its approval socket is chosen, else
+// the activation socket `up` installed for it (see activation.Lookup),
+// else a daemon from before approvals listening on its socket; the
+// socket of an activation socket is never dialled, which would start a
+// request process. Under cfg.Root, the daemons and the activation
+// sockets (see activation.Find) are listed together, by runtime
+// directory.
+func (t *term) choose(ctx context.Context, cfg Config) ([]target, error) {
 	if cfg.Dir != "" {
 		socket := launch.ApprovalSocket(cfg.Dir)
 		info, err := daemonlist.Probe(ctx, socket)
 		if err != nil {
+			if _, found, lerr := lookupActivation(cfg.Dir, cfg.UnitDir); lerr != nil || found {
+				return []target{{dir: cfg.Dir, activation: true}}, lerr
+			}
 			// A daemon from before approvals has its socket only.
 			c, cerr := dial(ctx, launch.Socket(cfg.Dir))
 			if cerr != nil {
@@ -223,16 +262,27 @@ func (t *term) choose(ctx context.Context, cfg Config) ([]daemonlist.Daemon, err
 			}
 			c.Close()
 		}
-		return []daemonlist.Daemon{{Socket: socket, Info: info}}, nil
+		return []target{{dir: cfg.Dir, info: info}}, nil
 	}
-	found := daemonlist.List(ctx, cfg.Root)
+	var found []target
+	for _, d := range daemonlist.List(ctx, cfg.Root) {
+		found = append(found, target{dir: launch.RuntimeDir(d.Socket), info: d.Info})
+	}
+	for _, f := range findActivation(cfg.Root, cfg.UnitDir) {
+		found = append(found, target{dir: f.Dir, info: activationInfo(f.Record), activation: true})
+	}
+	slices.SortStableFunc(found, func(a, b target) int { return strings.Compare(a.dir, b.dir) })
 	switch {
 	case cfg.All:
 		return found, nil
 	case len(found) == 0:
 		return nil, fmt.Errorf("no daemons run under %s", hostterm.Display(cfg.Root))
 	case cfg.Choose:
-		l := hostterm.List{Daemons: found, Cwd: cfg.Cwd, AnyVersion: true, HideServed: true, BuildVersion: cmp.Or(cfg.BuildVersion, hostterm.DevVersion)}
+		listed := make([]daemonlist.Daemon, len(found))
+		for i, f := range found {
+			listed[i] = daemonlist.Daemon{Socket: launch.ApprovalSocket(f.dir), Info: f.info}
+		}
+		l := hostterm.List{Daemons: listed, Cwd: cfg.Cwd, AnyVersion: true, HideServed: true, BuildVersion: cmp.Or(cfg.BuildVersion, hostterm.DevVersion)}
 		prompt := l.Print(t.out)
 		for {
 			text, err := t.ask(ctx, prompt, nil)
@@ -244,23 +294,248 @@ func (t *term) choose(ctx context.Context, cfg Config) ([]daemonlist.Daemon, err
 			}
 		}
 	}
-	var holding []daemonlist.Daemon
-	for _, d := range found {
-		if daemonlist.Holds(d.Info.Workspace, cfg.Cwd) {
-			holding = append(holding, d)
+	var holding []target
+	for _, f := range found {
+		if daemonlist.Holds(f.info.Workspace, cfg.Cwd) {
+			holding = append(holding, f)
 		}
 	}
 	if len(holding) == 1 {
 		return holding, nil
 	}
 	fmt.Fprintln(t.out, "daemons:")
-	for _, d := range found {
-		fmt.Fprintf(t.out, "  %s   %s\n", hostterm.Display(launch.RuntimeDir(d.Socket)), hostterm.Display(d.Info.Workspace))
+	for _, f := range found {
+		fmt.Fprintf(t.out, "  %s   %s\n", hostterm.Display(f.dir), hostterm.Display(f.info.Workspace))
 	}
 	if len(holding) == 0 {
 		return nil, fmt.Errorf("no daemon serves %s: choose one with --dir, --all or --choose", hostterm.Display(cfg.Cwd))
 	}
 	return nil, fmt.Errorf("%d daemons serve %s: choose one with --dir or --choose", len(holding), hostterm.Display(cfg.Cwd))
+}
+
+// lookupActivation is activation.Lookup for the runtime directory dir,
+// named by its allow.Canonical path as `up` names it, in the unit
+// directory unitDir: none for an empty unitDir, or a dir that cannot be
+// resolved, as a missing one cannot.
+func lookupActivation(dir, unitDir string) (activation.Record, bool, error) {
+	base, err := allow.Canonical(dir)
+	if unitDir == "" || err != nil {
+		return activation.Record{}, false, nil
+	}
+	return activation.Lookup(base, unitDir)
+}
+
+// findActivation is activation.Find under the runtime root root, named by
+// its allow.Canonical path as `up` names a runtime directory's parent, in
+// the unit directory unitDir: none for an empty unitDir, or a root that
+// cannot be resolved.
+func findActivation(root, unitDir string) []activation.Found {
+	base, err := allow.Canonical(root)
+	if unitDir == "" || err != nil {
+		return nil
+	}
+	return activation.Find(base, unitDir)
+}
+
+// rereadKey is the name of the setting reread in the arm record's
+// settings (see settings.Settings.ArmSettings).
+const rereadKey = "reread"
+
+// activationInfo is what the arm record r says of its activation socket,
+// as a daemon says it of itself: its workspaces, its build version, the
+// process per-request, and the rules file, the rereading and the daemon
+// settings it armed with (by their key names, which carry the container
+// selector a restart keeps, see Restart.Settings).
+func activationInfo(r activation.Record) protocol.DaemonInfo {
+	return protocol.DaemonInfo{
+		Version:            protocol.ApprovalVersion,
+		Workspace:          r.Workspace,
+		ContainerWorkspace: r.ContainerWorkspace,
+		BuildVersion:       r.BuildVersion,
+		Process:            string(settings.ProcessPerRequest),
+		RulesFile:          r.Settings[settings.RulesFileKey],
+		Rereads:            r.Settings[rereadKey] == "true",
+		NoReread:           r.Settings[rereadKey] == "false",
+		Settings:           r.Settings,
+	}
+}
+
+// stopActivation stops the activation socket of the runtime directory
+// dir, holding its lock meanwhile, as stopDaemon does (also while the
+// human answers and the requests finish), and removes what `up` left of
+// it (see launch.ActivationSocket), each systemctl step within
+// cfg.StopTimeout. A restart prepares its replacement first (see
+// activationEnding). While request processes run, cfg.Answer, or the
+// human, says whether they are killed or finish (see whatOfRequests);
+// leaving it running stops nothing. Once the socket is stopped, the
+// requests are killed or waited for (see waitRequests), then it is
+// removed, also when the wait ended early, which is an error saying the
+// requests finish on their own and starts no replacement. A step that
+// fails is an error naming it, and leaves what later steps would remove.
+func (t *term) stopActivation(ctx context.Context, cfg Config, dir string) error {
+	name := hostterm.Display(dir)
+	unlock, err := t.lock(ctx, dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	a, err := launch.NewActivationSocket(dir, cfg.UnitDir)
+	if err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	e, err := t.activationEnding(cfg, dir)
+	if err != nil {
+		return err
+	}
+	requests, err := a.RequestProcesses(ctx, cfg.StopTimeout)
+	if err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	answer := cfg.Answer
+	if len(requests) > 0 {
+		if answer, err = t.whatOfRequests(ctx, cfg, name, len(requests)); err != nil {
+			return err
+		}
+	}
+	if err := a.Stop(ctx, cfg.StopTimeout); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	var interrupted error // the wait ended early; the requests finish on their own
+	switch {
+	case len(requests) == 0:
+	case answer == Kill:
+		if err := t.killRequests(ctx, cfg, a); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+	default:
+		err := t.waitRequests(ctx, cfg, a, name)
+		if err != nil && !errors.Is(err, errInterrupted) {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		interrupted = err
+	}
+	// Once stopped, it is removed whatever ends the stop meanwhile, so
+	// that no unit or file of a stopped activation socket stays behind.
+	if err := a.Remove(context.WithoutCancel(ctx), cfg.StopTimeout); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	if interrupted != nil {
+		return fmt.Errorf("%s: stopped, %w", name, interrupted)
+	}
+	// Nothing accepts on its sockets any more, which stopped sees at once.
+	return t.stopped(ctx, cfg, dir, e)
+}
+
+// activationEnding returns what follows the activation socket of dir
+// stopping: for `up --restart`, what up prepared (see UpRestart), checked
+// already; for a restart, a new one, or a daemon if the settings now say
+// so, prepared now from its arm record (see replacement), so that invalid
+// or not allowed settings or rules leave it running; a restart replaces
+// it whether or not a container of its workspace runs, which it cannot
+// tell. Its arm record gone, or unreadable, is an error.
+func (t *term) activationEnding(cfg Config, dir string) (ending, error) {
+	if cfg.up != nil {
+		return ending{kind: startNew, up: cfg.up}, nil
+	}
+	if cfg.Restart == nil {
+		return ending{kind: justStop}, nil
+	}
+	name := hostterm.Display(dir)
+	record, found, err := lookupActivation(dir, cfg.UnitDir)
+	if err != nil {
+		return ending{}, fmt.Errorf("%s: %w; the activation socket keeps running", name, err)
+	}
+	if !found {
+		return ending{}, fmt.Errorf("%s: no activation socket to restart", name)
+	}
+	info := activationInfo(record)
+	return t.replacement(cfg, dir, &info, "the activation socket")
+}
+
+// whatOfRequests returns what becomes of the n running request processes
+// of the activation socket named name: Kill or Wait, as cfg.Answer, or
+// the human, says. Leaving the activation socket running, or no human to
+// ask, is an error.
+func (t *term) whatOfRequests(ctx context.Context, cfg Config, name string, n int) (Answer, error) {
+	if cfg.Answer != Ask {
+		return cfg.Answer, nil
+	}
+	if !cfg.Terminal {
+		return Ask, fmt.Errorf("%s runs requests: give --kill or --wait to stop it", name)
+	}
+	// A request process does not say what it runs.
+	fmt.Fprintf(t.out, "%s runs %d requests\n", name, n)
+	text, err := t.pick(ctx, "k kills them, w waits for them to finish, q leaves the activation socket running [k/w/q] ? ", "kwq", nil)
+	switch {
+	case errors.Is(err, errInterrupted):
+		return Ask, fmt.Errorf("%w: %s left running", err, name)
+	case err != nil || text == "q":
+		return Ask, fmt.Errorf("%s left running", name)
+	case text == "k":
+		return Kill, nil
+	}
+	return Wait, nil
+}
+
+// killRequests stops the request processes of a, stopped, that still
+// run: those it lists now, as no new one starts.
+func (t *term) killRequests(ctx context.Context, cfg Config, a launch.ActivationSocket) error {
+	requests, err := a.RequestProcesses(ctx, cfg.StopTimeout)
+	if err != nil {
+		return err
+	}
+	return launch.StopRequestProcesses(ctx, cfg.StopTimeout, requests)
+}
+
+// requestPoll is how often a stop waiting for the request processes of a
+// stopped activation socket lists them again.
+const requestPoll = 100 * time.Millisecond
+
+// waitRequests waits until none of the request processes of a, stopped,
+// runs, listing them every requestPoll. On a terminal, Ctrl+C asks
+// whether to kill what still runs; ending the stop otherwise (ctx, or
+// Ctrl+C without a terminal) ends the wait with errInterrupted, the
+// requests finishing on their own.
+func (t *term) waitRequests(ctx context.Context, cfg Config, a launch.ActivationSocket, name string) error {
+	hint := ""
+	if cfg.Terminal {
+		hint = " (Ctrl+C asks again)"
+	}
+	tick := time.NewTicker(requestPoll)
+	defer tick.Stop()
+	for {
+		fmt.Fprintf(t.out, "%s: waiting for the running requests to finish%s\n", name, hint)
+	wait:
+		for {
+			requests, err := a.RequestProcesses(ctx, cfg.StopTimeout)
+			if ctx.Err() != nil {
+				return fmt.Errorf("%w: its requests finish on their own", errInterrupted)
+			}
+			if err != nil {
+				return err
+			}
+			if len(requests) == 0 {
+				return nil
+			}
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("%w: its requests finish on their own", errInterrupted)
+			case <-t.interrupts:
+				break wait
+			case <-tick.C:
+			}
+		}
+		if !cfg.Terminal {
+			return fmt.Errorf("%w: its requests finish on their own", errInterrupted)
+		}
+		text, err := t.pick(ctx, "k kills what still runs, w keeps waiting [k/w] ? ", "kw", nil)
+		switch {
+		case err != nil:
+			return fmt.Errorf("%w: its requests finish on their own", errInterrupted)
+		case text == "k":
+			return t.killRequests(ctx, cfg, a)
+		}
+	}
 }
 
 // stopDaemon stops the daemon on the approval socket socket, holding its
@@ -391,13 +666,27 @@ func (t *term) ending(ctx context.Context, cfg Config, dir string, info *protoco
 	if stopped {
 		return ending{kind: notRunning}, nil
 	}
+	return t.replacement(cfg, dir, info, "the daemon")
+}
+
+// replacement is the ending of a restart that starts a new daemon, or
+// activation socket, in place of the one of dir, which said info of
+// itself (see activationInfo for an activation socket), what naming it in
+// the errors: for the workspace and container workspace info names, with
+// the settings cfg.Restart resolves for that workspace now and the
+// container selector of info, prepared and checked in the allow store,
+// so that invalid or not allowed settings or rules leave the old one
+// running; the changes name what the settings change of info. The new
+// launch.Config carries cfg.BuildVersion.
+func (t *term) replacement(cfg Config, dir string, info *protocol.DaemonInfo, what string) (ending, error) {
+	r, name := cfg.Restart, hostterm.Display(dir)
 	s, err := r.Settings(info.Workspace, info.Settings)
 	if err != nil {
-		return ending{}, fmt.Errorf("%s: %w; the daemon keeps running", name, err)
+		return ending{}, fmt.Errorf("%s: %w; %s keeps running", name, err, what)
 	}
 	workspaceSettings, err := r.WorkspaceSettings(info.Workspace)
 	if err != nil {
-		return ending{}, fmt.Errorf("%s: %w; the daemon keeps running", name, err)
+		return ending{}, fmt.Errorf("%s: %w; %s keeps running", name, err, what)
 	}
 	t.warnIgnoredRules(s)
 	t.warnIgnoredSelector(s)
@@ -410,9 +699,10 @@ func (t *term) ending(ctx context.Context, cfg Config, dir string, info *protoco
 		Allows:             r.Allows,
 		WorkspaceSettings:  workspaceSettings,
 		Settings:           s.Settings,
+		BuildVersion:       cfg.BuildVersion,
 	})
 	if err != nil {
-		return ending{}, fmt.Errorf("%s: %w; the daemon keeps running", name, err)
+		return ending{}, fmt.Errorf("%s: %w; %s keeps running", name, err, what)
 	}
 	return ending{kind: startNew, up: p, changes: changes(info, s.Settings)}, nil
 }

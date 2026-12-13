@@ -2136,15 +2136,18 @@ func TestParseStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	const stopTimeout = 10 * time.Second // the default
+	// The unit directory of the user service manager, where up puts the
+	// units of an activation socket.
+	const unitDir = "/run/user/1000/systemd/user"
 	for _, tt := range []struct {
 		args []string
 		want stop.Config
 	}{
-		{nil, stop.Config{Root: "/run/user/1000/hostrunner", Cwd: cwd, Commands: stop.Commands{StopTimeout: stopTimeout}}},
-		{[]string{"--dir", "/run/user/1000/hostrunner/abc"}, stop.Config{Dir: "/run/user/1000/hostrunner/abc", Cwd: cwd, Commands: stop.Commands{StopTimeout: stopTimeout}}},
-		{[]string{"--all"}, stop.Config{Root: "/run/user/1000/hostrunner", All: true, Cwd: cwd, Commands: stop.Commands{StopTimeout: stopTimeout}}},
-		{[]string{"--choose", "--kill"}, stop.Config{Root: "/run/user/1000/hostrunner", Choose: true, Cwd: cwd, Commands: stop.Commands{Answer: stop.Kill, StopTimeout: stopTimeout}}},
-		{[]string{"--wait"}, stop.Config{Root: "/run/user/1000/hostrunner", Cwd: cwd, Commands: stop.Commands{Answer: stop.Wait, StopTimeout: stopTimeout}}},
+		{nil, stop.Config{Root: "/run/user/1000/hostrunner", Cwd: cwd, UnitDir: unitDir, Commands: stop.Commands{StopTimeout: stopTimeout}}},
+		{[]string{"--dir", "/run/user/1000/hostrunner/abc"}, stop.Config{Dir: "/run/user/1000/hostrunner/abc", Cwd: cwd, UnitDir: unitDir, Commands: stop.Commands{StopTimeout: stopTimeout}}},
+		{[]string{"--all"}, stop.Config{Root: "/run/user/1000/hostrunner", All: true, Cwd: cwd, UnitDir: unitDir, Commands: stop.Commands{StopTimeout: stopTimeout}}},
+		{[]string{"--choose", "--kill"}, stop.Config{Root: "/run/user/1000/hostrunner", Choose: true, Cwd: cwd, UnitDir: unitDir, Commands: stop.Commands{Answer: stop.Kill, StopTimeout: stopTimeout}}},
+		{[]string{"--wait"}, stop.Config{Root: "/run/user/1000/hostrunner", Cwd: cwd, UnitDir: unitDir, Commands: stop.Commands{Answer: stop.Wait, StopTimeout: stopTimeout}}},
 	} {
 		got, err := parseStop("stop", tt.args, "/bin/hostrunner", xdgEnv, io.Discard)
 		if err != nil {
@@ -2180,8 +2183,9 @@ func TestParseStopNeedsARuntimeRootWithoutDir(t *testing.T) {
 	if _, err := parseStop("stop", nil, "/bin/hostrunner", noEnv, io.Discard); !errors.Is(err, errNoRuntimeRoot) {
 		t.Fatalf("got %v, want it to need a runtime root or --dir", err)
 	}
-	if _, err := parseStop("stop", []string{"--dir", "/d"}, "/bin/hostrunner", noEnv, io.Discard); err != nil {
-		t.Fatalf("--dir: %v", err)
+	// Nor is there a unit directory to find activation sockets in.
+	if got, err := parseStop("stop", []string{"--dir", "/d"}, "/bin/hostrunner", noEnv, io.Discard); err != nil || got.UnitDir != "" {
+		t.Fatalf("--dir: got the unit directory %q, %v; want none", got.UnitDir, err)
 	}
 	if got, err := parseStop("stop", []string{"--runtime-root", "/r"}, "/bin/hostrunner", noEnv, io.Discard); err != nil || got.Root != "/r" {
 		t.Fatalf("--runtime-root: got %q, %v; want /r", got.Root, err)

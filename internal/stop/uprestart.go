@@ -3,17 +3,28 @@ package stop
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"os"
 
+	"github.com/kravlab/hostrunner/internal/activation"
+	"github.com/kravlab/hostrunner/internal/hostterm"
 	"github.com/kravlab/hostrunner/internal/launch"
 )
 
 // UpRestart is `hostrunner up --restart`: as launch.Up, but a daemon
 // serving up.Dir, whatever its rules and whether its container runs, is
 // first stopped as Run stops it, its commands treated as commands says,
-// and then replaced by one for up. Invalid rules, rules or settings that
-// are not allowed (see launch.PrepareAllowed), or a busy daemon
-// nobody says what to do with, leave the daemon running.
+// and then replaced by one for up. An activation socket `up` installed
+// for up.Dir (see activation.Lookup, in the unit directory of
+// $XDG_RUNTIME_DIR, where up installs it) is looked for first, before any
+// connection to its socket, which would start a request process: it is
+// stopped and removed as Run stops it, its running request processes
+// treated as commands says, and then up runs in its place (see
+// launch.Prepared.UpLocked), installing a new one or starting a daemon as
+// up's process setting says. Invalid rules, rules or settings that are
+// not allowed (see launch.PrepareAllowed), or a busy daemon or activation
+// socket nobody says what to do with, leave it running.
 func UpRestart(ctx context.Context, up launch.Config, commands Commands, in io.Reader, out io.Writer) error {
 	commands = commands.withStopTimeout()
 	p, err := launch.PrepareAllowed(up)
@@ -21,8 +32,22 @@ func UpRestart(ctx context.Context, up launch.Config, commands Commands, in io.R
 		return err
 	}
 	cfg := Config{Dir: up.Dir, Commands: commands, up: p}
+	// up installs and removes activation sockets in the unit directory of
+	// $XDG_RUNTIME_DIR (see launch.UpLocked); unset, it installed none.
+	if unitDir, err := activation.UnitDir(os.Getenv("XDG_RUNTIME_DIR")); err == nil {
+		cfg.UnitDir = unitDir
+	}
 	t := &term{in: in, out: out, interrupts: commands.Interrupts}
 	defer t.close()
+	// Looked for before any connection to Socket(up.Dir), which would
+	// start a request process of an activation socket.
+	_, found, err := lookupActivation(up.Dir, cfg.UnitDir)
+	if err != nil {
+		return fmt.Errorf("%s: %w; the activation socket keeps running", hostterm.Display(up.Dir), err)
+	}
+	if found {
+		return t.stopActivation(ctx, cfg, up.Dir)
+	}
 	err = t.stopDaemon(ctx, cfg, launch.ApprovalSocket(up.Dir))
 	if errors.Is(err, errGone) {
 		// No daemon to replace: as up, with what was prepared and

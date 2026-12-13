@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -11,25 +12,84 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/kravlab/hostrunner/internal/activation"
 	"github.com/kravlab/hostrunner/internal/activation/activationtest"
+	"github.com/kravlab/hostrunner/internal/allow"
 	"github.com/kravlab/hostrunner/internal/settings"
+	"github.com/kravlab/hostrunner/internal/transport"
 )
 
-// perRequestConfig is fakeConfig with process: per-request, the fake
+// perRequestConfig is fakeConfig with process: per-request and the default
+// stop timeout, the fake
 // systemctl first on PATH and XDG_RUNTIME_DIR a directory of its own, whose
 // systemd/user is the unit directory, returned too.
 func perRequestConfig(t *testing.T) (Config, *activationtest.Systemctl, string) {
 	t.Helper()
 	cfg := fakeConfig(t, "serve")
 	cfg.Process = settings.ProcessPerRequest
+	cfg.StopTimeout = settings.DefaultStopTimeout
 	runtime := shortDir(t)
 	t.Setenv("XDG_RUNTIME_DIR", runtime)
 	return cfg, activationtest.Install(t), filepath.Join(runtime, "systemd", "user")
+}
+
+// requestEnv, set to a file, makes the test binary, started by an activator
+// of the fake systemctl as `<it> request --runtime-dir <dir>`, act as a
+// request process (see runFakeRequest), which appends its pid to that file.
+const requestEnv = "HOSTRUNNER_LAUNCH_TEST_REQUEST"
+
+// requestLifetime bounds a fake request process a test failed to end.
+const requestLifetime = 2 * time.Minute
+
+// runFakeRequest is the process a requestEnv test binary runs: it appends
+// its pid to the file requestEnv names, then exits once its connection,
+// fd 3, closes, or after requestLifetime.
+func runFakeRequest() {
+	appendLine(os.Getenv(requestEnv), strconv.Itoa(os.Getpid()))
+	closed := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, os.NewFile(3, "connection"))
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(requestLifetime):
+	}
+	os.Exit(0)
+}
+
+// startedRequests makes every request process started from now on record
+// its pid (see requestEnv) and returns the file it records it in.
+func startedRequests(t *testing.T) string {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "requests")
+	t.Setenv(requestEnv, file)
+	return file
+}
+
+// waitRequests waits, for 5 s at most, until n request processes recorded
+// their pid in file (see startedRequests), and returns their pids.
+func waitRequests(t *testing.T, file string, n int) []int {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if got := lines(t, file); len(got) >= n {
+			pids := make([]int, len(got))
+			for i, l := range got {
+				pids[i], _ = strconv.Atoi(l)
+			}
+			return pids
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("request processes %q, want %d", lines(t, file), n)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 // assertNoDaemon fails unless no daemon was started for cfg: none recorded
@@ -123,6 +183,25 @@ func TestUpWithProcessPerRequestWritesTheEnvironmentAndTheArmRecordBesideTheRunt
 	}
 }
 
+// The arm record names the workspace and the container workspace of the up
+// and the build version of its hostrunner, which stop reads to find what
+// belongs to a workspace.
+func TestUpWithProcessPerRequestRecordsTheWorkspacesAndTheBuildVersion(t *testing.T) {
+	cfg, _, _ := perRequestConfig(t)
+	cfg.BuildVersion = "v1.2.3"
+	if err := Up(context.Background(), cfg); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	record, err := activation.ReadRecord(activation.RecordFile(cfg.Dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.Workspace != "/home/u/app" || record.ContainerWorkspace != "/workspaces/app" || record.BuildVersion != "v1.2.3" {
+		t.Errorf("arm record workspace %q, container workspace %q, build version %q; want /home/u/app, /workspaces/app, v1.2.3",
+			record.Workspace, record.ContainerWorkspace, record.BuildVersion)
+	}
+}
+
 // A runtime directory reached through a symbolic link has its environment
 // file, arm record and copy of the allowed rules beside its target, where
 // the allow store keys it, so that the request processes and hostrunner
@@ -158,6 +237,52 @@ func TestUpWithProcessPerRequestWritesTheFilesBesideTheTargetOfALinkedRuntimeDir
 		if _, err := os.Lstat(name); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("beside the link of the runtime directory, %s: %v; want it missing", name, err)
 		}
+	}
+}
+
+// Every spelling of a runtime directory names the same units, so a runtime
+// directory reached through a symbolic link has the units, and the start of
+// its activation socket, named by its target; the socket listens where up
+// was given it.
+func TestUpWithProcessPerRequestNamesTheUnitsByTheTargetOfALinkedRuntimeDir(t *testing.T) {
+	cfg, systemctl, unitDir := perRequestConfig(t)
+	target, link := cfg.Dir, cfg.Dir+"-link"
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	real, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Dir = link
+	if err := Up(context.Background(), cfg); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	wantSocket, wantService := activation.SocketUnit(real), activation.ServiceUnit(real)
+	units, err := os.ReadDir(unitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, u := range units {
+		names = append(names, u.Name())
+	}
+	if want := []string{wantSocket, wantService}; !slices.Equal(names, want) {
+		t.Errorf("unit files %q, want %q", names, want)
+	}
+	if got, want := systemctl.Calls(), [][]string{{"--user", "daemon-reload"}, {"--user", "start", wantSocket}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("systemctl calls %q, want %q", got, want)
+	}
+	socketUnit, err := os.ReadFile(filepath.Join(unitDir, wantSocket))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "ListenStream=" + Socket(link) + "\n"; !strings.Contains(string(socketUnit), want) {
+		t.Errorf(".socket unit file:\n%s\nwant it to hold %q", socketUnit, want)
 	}
 }
 
@@ -292,7 +417,34 @@ func TestUpWithProcessPerRequestKeepsTheExitErrorOfAFailingSystemctlInspectable(
 	}
 }
 
-func TestUpWithProcessPerRequestFailsWhileADaemonServesTheRuntimeDir(t *testing.T) {
+// assertActivationSocketServes fails unless the activation socket of cfg,
+// alone, serves its runtime directory: its units and arm record are there,
+// its activator listens on the socket, and no daemon answers on the
+// approval socket.
+func assertActivationSocketServes(t *testing.T, cfg Config, systemctl *activationtest.Systemctl, unitDir string) {
+	t.Helper()
+	base, err := allow.Canonical(cfg.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := activation.Lookup(base, unitDir); err != nil || !found {
+		t.Errorf("activation.Lookup: found %v, %v; want the units and the arm record", found, err)
+	}
+	if !systemctl.ActivatorRunning(activation.SocketUnit(base)) {
+		t.Error("no activator runs for the activation socket")
+	}
+	if info, err := os.Lstat(Socket(cfg.Dir)); err != nil || info.Mode().Type() != os.ModeSocket {
+		t.Errorf("socket %s: %v, %v; want a socket", Socket(cfg.Dir), info, err)
+	}
+	if listening(context.Background(), ApprovalSocket(cfg.Dir)) {
+		t.Error("a daemon still answers on the approval socket")
+	}
+}
+
+// With allowed rules, a daemon serving the runtime directory is armed with
+// process: per-request, steps aside for it, and the activation socket
+// replaces it, without a human.
+func TestUpWithProcessPerRequestReplacesADaemonServingTheRuntimeDir(t *testing.T) {
 	cfg, systemctl, unitDir := perRequestConfig(t)
 	own := cfg
 	own.Process = settings.ProcessOwn
@@ -301,60 +453,190 @@ func TestUpWithProcessPerRequestFailsWhileADaemonServesTheRuntimeDir(t *testing.
 	}
 	pid := onlyPid(t, cfg.Dir)
 
-	err := Up(context.Background(), cfg)
-	want := "a daemon serves the runtime directory " + cfg.Dir + ": stop it first (hostrunner stop --dir " + cfg.Dir + ")"
-	if err == nil || !strings.Contains(err.Error(), want) {
-		t.Fatalf("Up: %v, want it to say %q", err, want)
+	if err := Up(context.Background(), cfg); err != nil {
+		t.Fatalf("Up: %v", err)
 	}
-	if _, err := os.Lstat(unitDir); !os.IsNotExist(err) {
-		t.Errorf("unit directory: %v, want none written", err)
+	if got, _ := os.ReadFile(filepath.Join(cfg.Dir, "fake.armed")); string(got) != "armed\nstep aside\n" {
+		t.Errorf("arms %q, want the arm of own, then the step aside for per-request", got)
 	}
-	for _, path := range []string{cfg.Dir + ".env", cfg.Dir + ".arm.json"} {
-		if _, err := os.Lstat(path); !os.IsNotExist(err) {
-			t.Errorf("%s: %v, want none written", path, err)
-		}
+	waitGone(t, pid)
+	assertActivationSocketServes(t, cfg, systemctl, unitDir)
+}
+
+// With rules not allowed, a daemon serving allowed rules keeps serving them,
+// as with process own or shared: it is armed with what it serves, which
+// holds no process, up says so and records the pending request, and no
+// activation socket is installed.
+func TestUpWithProcessPerRequestKeepsADaemonServingAllowedRulesForRulesNotAllowed(t *testing.T) {
+	cfg, systemctl, unitDir := perRequestConfig(t)
+	own := cfg
+	own.Process = settings.ProcessOwn
+	if err := Up(context.Background(), own); err != nil {
+		t.Fatalf("Up with process own: %v", err)
+	}
+	pid := onlyPid(t, cfg.Dir)
+	if err := os.WriteFile(cfg.RulesFile, []byte(gitStatusRules), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stderr strings.Builder
+	cfg.Stderr = &stderr
+
+	if err := Up(context.Background(), cfg); err != nil {
+		t.Fatalf("Up of rules not allowed: %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(cfg.Dir, "fake.armed")); string(got) != "armed\narmed\n" {
+		t.Errorf("arms %q, want the running daemon armed again", got)
+	}
+	if want := "; the daemon keeps serving the allowed rules (digest missing)\n"; !strings.HasSuffix(stderr.String(), want) {
+		t.Errorf("stderr %q, want it to end with %q", stderr.String(), want)
+	}
+	if _, ok, err := pendingOf(t, cfg); err != nil || !ok {
+		t.Errorf("Pending = %v, %v, want the request recorded", ok, err)
 	}
 	if calls := systemctl.Calls(); len(calls) != 0 {
 		t.Errorf("systemctl calls %q, want none", calls)
+	}
+	if _, err := os.Lstat(unitDir); !os.IsNotExist(err) {
+		t.Errorf("unit directory: %v, want none written", err)
 	}
 	if onlyPid(t, cfg.Dir) != pid || !alivePid(pid) {
 		t.Error("the daemon did not keep running")
 	}
 }
 
-// The refusal does not depend on the allow: with rules not allowed, a daemon
-// serving allowed rules is neither armed (and so kept) nor does the up
-// succeed; it fails as with allowed rules.
-func TestUpWithProcessPerRequestFailsWhileADaemonServesTheRuntimeDirAlsoForRulesNotAllowed(t *testing.T) {
+// With allowed rules, up with process own stops the activation socket of
+// the runtime directory as a drain and removes it before it starts the
+// daemon: its units and the files beside the runtime directory are gone,
+// the daemon serves, and the request process running meanwhile is not
+// killed; up itself starts none.
+func TestUpWithProcessOwnReplacesTheActivationSocketOfTheRuntimeDir(t *testing.T) {
 	cfg, systemctl, unitDir := perRequestConfig(t)
+	requests := startedRequests(t)
+	if err := Up(context.Background(), cfg); err != nil {
+		t.Fatalf("Up with process per-request: %v", err)
+	}
+	conn, err := transport.Unix{Path: Socket(cfg.Dir)}.Dial(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	request := waitRequests(t, requests, 1)[0]
 	own := cfg
 	own.Process = settings.ProcessOwn
+
 	if err := Up(context.Background(), own); err != nil {
-		t.Fatalf("Up with process own: %v", err)
+		t.Fatalf("Up with process own: %v; request log %s", err, systemctl.RequestLog())
 	}
-	pid := onlyPid(t, cfg.Dir)
-	armsBefore := lines(t, filepath.Join(cfg.Dir, "fake.armed"))
-	if err := os.WriteFile(cfg.RulesFile, []byte(gitStatusRules), 0o644); err != nil {
+	if units, err := os.ReadDir(unitDir); err != nil || len(units) != 0 {
+		t.Errorf("unit files %v, %v; want none", units, err)
+	}
+	for _, path := range []string{activation.EnvFile(cfg.Dir), activation.RecordFile(cfg.Dir), activation.RulesCopyFile(cfg.Dir)} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s: %v, want it removed", path, err)
+		}
+	}
+	onlyPid(t, cfg.Dir)
+	if !listening(context.Background(), ApprovalSocket(cfg.Dir)) {
+		t.Error("no daemon answers on the approval socket")
+	}
+	if !alivePid(request) {
+		t.Error("the running request process was killed")
+	}
+	if got := lines(t, requests); len(got) != 1 {
+		t.Errorf("request processes %q, want only the one of the test", got)
+	}
+}
+
+// With rules not allowed, up with process own leaves the activation socket
+// of the runtime directory as it is and fails with a *NotAllowedError.
+func TestUpWithProcessOwnOfRulesNotAllowedKeepsTheActivationSocketOfTheRuntimeDir(t *testing.T) {
+	cfg, systemctl, unitDir := perRequestConfig(t)
+	if err := Up(context.Background(), cfg); err != nil {
+		t.Fatalf("Up with process per-request: %v", err)
+	}
+	callsBefore := systemctl.Calls()
+	own := cfg
+	own.Process = settings.ProcessOwn
+	if err := os.WriteFile(own.RulesFile, []byte(gitStatusRules), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	err := Up(context.Background(), cfg)
-	want := "a daemon serves the runtime directory " + cfg.Dir + ": stop it first (hostrunner stop --dir " + cfg.Dir + ")"
-	if err == nil || !strings.Contains(err.Error(), want) {
-		t.Fatalf("Up: %v, want it to say %q", err, want)
+	err := Up(context.Background(), own)
+	if _, ok := errors.AsType[*NotAllowedError](err); !ok {
+		t.Fatalf("Up with process own: %v, want a *NotAllowedError", err)
 	}
-	if got := lines(t, filepath.Join(cfg.Dir, "fake.armed")); !slices.Equal(got, armsBefore) {
-		t.Errorf("arms %q, want %q: the daemon must not be armed", got, armsBefore)
+	if got := systemctl.Calls(); !reflect.DeepEqual(got, callsBefore) {
+		t.Errorf("systemctl calls %q, want only those of the per-request up %q", got, callsBefore)
 	}
-	if calls := systemctl.Calls(); len(calls) != 0 {
-		t.Errorf("systemctl calls %q, want none", calls)
+	assertNoDaemon(t, cfg)
+	assertActivationSocketServes(t, cfg, systemctl, unitDir)
+	if _, err := os.Lstat(activation.EnvFile(cfg.Dir)); err != nil {
+		t.Errorf("environment file: %v, want it kept", err)
 	}
-	if _, err := os.Lstat(unitDir); !os.IsNotExist(err) {
-		t.Errorf("unit directory: %v, want none written", err)
+}
+
+// up with process: per-request makes no connection to the socket of the
+// activation socket an earlier up installed, which would start a request
+// process.
+func TestUpWithProcessPerRequestStartsNoRequestProcessOfTheActivationSocketOfTheRuntimeDir(t *testing.T) {
+	cfg, systemctl, _ := perRequestConfig(t)
+	requests := startedRequests(t)
+	if err := Up(context.Background(), cfg); err != nil {
+		t.Fatalf("first Up: %v", err)
 	}
-	if onlyPid(t, cfg.Dir) != pid || !alivePid(pid) {
-		t.Error("the daemon did not keep running")
+
+	if err := Up(context.Background(), cfg); err != nil {
+		t.Fatalf("second Up: %v; request log %s", err, systemctl.RequestLog())
 	}
+	// A request process starts once the activator accepted the connection,
+	// which may be after up returned.
+	time.Sleep(500 * time.Millisecond)
+	if got := lines(t, requests); len(got) != 0 {
+		t.Errorf("request processes %q started, want none", got)
+	}
+}
+
+// ups that change process from shared to per-request and back, with the
+// real hostrunner, leave exactly one of a daemon and an activation socket
+// serving the runtime directory each time, without a human.
+func TestUpsChangingProcessBetweenSharedAndPerRequestLeaveOneServing(t *testing.T) {
+	cfg := sharedConfigs(t, mustHostrunner(t), sharedRules)[0]
+	cfg.StopTimeout = settings.DefaultStopTimeout
+	runtime := shortDir(t)
+	t.Setenv("XDG_RUNTIME_DIR", runtime)
+	systemctl, unitDir := activationtest.Install(t), filepath.Join(runtime, "systemd", "user")
+	perRequest := cfg
+	perRequest.Process = settings.ProcessPerRequest
+	assertDaemonServes := func(t *testing.T) {
+		t.Helper()
+		if units, err := os.ReadDir(unitDir); err != nil && !errors.Is(err, os.ErrNotExist) || len(units) != 0 {
+			t.Errorf("unit files %v, %v; want none", units, err)
+		}
+		if base, err := allow.Canonical(cfg.Dir); err != nil || systemctl.ActivatorRunning(activation.SocketUnit(base)) {
+			t.Errorf("an activator still runs for the activation socket (%v)", err)
+		}
+		if !listening(context.Background(), ApprovalSocket(cfg.Dir)) {
+			t.Error("no daemon answers on the approval socket")
+		}
+		if got, code := runIn(t, cfg, "pwd"); got != cfg.Workspace+"\n" || code != 0 {
+			t.Errorf("pwd: got %q, exit %d; want %q, exit 0", got, code, cfg.Workspace+"\n")
+		}
+	}
+
+	if err := Up(context.Background(), cfg); err != nil {
+		t.Fatalf("Up with process shared: %v", err)
+	}
+	assertDaemonServes(t)
+	shared := servingPid(t, cfg)
+	if err := Up(context.Background(), perRequest); err != nil {
+		t.Fatalf("Up with process per-request: %v", err)
+	}
+	waitGone(t, shared)
+	assertActivationSocketServes(t, perRequest, systemctl, unitDir)
+	if err := Up(context.Background(), cfg); err != nil {
+		t.Fatalf("Up with process shared again: %v; request log %s", err, systemctl.RequestLog())
+	}
+	assertDaemonServes(t)
 }
 
 // up with process: per-request keeps the rules it armed with twice, both

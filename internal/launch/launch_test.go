@@ -78,6 +78,8 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 		os.Exit(0)
+	case os.Getenv(requestEnv) != "" && len(os.Args) > 1 && os.Args[1] == "request":
+		runFakeRequest()
 	case os.Getenv(fakeDaemonEnv) != "":
 		runFakeDaemon(os.Getenv(fakeDaemonEnv))
 		return

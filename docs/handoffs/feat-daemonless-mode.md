@@ -334,3 +334,161 @@ for any failure the live e2e shows.
 - Reviewed commit: `93aae13`
 - Fix decision: Fix all confirmed findings
 - Fix commits: `de5378c`
+
+# Handoff: #177 (stop, restart and mode change)
+
+- Branch: `feat/daemonless-mode`
+- Fixed point: `efc29d4` (docs(handoff): record the #176 review).
+- Spec: #174 and `docs/adr/0014-per-request-process.md` (status:
+  proposed). Ticket: #177. Left to the sibling tickets: #178 (approvals,
+  the approval session list), #179 (README, e2e, ADR accepted).
+- Plan: decisions D1 to D9 and test seams S1 (the fake `systemctl`), S2
+  (`launch.Up`), S3 (`stop.Run`, `stop.UpRestart`) and S4 (the
+  hostrunner binary with the client), agreed in the session; the plan
+  file was a session scratch file and is not in the repository.
+
+## What was built
+
+- `internal/activation/activationtest` (the fake `systemctl`): `stop` of
+  the `.socket` unit (the activator closes its listener, removes the
+  socket file only with `RemoveOnStop=yes`, waits for its request
+  processes, exits; a unit with no file is "not loaded", exit 5),
+  `list-units --plain --no-legend --full <patterns>`, `stop` of
+  instances (SIGTERM, then SIGKILL after 5 s), `Instances`,
+  `ActivatorRunning` and `FailStop` for tests. An instance whose
+  request process exits non-zero is listed as `failed`.
+- `internal/activation`:
+  - the units are named by the canonical runtime dir
+    (`allow.Canonical`), like the files beside it (D1);
+  - `Record` gains `workspace`, `container_workspace` and
+    `build_version`; `RecordVersion` stays 1 (D8);
+  - `Lookup(dir, unitDir)` and `Find(root, unitDir)`: an activation
+    socket is an arm record whose `.socket` unit file exists;
+  - `InstancePattern`, `RemoveUnits`, `RemoveFiles` (the env file, the
+    record and the rules copy; missing files are fine).
+- `internal/launch`:
+  - `ActivationSocket` (`NewActivationSocket`, `RequestProcesses`,
+    `Stop`, `Remove`) and `StopRequestProcesses`. `RequestProcesses`
+    counts only live instances (active, activating, deactivating,
+    reloading; user's decision). `Remove` removes the units, reloads
+    the service manager, removes the files, then waits until the socket
+    file is gone (D2).
+  - `UpLocked` with process per-request calls `stepAsideDaemon` first:
+    a daemon answering on the approval socket is armed with up's
+    settings, steps aside, and up waits until it has stopped (D4). With
+    own or shared it calls `endActivationSocket` first: an activation
+    socket up installed is stopped as a drain and removed before any
+    connection to the socket (D5). `refuseServingDaemon` is gone.
+- `internal/stop`:
+  - `stop`, `--wait`, `--kill`, `restart`, `--all`, `--choose` and
+    `--dir` find activation sockets as well as daemons (`choose`
+    merges `daemonlist.List` and `activation.Find`; with `--dir` a
+    daemon wins). `stopActivation`: under the dir lock, list the live
+    request processes, ask k/w/q as for a daemon ("<dir> runs N
+    requests"; without a terminal: "give --kill or --wait"), stop the
+    socket, kill or wait for the requests, remove (D3).
+  - `restart` always creates the activation socket again with the
+    current settings of the record's workspace (D7).
+  - `UpRestart` (`up --restart`) looks for an activation socket before
+    any connection to the socket and stops it as `stop` does, then runs
+    up in its place (D6).
+- `cmd/hostrunner`: `parseStop` sets the unit dir from
+  `XDG_RUNTIME_DIR`; `up` passes the build version for the record.
+- Tests: S1 in `activationtest_test.go`; S2 in
+  `internal/launch/perrequest_test.go`; S3 in
+  `internal/stop/activation_test.go` and `uprestart_test.go`; S4 in
+  `cmd/hostrunner/request_process_test.go` (a command running during
+  `stop --wait` finishes; a new run after a stop gets the same 125 and
+  message as with no daemon; `stop --kill` ends the request process; no
+  socket file is left).
+- Docs: ADR 0014 (the consequence on a daemon answering during `up`)
+  and CONTEXT.md (Step aside, Restart, Drain) (D9).
+
+## Problems found and what was decided
+
+- Stopping an `Accept=yes` socket does not stop its running instances
+  (systemd gives an instance only `After=` and `TriggeredBy=` on its
+  socket), so a stop is a drain by itself; `--kill` stops the listed
+  instances by name.
+- A failed request process stays listed by `list-units` as `failed`;
+  counting it made `stop --wait` wait for ever. Only live instances are
+  counted (user's decision).
+- The open item of #175 (`Up` records the pending request before
+  `refuseServingDaemon`): with the refusal gone, a per-request `up` of
+  rules not allowed goes through `keepAllowed` like own and shared and
+  records the request; an allowed `up` records none.
+- A flaky test unrelated to #177,
+  `TestServeServesAChangeOfMountsOnlyOnceAllowed` (a non-atomic rules
+  write in the test), failed once; it is #209.
+
+## Deviations and decisions made during implementation
+
+- An interrupted `stop --wait` (Ctrl+C, then neither kill nor wait)
+  still removes the units and the files and says the requests finish on
+  their own: decided in the session, not asked separately.
+- In per-request mode `WaitStopped` dials `Socket(dir)` once, only
+  after a daemon stepped aside, while that socket is still the
+  daemon's. A daemon that takes a per-request arm without stepping aside
+  fails the up.
+- The D5 drain lives in `UpLocked`, so it also runs under `restart` and
+  `up --restart`, where it finds nothing.
+- `UpRestart` reads `XDG_RUNTIME_DIR` itself, as `launch.UpLocked`
+  does, instead of taking the unit dir from main; an invalid value is
+  ignored and no activation socket is looked for.
+- The ADR's rejected option "no copy of the allowed rules" still ends
+  "`up` still fails on rules not allowed", which is about that option
+  and was left as is.
+- TDD: most tests cover code written with an earlier test of the same
+  step; their RED was shown by temporary mutations. Subagents wrote the
+  code; two of them once wrote a file outside the edit tools (a
+  `python3` import edit in `perrequest_test.go`, an empty heredoc to
+  `uprestart_test.go`); the results were checked.
+
+## Risks: what the reviewer should check
+
+- The fake `systemctl` differs from systemd: it signals one pid, not
+  the cgroup; its instance names differ from systemd's; its
+  `list-units` states are simplified; only the exact text
+  `RemoveOnStop=yes` counts; a unit is looked up by its file only; a
+  repeated `start` starts a second activator. The live systemd path has
+  still not run (see the risks of #175).
+- A plain stop and `up --restart` look the activation socket up before
+  they take the dir lock; a concurrent `up` can change it in between.
+- `Find` hides the errors of the records it cannot read; records written
+  before this ticket lack `workspace`, so `restart` of them resolves the
+  settings of an empty workspace.
+- `ListenStream` names the runtime dir as given while the unit names use
+  its canonical path.
+- The `--all` summary still says "N of M daemons not stopped" when
+  activation sockets are among them.
+- After a drain, running request processes keep going while their env,
+  record and rules-copy files are removed; this assumes they read them
+  only at start.
+- If something other than a daemon answers on the approval socket while
+  an activation socket exists, `stepAsideDaemon` arms it.
+- The launch methods of `ActivationSocket` are tested only through S2
+  and S3; S4 test 3 relies on a 0.5 s sleep in its command, and "the
+  client" in S4 is `client.Run` in the test process, as in the existing
+  harness.
+- `stop --kill` of a per-request command gives the client 125 "connection
+  closed before the command finished"; a daemon-mode `--kill` was not
+  compared.
+
+## Test and linter results
+
+- `go test -race -count=1 ./...`: 31 packages ok, exit 0.
+- `go vet ./...` and `go vet -tags e2e ./...`: ok.
+- `gofmt -l .`: clean.
+- During the work: the changed packages (`internal/activation/...`,
+  `internal/launch`, `internal/stop`, `cmd/hostrunner`) with `-race`
+  after each step, and the new S4 tests three times in a row: ok.
+- Not run: the e2e tests (`-tags e2e`, they need a user service manager
+  and the devcontainer CLI), `go mod tidy` (go.mod and go.sum did not
+  change), `goreleaser check`, `bats scripts/` (their inputs did not
+  change).
+
+## Suggested skills for the next session
+
+`code-review`, `review-feedback`, `golang-how-to` (with
+`golang-concurrency`, `golang-testing`, `golang-error-handling`),
+`debugging` for any failure.

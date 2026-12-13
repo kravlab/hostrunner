@@ -1,6 +1,10 @@
 package activation_test
 
 import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/kravlab/hostrunner/internal/activation"
@@ -78,5 +82,67 @@ func TestRenderServiceRejectsWhatSystemdCannotRun(t *testing.T) {
 		if got, err := activation.RenderService(c.exe, c.dir); err == nil {
 			t.Errorf("RenderService(%q, %q) = %q, want an error", c.exe, c.dir, got)
 		}
+	}
+}
+
+func TestInstancePatternGlobsTheInstancesOfTheTemplateServiceOfTheRuntimeDir(t *testing.T) {
+	// The hash is the one of TestUnitNamesCarryTheHashOfTheCleanRuntimeDir.
+	for _, dir := range []string{"/run/user/1000/hostrunner/abc", "/run/user/1000//hostrunner/abc/"} {
+		if got, want := activation.InstancePattern(dir), "hostrunner-d3a4ea5cbd9d1308@*.service"; got != want {
+			t.Errorf("InstancePattern(%q) = %q, want %q", dir, got, want)
+		}
+	}
+}
+
+func TestRemoveUnitsRemovesTheUnitFilesOfTheRuntimeDirOnly(t *testing.T) {
+	unitDir := t.TempDir()
+	if err := activation.InstallUnits(unitDir, "/run/d/a", "/run/d/a/hostrunner.sock", "/opt/hostrunner"); err != nil {
+		t.Fatal(err)
+	}
+	if err := activation.InstallUnits(unitDir, "/run/d/b", "/run/d/b/hostrunner.sock", "/opt/hostrunner"); err != nil {
+		t.Fatal(err)
+	}
+	if err := activation.RemoveUnits(unitDir, "/run/d/a"); err != nil {
+		t.Fatalf("RemoveUnits: %v", err)
+	}
+	entries, err := os.ReadDir(unitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range entries {
+		got = append(got, e.Name())
+	}
+	want := []string{activation.SocketUnit("/run/d/b"), activation.ServiceUnit("/run/d/b")}
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("unit files left %q, want %q", got, want)
+	}
+}
+
+func TestRemoveUnitsIgnoresMissingUnitFiles(t *testing.T) {
+	unitDir := t.TempDir()
+	if err := activation.RemoveUnits(unitDir, "/run/d/a"); err != nil {
+		t.Errorf("RemoveUnits with no unit files: %v", err)
+	}
+	if err := activation.RemoveUnits(filepath.Join(unitDir, "missing"), "/run/d/a"); err != nil {
+		t.Errorf("RemoveUnits in a missing unit directory: %v", err)
+	}
+}
+
+func TestRemoveUnitsNamesTheUnitFileItCannotRemove(t *testing.T) {
+	unitDir := t.TempDir()
+	// A directory with a file in it where the service unit file belongs
+	// cannot be removed as a file.
+	stuck := filepath.Join(unitDir, activation.ServiceUnit("/run/d/a"))
+	if err := os.MkdirAll(stuck, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stuck, "x"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := activation.RemoveUnits(unitDir, "/run/d/a")
+	if err == nil || !strings.Contains(err.Error(), stuck) {
+		t.Errorf("RemoveUnits = %v, want an error naming %s", err, stuck)
 	}
 }

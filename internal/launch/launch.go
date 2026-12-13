@@ -111,6 +111,10 @@ type Config struct {
 	// activation.WriteEnv); nil is os.Environ(), as main leaves it. Other
 	// processes ignore it.
 	Environ []string
+	// BuildVersion is the build version of this hostrunner, as `hostrunner
+	// version` prints it; empty for none. With process: per-request it is
+	// recorded in the arm record (see activation.Record).
+	BuildVersion string
 }
 
 // Up makes sure an armed daemon serves cfg.Dir with the current rules. It
@@ -127,9 +131,11 @@ type Config struct {
 // it did not come up. Concurrent calls for the same directory are
 // serialized, so they end up sharing one daemon. With allowed rules and
 // process: per-request it returns once the activation socket exists
-// instead, having started no daemon (see upPerRequest); a daemon answering
-// on the approval socket fails it, under the lock and before the allow
-// decides anything, so that it is never armed (see refuseServingDaemon).
+// instead, having started no daemon (see upPerRequest), a daemon serving
+// cfg.Dir having stepped aside for it first (see stepAsideDaemon); with
+// another process, an activation socket serving cfg.Dir is stopped as a
+// drain and removed before the daemon is armed or started (see
+// endActivationSocket). Content not allowed leaves either as it is.
 func Up(ctx context.Context, cfg Config) error {
 	p, err := Prepare(cfg)
 	if err != nil {
@@ -145,9 +151,6 @@ func Up(ctx context.Context, cfg Config) error {
 		return err
 	}
 	defer unlock()
-	if err := p.refuseServingDaemon(ctx); err != nil {
-		return err
-	}
 	if notAllowed != nil {
 		return p.keepAllowed(ctx, notAllowed)
 	}
@@ -161,9 +164,9 @@ func Up(ctx context.Context, cfg Config) error {
 // not allowed, for the daemon to warn hostrun of (see armAllowed).
 // Otherwise it returns notAllowed and starts nothing, a running daemon
 // staying as it is. A store that cannot be read is an
-// error of its own, as in checkAllowed. Up does not call it with process:
-// per-request while a daemon answers: that is refused first (see
-// refuseServingDaemon).
+// error of its own, as in checkAllowed. Whatever the process of the
+// Config: with process: per-request too, a daemon serving allowed rules
+// keeps serving them and no activation socket is installed.
 func (p *Prepared) keepAllowed(ctx context.Context, notAllowed *NotAllowedError) error {
 	info, ok, err := p.allowedDaemon(ctx)
 	if err != nil {
@@ -358,12 +361,21 @@ func (cfg Config) allowed(sc allow.Scope) (bool, error) {
 // that does not take the arm there (one older than arms on the approval
 // socket, which refuses it, or one with no approval socket while its
 // socket still listens) fails the up as any arm that fails, naming the
-// socket to free. With process: per-request it arms no daemon and starts
-// none: see upPerRequest.
+// socket to free. Before it arms, it stops and removes the activation
+// socket `up` installed for cfg.Dir, if any (see endActivationSocket).
+// With process: per-request it starts no daemon: it makes
+// the one serving cfg.Dir step aside (see stepAsideDaemon), then installs
+// the activation socket (see upPerRequest).
 func (p *Prepared) UpLocked(ctx context.Context) error {
 	cfg, socket := p.cfg, p.socket
 	if cfg.Process == settings.ProcessPerRequest {
+		if err := p.stepAsideDaemon(ctx); err != nil {
+			return err
+		}
 		return p.upPerRequest(ctx)
+	}
+	if err := p.endActivationSocket(ctx); err != nil {
+		return err
 	}
 	a := upArm(p.digest, cfg.Settings)
 	stepAside, err := arm(ctx, ApprovalSocket(cfg.Dir), a)

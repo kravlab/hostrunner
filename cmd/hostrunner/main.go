@@ -35,10 +35,12 @@
 // --runtime-dir <runtime-dir>`, which serves that one connection as a
 // daemon would (see runRequest); only that service runs it, so usage does
 // not name it. With --restart it replaces a daemon
-// already serving it. `stop` stops a daemon from the host, the one serving
-// the current directory by default, asking what becomes of the commands it
-// runs unless --kill or --wait says; `restart` then starts a new one for it
-// (see internal/stop). `test` runs the Rules test: whether the rules file
+// already serving it. `stop` stops a daemon, or an activation socket, from
+// the host, the one serving the current directory by default, asking what
+// becomes of the commands, or the requests, it runs unless --kill or
+// --wait says, and removes what `up` left of an activation socket;
+// `restart` then starts a new one for it, as `up` would now (see
+// internal/stop). `test` runs the Rules test: whether the rules file
 // `up` would use with the current directory as the workspace (default
 // .devcontainer/hostrunner-rules.yaml) allows a command; it exits 0 when it
 // does, 126 when it does not, and 1 on any error. `allow` is what a human on
@@ -103,6 +105,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/kravlab/hostrunner/internal/activation"
 	"github.com/kravlab/hostrunner/internal/allow"
 	"github.com/kravlab/hostrunner/internal/approval"
 	"github.com/kravlab/hostrunner/internal/contain"
@@ -220,6 +223,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		hostterm.WarnIgnoredRules(stderr, cfg.ignored, cfg.launch.RulesFile)
+		cfg.launch.BuildVersion = version
 		if !cfg.restart {
 			return launch.Up(ctx, cfg.launch)
 		}
@@ -463,7 +467,9 @@ func parseAnswer(kill, wait bool, usage string) (stop.Answer, error) {
 // `hostrunner restart`, which starts the hostrunner at exe, and its
 // hostrun beside it, as the new daemons. Without --dir the daemons are
 // looked for under the runtime root, $XDG_RUNTIME_DIR/hostrunner (where
-// `hostrunner up` puts their runtime directories) unless a setting says;
+// `hostrunner up` puts their runtime directories) unless a setting says,
+// and the activation sockets too, their units in
+// $XDG_RUNTIME_DIR/systemd/user (none without XDG_RUNTIME_DIR);
 // the settings are resolved with getenv reading the environment, those
 // of a new daemon as up resolves them, for the old daemon's workspace,
 // when restart starts it, but the container selector, the old daemon's
@@ -482,9 +488,9 @@ func parseStop(name string, args []string, exe string, getenv func(string) strin
 	)
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(output)
-	fs.StringVar(&cfg.Dir, "dir", "", "runtime directory of the daemon (default: the one serving the current directory)")
-	fs.BoolVar(&cfg.All, "all", false, "every daemon")
-	fs.BoolVar(&cfg.Choose, "choose", false, "choose the daemon from the list")
+	fs.StringVar(&cfg.Dir, "dir", "", "runtime directory of the daemon or activation socket (default: the one serving the current directory)")
+	fs.BoolVar(&cfg.All, "all", false, "every daemon and activation socket")
+	fs.BoolVar(&cfg.Choose, "choose", false, "choose the daemon or activation socket from the list")
 	registerAnswer(fs, &kill, &wait)
 	if name == "restart" {
 		sf.RegisterRestart(fs)
@@ -526,6 +532,11 @@ func parseStop(name string, args []string, exe string, getenv func(string) strin
 		return stop.Config{}, err
 	}
 	cfg.StopTimeout = s.StopTimeout
+	// Without XDG_RUNTIME_DIR there is no unit directory, so up installed
+	// no activation socket there: none is looked for.
+	if unitDir, err := activation.UnitDir(getenv("XDG_RUNTIME_DIR")); err == nil {
+		cfg.UnitDir = unitDir
+	}
 	if cfg.Dir == "" {
 		if s.RuntimeRoot == "" {
 			return stop.Config{}, errNoRuntimeRoot

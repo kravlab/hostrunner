@@ -1,8 +1,11 @@
 // Package activation holds what `hostrunner up` leaves behind for a
 // runtime directory with `process: per-request` (see ADR 0014), and what
 // the request processes its activation socket starts read: the names and
-// text of the user systemd units, the environment file and the arm
-// record.
+// text of the user systemd units, the environment file, the arm record and
+// the copy of the allowed rules. It also finds them again for
+// `hostrunner stop` (see Find, Lookup, InstancePattern), which removes the
+// units (see RemoveUnits) and the files beside the runtime directory (see
+// RemoveFiles).
 package activation
 
 import (
@@ -37,6 +40,11 @@ func SocketUnit(dir string) string { return unitPrefix + unitDigest(dir) + ".soc
 // ServiceUnit is the name of the template service whose instances the
 // activation socket of dir starts, one per connection (Accept=yes).
 func ServiceUnit(dir string) string { return unitPrefix + unitDigest(dir) + "@.service" }
+
+// InstancePattern is the glob of the names of the instances of the template
+// service of the runtime directory dir, one per connection, for
+// `systemctl --user list-units`.
+func InstancePattern(dir string) string { return unitPrefix + unitDigest(dir) + "@*.service" }
 
 // RenderSocket is the text of the .socket unit file of the runtime directory
 // dir, listening on socket, the path the container's hostrun connects to:
@@ -169,4 +177,10 @@ func InstallUnits(unitDir, dir, socket, exe string) error {
 		return err
 	}
 	return writeFile(filepath.Join(unitDir, ServiceUnit(dir)), []byte(service))
+}
+
+// RemoveUnits removes the .socket unit file of the runtime directory dir
+// and its template service from unitDir; a missing file is no error.
+func RemoveUnits(unitDir, dir string) error {
+	return removeFiles(filepath.Join(unitDir, SocketUnit(dir)), filepath.Join(unitDir, ServiceUnit(dir)))
 }

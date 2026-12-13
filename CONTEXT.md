@@ -173,7 +173,8 @@ the daemon exits.
 
 **Step aside**:
 The daemon's answer to an arm it will not follow: it stops,
-and `hostrunner up` starts a new daemon.
+and `hostrunner up` starts a new daemon, or, when up's process
+changes to per-request, installs an activation socket in its place.
 _Avoid_: restart (a human's decision, not the daemon's)
 
 **Stop**:
@@ -182,7 +183,8 @@ _Avoid_: kill, shutdown
 
 **Restart**:
 A human on the host replacing a daemon with a new one for
-the same runtime directory.
+the same runtime directory, or an activation socket with one
+stopped and created again with the current settings.
 _Avoid_: step aside (the daemon's own decision), reload
 
 **Reread**:
@@ -192,7 +194,9 @@ _Avoid_: reload, restart (a human replacing the daemon)
 
 **Drain**:
 The state of a daemon that a stop or restart waits for: it
-takes no new requests and finishes the running ones.
+takes no new requests and finishes the running ones; likewise
+an activation socket whose socket is stopped while its request
+processes finish.
 
 **Startup timeout**:
 How long a waiting daemon waits for its armed container

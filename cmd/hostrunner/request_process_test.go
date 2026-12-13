@@ -760,6 +760,167 @@ func TestRequestWithoutSocketActivationFails(t *testing.T) {
 	}
 }
 
+// stop runs `hostrunner stop` with args for the runtime directory of p and
+// fails the test when it fails.
+func (p *perRequest) stop(args ...string) {
+	p.t.Helper()
+	if stdout, stderr, ok := p.hostrunner(append([]string{"stop", "--dir", p.dir}, args...)...); !ok {
+		p.t.Fatalf("stop %q: %q, %q", args, stdout, stderr)
+	}
+}
+
+// socketFiles returns the socket files in the runtime directory of p.
+func (p *perRequest) socketFiles() []string {
+	p.t.Helper()
+	entries, err := os.ReadDir(p.dir)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	var sockets []string
+	for _, e := range entries {
+		if e.Type() == os.ModeSocket {
+			sockets = append(sockets, e.Name())
+		}
+	}
+	return sockets
+}
+
+// A stop of an idle activation socket leaves no socket file in the
+// runtime directory, nor anything else `up` left of it.
+func TestStopOfAnIdleActivationSocketLeavesNoSocketFile(t *testing.T) {
+	p := newPerRequest(t, requestRules)
+	p.runContainer(p.safeMount())
+	p.up()
+	if sockets := p.socketFiles(); !slices.Contains(sockets, launch.SocketName) {
+		t.Fatalf("socket files %q after up, want %s", sockets, launch.SocketName)
+	}
+
+	p.stop()
+
+	p.checkRemoved()
+}
+
+// After a stop of an activation socket, a hostrun call fails as it does
+// with no daemon at all: 125 and the same message, that it cannot reach
+// the daemon.
+func TestRunAfterAStopOfAnActivationSocketFailsAsWithNoDaemon(t *testing.T) {
+	p := newPerRequest(t, requestRules)
+	p.runContainer(p.safeMount())
+	noDaemonCode, _, noDaemon := p.run("sh", "-c", "echo ran")
+	if noDaemonCode != 125 || !strings.HasPrefix(noDaemon, "hostrun: cannot reach the hostrunner daemon: ") {
+		t.Fatalf("with no daemon: got %d, %q; want 125 saying it cannot reach the daemon", noDaemonCode, noDaemon)
+	}
+	p.up()
+	p.stop()
+
+	if code, stdout, stderr := p.run("sh", "-c", "echo ran"); code != 125 || stdout != "" || stderr != noDaemon {
+		t.Errorf("after the stop: got %d, %q, %q; want 125, %q, as with no daemon", code, stdout, stderr, noDaemon)
+	}
+}
+
+// checkRemoved fails the test when anything `up` left of the activation
+// socket of p is still there: its units, the files beside the runtime
+// directory or a socket file in it.
+func (p *perRequest) checkRemoved() {
+	p.t.Helper()
+	unitDir := filepath.Join(p.base, "xdg", "systemd", "user")
+	for _, path := range []string{
+		filepath.Join(unitDir, activation.SocketUnit(p.dir)),
+		filepath.Join(unitDir, activation.ServiceUnit(p.dir)),
+		activation.EnvFile(p.dir),
+		activation.RecordFile(p.dir),
+		activation.RulesCopyFile(p.dir),
+	} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			p.t.Errorf("%s is left after the stop (%v)", path, err)
+		}
+	}
+	if sockets := p.socketFiles(); len(sockets) != 0 {
+		p.t.Errorf("socket files %q left in the runtime directory after the stop, want none", sockets)
+	}
+}
+
+// runResult is what a run of the client answered: its exit code, stdout
+// and stderr.
+type runResult struct {
+	code           int
+	stdout, stderr string
+}
+
+// runInBackground runs argv as run does, in a goroutine of its own, and
+// returns the channel its result is sent on once it ends.
+func (p *perRequest) runInBackground(argv ...string) <-chan runResult {
+	done := make(chan runResult, 1)
+	go func() {
+		code, stdout, stderr := p.run(argv...)
+		done <- runResult{code, stdout, stderr}
+	}()
+	return done
+}
+
+// waitForFile waits until a file is at path, failing the test when none
+// is there within requestStepTimeout.
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	for deadline := time.Now().Add(requestStepTimeout); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Lstat(path); err == nil {
+			return
+		}
+	}
+	t.Fatalf("no %s within %v", path, requestStepTimeout)
+}
+
+// A command that runs when `hostrunner stop --wait` stops its activation
+// socket finishes with its own output and exit code, and the stop returns
+// only once it has ended, then removes all `up` left. The command ends
+// only once the socket file is gone, which the stop removes first, and a
+// while after, so a stop that did not wait would return before it.
+func TestStopWaitLetsARunningCommandFinish(t *testing.T) {
+	p := newPerRequest(t, requestRules)
+	p.runContainer(p.safeMount())
+	p.up()
+	started, ended := filepath.Join(p.base, "started"), filepath.Join(p.base, "ended")
+	const untilStopped = `: > "$1"; i=0; while [ -e "$2" ]; do i=$((i+1)); [ $i -gt 3000 ] && exit 9; sleep 0.01; done; sleep 0.5; echo finished; : > "$3"; exit 7`
+	done := p.runInBackground("sh", "-c", untilStopped, "sh", started, launch.Socket(p.dir), ended)
+	waitForFile(t, started)
+
+	p.stop("--wait")
+
+	if _, err := os.Lstat(ended); err != nil {
+		t.Errorf("the stop returned before the command ended: %v", err)
+	}
+	if r := <-done; r.code != 7 || r.stdout != "finished\n" {
+		t.Errorf("the command: got %d, %q, %q; want 7 and its output", r.code, r.stdout, r.stderr)
+	}
+	p.checkRemoved()
+}
+
+// `hostrunner stop --kill` ends the request process of a running command
+// and returns, leaving no instance running and removing all `up` left; the
+// command does not finish: the request process, sent SIGTERM, cancels it
+// and closes the connection without an exit code, so hostrun fails with
+// 125, saying the connection closed first.
+func TestStopKillEndsTheRequestProcessOfARunningCommand(t *testing.T) {
+	p := newPerRequest(t, requestRules)
+	p.runContainer(p.safeMount())
+	p.up()
+	started := filepath.Join(p.base, "started")
+	const runsOn = `: > "$1"; i=0; while :; do i=$((i+1)); [ $i -gt 3000 ] && exit 9; sleep 0.01; done`
+	done := p.runInBackground("sh", "-c", runsOn, "sh", started)
+	waitForFile(t, started)
+
+	p.stop("--kill")
+
+	if instances := p.systemctl.Instances(activation.SocketUnit(p.dir)); len(instances) != 0 {
+		t.Errorf("instances %q run after the stop, want none", instances)
+	}
+	const closed = "hostrun: connection closed before the command finished\n"
+	if r := <-done; r.code != 125 || r.stdout != "" || r.stderr != closed {
+		t.Errorf("the command: got %d, %q, %q; want 125, %q", r.code, r.stdout, r.stderr, closed)
+	}
+	p.checkRemoved()
+}
+
 func TestUpPerRequestServiceRunsTheResolvedExecutableWhenUpRunsThroughASymlink(t *testing.T) {
 	p := newPerRequest(t, "rules: []\n")
 	real := filepath.Join(p.bin, "hostrunner")

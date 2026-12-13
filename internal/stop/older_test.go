@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kravlab/hostrunner/internal/activation/activationtest"
 	"github.com/kravlab/hostrunner/internal/launch"
 	"github.com/kravlab/hostrunner/internal/protocol"
 	"github.com/kravlab/hostrunner/internal/stop"
@@ -32,6 +33,11 @@ const (
 )
 
 func TestMain(m *testing.M) {
+	activationtest.Main()
+	if os.Getenv(requestEnv) != "" && len(os.Args) > 1 && os.Args[1] == "request" {
+		runFakeRequest()
+		return
+	}
 	if mode := os.Getenv(olderDaemonEnv); mode != "" {
 		runOlderDaemon(mode)
 		return

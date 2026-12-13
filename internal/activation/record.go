@@ -18,7 +18,8 @@ const RecordVersion = 1
 // it. Its JSON form is, for example:
 //
 //	{"version":1,"armed_at":"2026-12-12T10:11:12.123456789Z","rules_digest":"…",
-//	 "rules":"<base64>","settings":{"process":"per-request",…},"serve_args":["--socket",…]}
+//	 "rules":"<base64>","settings":{"process":"per-request",…},"serve_args":["--socket",…],
+//	 "workspace":"/home/u/app","container_workspace":"/workspaces/app","build_version":"v1.2.3"}
 type Record struct {
 	// Version is RecordVersion; WriteRecord sets it.
 	Version int `json:"version"`
@@ -40,6 +41,14 @@ type Record struct {
 	// container workspace, the socket, --watch and every setting serve
 	// takes as its flag.
 	ServeArgs []string `json:"serve_args"`
+	// Workspace is the workspace folder on the host of the up that armed.
+	Workspace string `json:"workspace"`
+	// ContainerWorkspace is the same folder inside the container.
+	ContainerWorkspace string `json:"container_workspace"`
+	// BuildVersion is the build version of the hostrunner of the up that
+	// armed, as `hostrunner version` prints it; none (empty) leaves the
+	// key out.
+	BuildVersion string `json:"build_version,omitempty"`
 }
 
 // WriteRecord writes r, its Version set to RecordVersion, to the arm

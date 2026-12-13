@@ -64,10 +64,15 @@ does not cover it, as with ADR 0010.
   `ready_timeout` is how long `up` waits for the unit to listen.
 - `up` fails when it cannot create the unit; it never falls back to a
   daemon.
-- `up` fails while a daemon answers on the approval socket of the
-  runtime directory, whether the rules are allowed or not: it neither
-  arms that daemon nor installs the activation socket beside it; the
-  daemon is stopped first.
+- With allowed rules, `up` with `process: per-request` arms a daemon
+  that answers on the approval socket of the runtime directory with its
+  settings, so that the daemon steps aside, waits until it has stopped,
+  then installs the activation socket. With `own` or `shared`, `up`
+  stops an activation socket it installed for the runtime directory as
+  a drain, removes its units and files, waits until the socket is gone,
+  then starts the daemon. With rules not allowed, a daemon keeps serving
+  the allowed rules with a warning, as for `own` and `shared`, and an
+  activation socket stays and `up` fails.
 - `up` reloads the user service manager after it writes the units; the
   socket is removed when it stops (`RemoveOnStop=yes`).
 - Request processes append to the daemon log in the runtime directory.
