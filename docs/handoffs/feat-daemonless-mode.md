@@ -492,3 +492,17 @@ for any failure the live e2e shows.
 `code-review`, `review-feedback`, `golang-how-to` (with
 `golang-concurrency`, `golang-testing`, `golang-error-handling`),
 `debugging` for any failure.
+
+## Review
+- Branch: `feat/daemonless-mode`
+- Fixed point: `efc29d4`
+- Reviewed commit: `f1c94ca`
+- Fix decision: Fix all confirmed findings
+- Fix commits: `d968002`
+
+## Decided in the review
+
+- A `stop --wait` interrupted while the requests finish still removes
+  the units and files of the stopped activation socket, as it did: the
+  user chose this; the stop reports that the requests finish on their
+  own.
