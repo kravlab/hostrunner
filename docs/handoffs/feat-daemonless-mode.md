@@ -368,7 +368,8 @@ for any failure the live e2e shows.
     record and the rules copy; missing files are fine).
 - `internal/launch`:
   - `ActivationSocket` (`NewActivationSocket`, `RequestProcesses`,
-    `Stop`, `Remove`) and `StopRequestProcesses`. `RequestProcesses`
+    `Stop`, `Remove`) and `KillRequestProcesses` (`StopRequestProcesses`
+    before the review). `RequestProcesses`
     counts only live instances (active, activating, deactivating,
     reloading; user's decision). `Remove` removes the units, reloads
     the service manager, removes the files, then waits until the socket
@@ -459,8 +460,8 @@ for any failure the live e2e shows.
   settings of an empty workspace.
 - `ListenStream` names the runtime dir as given while the unit names use
   its canonical path.
-- The `--all` summary still says "N of M daemons not stopped" when
-  activation sockets are among them.
+- The `--all` summary said "N of M daemons not stopped" when activation
+  sockets were among them; since the review it says "N of M not stopped".
 - After a drain, running request processes keep going while their env,
   record and rules-copy files are removed; this assumes they read them
   only at start.
