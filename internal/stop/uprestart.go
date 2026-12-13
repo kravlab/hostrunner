@@ -16,15 +16,19 @@ import (
 // serving up.Dir, whatever its rules and whether its container runs, is
 // first stopped as Run stops it, its commands treated as commands says,
 // and then replaced by one for up. An activation socket `up` installed
-// for up.Dir (see activation.Lookup, in the unit directory of
-// $XDG_RUNTIME_DIR, where up installs it) is looked for first, before any
+// for up.Dir (see activation.Lookup, in the user unit directory, where up
+// installs it) is looked for first, before any
 // connection to its socket, which would start a request process: it is
 // stopped and removed as Run stops it, its running request processes
 // treated as commands says, and then up runs in its place (see
 // launch.Prepared.UpLocked), installing a new one or starting a daemon as
 // up's process setting says. Invalid rules, rules or settings that are
 // not allowed (see launch.PrepareAllowed), or a busy daemon or activation
-// socket nobody says what to do with, leave it running.
+// socket nobody says what to do with, leave it running. An activation
+// socket found that a concurrent `up` replaced by a daemon while the stop
+// waited for the lock of up.Dir is not touched: that daemon is stopped
+// instead (see stopActivationOrDaemon), and with none, up runs as for no
+// daemon to replace.
 func UpRestart(ctx context.Context, up launch.Config, commands Commands, in io.Reader, out io.Writer) error {
 	commands = commands.withStopTimeout()
 	p, err := launch.PrepareAllowed(up)
@@ -32,9 +36,10 @@ func UpRestart(ctx context.Context, up launch.Config, commands Commands, in io.R
 		return err
 	}
 	cfg := Config{Dir: up.Dir, Commands: commands, up: p}
-	// up installs and removes activation sockets in the unit directory of
-	// $XDG_RUNTIME_DIR (see launch.UpLocked); unset, it installed none.
-	if unitDir, err := activation.UnitDir(os.Getenv("XDG_RUNTIME_DIR")); err == nil {
+	// up installs and removes activation sockets in the user unit directory
+	// (see launch.UpLocked, activation.UserUnitDir); with none, it installed
+	// none.
+	if unitDir, ok := activation.UserUnitDir(os.Getenv); ok {
 		cfg.UnitDir = unitDir
 	}
 	t := &term{in: in, out: out, interrupts: commands.Interrupts}
@@ -46,9 +51,10 @@ func UpRestart(ctx context.Context, up launch.Config, commands Commands, in io.R
 		return fmt.Errorf("%s: %w; the activation socket keeps running", hostterm.Display(up.Dir), err)
 	}
 	if found {
-		return t.stopActivation(ctx, cfg, up.Dir)
+		err = t.stopActivationOrDaemon(ctx, cfg, up.Dir)
+	} else {
+		err = t.stopDaemon(ctx, cfg, launch.ApprovalSocket(up.Dir))
 	}
-	err = t.stopDaemon(ctx, cfg, launch.ApprovalSocket(up.Dir))
 	if errors.Is(err, errGone) {
 		// No daemon to replace: as up, with what was prepared and
 		// checked above.

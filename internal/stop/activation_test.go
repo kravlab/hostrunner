@@ -1,6 +1,7 @@
 package stop_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -454,6 +456,128 @@ func TestStopAllStopsADaemonAndAnActivationSocket(t *testing.T) {
 	a.assertRemoved(t)
 }
 
+// lockWaitOut is the output of a stop that tells when the stop says it
+// waits for the lock of a runtime directory.
+type lockWaitOut struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	waiting chan struct{} // closed once the stop says it waits
+	said    bool
+}
+
+// Write records p, and closes waiting the first time p says the stop
+// waits for another hostrunner up or stop.
+func (o *lockWaitOut) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !o.said && bytes.Contains(p, []byte("waiting for another hostrunner up or stop")) {
+		o.said = true
+		close(o.waiting)
+	}
+	return o.buf.Write(p)
+}
+
+// String returns what the stop printed so far.
+func (o *lockWaitOut) String() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.buf.String()
+}
+
+// A stop that chose the activation socket of a runtime directory, and
+// waits for its lock, finds a daemon there once it holds it, a concurrent
+// `up` having replaced the activation socket: it stops that daemon and
+// leaves the user service manager alone, whose socket unit is gone.
+func TestStopOfAnActivationSocketReplacedByADaemonWhileItWaitsForTheLockStopsTheDaemon(t *testing.T) {
+	a := startActivationSocket(t)
+	unlock, err := launch.LockDir(a.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	out := &lockWaitOut{waiting: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- stop.Run(ctx, stop.Config{Dir: a.dir, UnitDir: a.unitDir}, strings.NewReader(""), out) }()
+	var released, ended bool
+	release := func() {
+		if !released {
+			released = true
+			unlock()
+		}
+	}
+	t.Cleanup(func() {
+		release()
+		cancel()
+		if !ended {
+			<-done
+		}
+	})
+	select {
+	case <-out.waiting:
+	case err := <-done:
+		ended = true
+		t.Fatalf("the stop ended (%v) before it waited for the lock; printed %q", err, out.String())
+	case <-time.After(stepTimeout):
+		t.Fatalf("the stop did not wait for the lock; printed %q", out.String())
+	}
+
+	// What a concurrent `up` does under the lock: it ends the activation
+	// socket (see launch.Prepared.UpLocked), then starts a daemon.
+	socket, err := launch.NewActivationSocket(a.dir, a.unitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := socket.Stop(ctx, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := socket.Remove(ctx, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	d := startCurrentDaemonAt(t, a.dir, a.workspace, validRules, false)
+	swapped := len(a.systemctl.Calls())
+	release()
+
+	select {
+	case err := <-done:
+		ended = true
+		if err != nil {
+			t.Fatalf("stop: %v; printed %q", err, out.String())
+		}
+	case <-time.After(stepTimeout):
+		t.Fatalf("the stop did not end; printed %q", out.String())
+	}
+	d.waitStopped(t)
+	for _, call := range a.systemctl.Calls()[swapped:] {
+		if slices.Contains(call, "stop") {
+			t.Errorf("systemctl call %q after the activation socket was replaced, want none that stops", call)
+		}
+	}
+}
+
+// An activation socket whose arm record cannot be read does not keep --all
+// from stopping the others: it is reported, and counts as not stopped.
+func TestStopAllReportsAnActivationSocketWithAnUnreadableRecordAndStopsTheOthers(t *testing.T) {
+	a := startActivationSocket(t)
+	bad := filepath.Join(filepath.Dir(a.dir), "bad")
+	if err := activation.InstallUnits(a.unitDir, bad, launch.Socket(bad), "/opt/hostrunner"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(activation.RecordFile(bad), []byte("not json\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runStop(t, stop.Config{Root: filepath.Dir(a.dir), All: true, UnitDir: a.unitDir})
+	if err == nil || err.Error() != "1 of 2 not stopped" {
+		t.Errorf("got %v, want an error saying 1 of 2 were not stopped; printed %q", err, out)
+	}
+	if !strings.Contains(out, "hostrunner: stopped "+a.dir+"\n") {
+		t.Errorf("printed %q, want the good activation socket stopped", out)
+	}
+	if !strings.Contains(out, "hostrunner: "+bad+": ") || !strings.Contains(out, activation.RecordFile(bad)) {
+		t.Errorf("printed %q, want the unreadable record of %s reported", out, bad)
+	}
+	a.assertRemoved(t)
+}
+
 // --choose lists the daemons and the activation sockets together, by
 // runtime directory, an activation socket with what its arm record says,
 // and stops the one chosen.
@@ -558,6 +682,29 @@ func TestRestartOfAnActivationSocketWithRulesNotAllowedLeavesItRunning(t *testin
 	}
 	if after, err := os.ReadFile(activation.RecordFile(a.dir)); err != nil || string(after) != string(record) {
 		t.Errorf("arm record %q (%v) after the restart, want it untouched: %q", after, err, record)
+	}
+	a.assertKept(t)
+	if calls := a.systemctl.Calls(); len(calls) != 2 {
+		t.Errorf("systemctl calls %q, want only those of the up", calls)
+	}
+}
+
+// An arm record naming no workspace (written by an older `up`) fails the
+// restart before any settings are resolved: the activation socket keeps
+// running, nothing of it stopped.
+func TestRestartOfAnActivationSocketWhoseArmRecordNamesNoWorkspaceLeavesItRunning(t *testing.T) {
+	a := startActivationSocket(t)
+	record, err := activation.ReadRecord(activation.RecordFile(a.dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.Workspace = ""
+	if err := activation.WriteRecord(activation.RecordFile(a.dir), record); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runStop(t, stop.Config{Dir: a.dir, UnitDir: a.unitDir, Restart: perRequestRestart(t)})
+	if err == nil || !strings.Contains(err.Error(), a.dir) || !strings.Contains(err.Error(), "names no workspace") {
+		t.Fatalf("got %v, want an error naming %s and saying its arm record names no workspace; printed %q", err, a.dir, out)
 	}
 	a.assertKept(t)
 	if calls := a.systemctl.Calls(); len(calls) != 2 {

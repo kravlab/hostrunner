@@ -139,6 +139,9 @@ type Resolved struct {
 // apart from the others: only it has a default that depends on files.
 const RulesFileKey = "rules_file"
 
+// RereadKey is the name of the key reread.
+const RereadKey = "reread"
+
 // mountCheckKey is the name of the key mount_check, which restart also
 // takes and the refusals of a failed mount check name (see
 // MountCheckOffHint).
@@ -411,7 +414,7 @@ var keys = []key{
 		field: func(s *Settings) any { return &s.Grace },
 	},
 	{
-		name: "reread", kind: kindBool, scope: scopeDaemon,
+		name: RereadKey, kind: kindBool, scope: scopeDaemon,
 		usage: "reread the rules file by itself once it changes",
 		field: func(s *Settings) any { return &s.Reread },
 	},

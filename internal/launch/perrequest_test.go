@@ -359,11 +359,14 @@ func TestUpWithProcessPerRequestReportsEachFailingStepAndStartsNoDaemon(t *testi
 				t.Fatal(err)
 			}
 		}, 0, []string{"write the environment file"}},
+		// The directory where the arm record belongs is found first, by the
+		// look for an installed activation socket (see stepAsideDaemon), as a
+		// record that cannot be read.
 		{"the arm record cannot be written", func(t *testing.T, _ *activationtest.Systemctl, _ string, cfg Config) {
 			if err := os.MkdirAll(activation.RecordFile(cfg.Dir), 0o700); err != nil { // a directory where the file belongs
 				t.Fatal(err)
 			}
-		}, 0, []string{"write the arm record"}},
+		}, 0, []string{"look for the activation socket", "not a regular file"}},
 		{"the unit directory cannot be written", func(t *testing.T, _ *activationtest.Systemctl, unitDir string, _ Config) {
 			if err := os.MkdirAll(filepath.Dir(unitDir), 0o700); err != nil {
 				t.Fatal(err)
@@ -596,6 +599,30 @@ func TestUpWithProcessPerRequestStartsNoRequestProcessOfTheActivationSocketOfThe
 	}
 }
 
+// A daemon older than approval sockets listens on the socket and has no
+// approval socket: with no activation socket installed, up with process:
+// per-request fails as own and shared do, naming the socket to free, and
+// installs no unit and calls no systemctl.
+func TestUpWithProcessPerRequestFailsForADaemonWithoutAnApprovalSocket(t *testing.T) {
+	cfg, systemctl, unitDir := perRequestConfig(t)
+	if err := os.MkdirAll(cfg.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	listenClosing(t, Socket(cfg.Dir))
+
+	err := Up(context.Background(), cfg)
+	if err == nil || !strings.Contains(err.Error(), "does not take arms on its approval socket") ||
+		!strings.Contains(err.Error(), "stop the process serving") {
+		t.Fatalf("Up: %v, want the error of a daemon that does not take arms, naming the socket to free", err)
+	}
+	if units, err := os.ReadDir(unitDir); err != nil && !errors.Is(err, os.ErrNotExist) || len(units) != 0 {
+		t.Errorf("unit files %v, %v; want none", units, err)
+	}
+	if calls := systemctl.Calls(); len(calls) != 0 {
+		t.Errorf("systemctl calls %q, want none", calls)
+	}
+}
+
 // ups that change process from shared to per-request and back, with the
 // real hostrunner, leave exactly one of a daemon and an activation socket
 // serving the runtime directory each time, without a human.
@@ -667,5 +694,64 @@ func TestUpWithProcessPerRequestKeepsTheRulesItArmedWith(t *testing.T) {
 	}
 	if string(copied) != content {
 		t.Errorf("the copy of the allowed rules %q, want %q", copied, content)
+	}
+}
+
+// KillRequestProcesses stops the request processes a busy activation socket
+// runs, whatever they are, and leaves none.
+func TestKillRequestProcessesStopsTheRunningRequestProcesses(t *testing.T) {
+	cfg, systemctl, unitDir := perRequestConfig(t)
+	requests := startedRequests(t)
+	if err := Up(context.Background(), cfg); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	for range 2 {
+		c, err := transport.Unix{Path: Socket(cfg.Dir)}.Dial(context.Background())
+		if err != nil {
+			t.Fatalf("connect to the activation socket: %v", err)
+		}
+		t.Cleanup(func() { c.Close() })
+	}
+	waitRequests(t, requests, 2)
+	base, err := allow.Canonical(cfg.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := systemctl.Instances(activation.SocketUnit(base)); len(got) != 2 {
+		t.Fatalf("request processes %q before the kill, want 2", got)
+	}
+	a, err := NewActivationSocket(cfg.Dir, unitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.KillRequestProcesses(context.Background(), settings.DefaultStopTimeout); err != nil {
+		t.Fatalf("KillRequestProcesses: %v", err)
+	}
+
+	if got := systemctl.Instances(activation.SocketUnit(base)); len(got) != 0 {
+		t.Errorf("request processes %q after the kill, want none", got)
+	}
+}
+
+// With no request process running, there is nothing to stop: no `stop` call.
+func TestKillRequestProcessesWithNoneRunningMakesNoStopCall(t *testing.T) {
+	cfg, systemctl, unitDir := perRequestConfig(t)
+	if err := Up(context.Background(), cfg); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	a, err := NewActivationSocket(cfg.Dir, unitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.KillRequestProcesses(context.Background(), settings.DefaultStopTimeout); err != nil {
+		t.Fatalf("KillRequestProcesses: %v", err)
+	}
+
+	for _, call := range systemctl.Calls() {
+		if slices.Contains(call, "stop") {
+			t.Errorf("systemctl call %q, want no stop call", call)
+		}
 	}
 }

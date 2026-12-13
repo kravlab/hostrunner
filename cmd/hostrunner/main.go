@@ -532,9 +532,9 @@ func parseStop(name string, args []string, exe string, getenv func(string) strin
 		return stop.Config{}, err
 	}
 	cfg.StopTimeout = s.StopTimeout
-	// Without XDG_RUNTIME_DIR there is no unit directory, so up installed
-	// no activation socket there: none is looked for.
-	if unitDir, err := activation.UnitDir(getenv("XDG_RUNTIME_DIR")); err == nil {
+	// The unit directory up installed activation sockets in, if any (see
+	// activation.UserUnitDir).
+	if unitDir, ok := activation.UserUnitDir(getenv); ok {
 		cfg.UnitDir = unitDir
 	}
 	if cfg.Dir == "" {

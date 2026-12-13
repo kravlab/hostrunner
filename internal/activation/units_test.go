@@ -94,6 +94,27 @@ func TestInstancePatternGlobsTheInstancesOfTheTemplateServiceOfTheRuntimeDir(t *
 	}
 }
 
+func TestUserUnitDirIsTheUnitDirOfTheEnvironmentsRuntimeDirOrNone(t *testing.T) {
+	tests := []struct {
+		name   string
+		env    map[string]string
+		want   string
+		wantOK bool
+	}{
+		{"set", map[string]string{"XDG_RUNTIME_DIR": "/run/user/1000"}, "/run/user/1000/systemd/user", true},
+		{"unset", map[string]string{}, "", false},
+		{"empty", map[string]string{"XDG_RUNTIME_DIR": ""}, "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := activation.UserUnitDir(func(key string) string { return tt.env[key] })
+			if got != tt.want || ok != tt.wantOK {
+				t.Errorf("UserUnitDir = (%q, %v), want (%q, %v)", got, ok, tt.want, tt.wantOK)
+			}
+		})
+	}
+}
+
 func TestRemoveUnitsRemovesTheUnitFilesOfTheRuntimeDirOnly(t *testing.T) {
 	unitDir := t.TempDir()
 	if err := activation.InstallUnits(unitDir, "/run/d/a", "/run/d/a/hostrunner.sock", "/opt/hostrunner"); err != nil {

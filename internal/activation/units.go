@@ -156,6 +156,15 @@ func UnitDir(xdgRuntimeDir string) (string, error) {
 	return filepath.Join(xdgRuntimeDir, "systemd", "user"), nil
 }
 
+// UserUnitDir is the unit directory of the user service manager of the
+// environment getenv reads (see UnitDir, for the value of XDG_RUNTIME_DIR),
+// and true; with XDG_RUNTIME_DIR unset (empty) there is none, so `up` installs
+// no unit there and none is looked for: it returns false.
+func UserUnitDir(getenv func(string) string) (string, bool) {
+	unitDir, err := UnitDir(getenv("XDG_RUNTIME_DIR"))
+	return unitDir, err == nil
+}
+
 // InstallUnits writes the .socket unit file of the runtime directory dir,
 // listening on socket, and its template service, running the hostrunner at
 // exe (see RenderSocket, RenderService), into unitDir, which it creates

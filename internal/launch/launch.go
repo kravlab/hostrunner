@@ -379,11 +379,7 @@ func (p *Prepared) UpLocked(ctx context.Context) error {
 	}
 	a := upArm(p.digest, cfg.Settings)
 	stepAside, err := arm(ctx, ApprovalSocket(cfg.Dir), a)
-	if errors.Is(err, errNotListening) && listening(ctx, socket) {
-		// Not errNotListening: something serves the socket, and a new
-		// daemon could not take it.
-		err = fmt.Errorf("daemon on %s does not take arms on its approval socket: %v", hostterm.Display(socket), err)
-	}
+	err = notTakingArms(ctx, socket, err)
 	switch {
 	case err == nil && !stepAside:
 		return nil
@@ -401,6 +397,18 @@ func (p *Prepared) UpLocked(ctx context.Context) error {
 		return addShared(ctx, cfg, socket, a)
 	}
 	return startDaemon(ctx, cfg, socket, a)
+}
+
+// notTakingArms returns armErr, the error of an arm on an approval socket,
+// unchanged unless it is errNotListening and something accepts connections
+// on socket, the daemon socket: that daemon, one with no approval socket,
+// cannot take the arm, and a new daemon could not take its socket, so the
+// error says so and is not errNotListening.
+func notTakingArms(ctx context.Context, socket string, armErr error) error {
+	if errors.Is(armErr, errNotListening) && listening(ctx, socket) {
+		return fmt.Errorf("daemon on %s does not take arms on its approval socket: %v", hostterm.Display(socket), armErr)
+	}
+	return armErr
 }
 
 // listening reports whether something accepts connections on socket.

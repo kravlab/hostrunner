@@ -63,6 +63,18 @@ func TestLookupFindsNothingWhenTheArmRecordOrTheSocketUnitIsMissing(t *testing.T
 	}
 }
 
+func TestLookupFindsNothingForARuntimeDirWithoutArmRecordWhateverTheUnitDirIs(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "a")
+	unitDir := filepath.Join(root, "units")
+	if err := os.WriteFile(unitDir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := activation.Lookup(dir, unitDir); ok || err != nil {
+		t.Errorf("Lookup = %+v, %v, %v; want none and no error", got, ok, err)
+	}
+}
+
 func TestLookupFailsOnAnArmRecordItCannotRead(t *testing.T) {
 	root, unitDir := t.TempDir(), t.TempDir()
 	dir := filepath.Join(root, "a")
@@ -97,7 +109,7 @@ func TestFindReturnsTheArmedRuntimeDirsUnderTheRootSortedByDirectory(t *testing.
 		}
 	}
 
-	found := activation.Find(root, unitDir)
+	found, _ := activation.Find(root, unitDir) // the unreadable one's error: see the test below
 	var dirs, digests []string
 	for _, f := range found {
 		dirs = append(dirs, f.Dir)
@@ -109,8 +121,29 @@ func TestFindReturnsTheArmedRuntimeDirsUnderTheRootSortedByDirectory(t *testing.
 	}
 }
 
+// A runtime directory whose arm record cannot be read is not skipped
+// silently: Find still returns the readable ones, and its error names the
+// bad directory.
+func TestFindReturnsTheReadableRuntimeDirsAndAnErrorNamingTheUnreadableOne(t *testing.T) {
+	root, unitDir := t.TempDir(), t.TempDir()
+	good, bad := filepath.Join(root, "good"), filepath.Join(root, "bad")
+	armed(t, unitDir, good, activation.Record{RulesDigest: "good"}, true, true)
+	armed(t, unitDir, bad, activation.Record{}, false, true)
+	if err := os.WriteFile(activation.RecordFile(bad), []byte("not json\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	found, errs := activation.Find(root, unitDir)
+	if len(found) != 1 || found[0].Dir != good {
+		t.Errorf("Find = %+v, want only %s", found, good)
+	}
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), bad) {
+		t.Errorf("Find errors = %v, want one naming %s", errs, bad)
+	}
+}
+
 func TestFindFindsNothingUnderARootThatCannotBeRead(t *testing.T) {
-	if found := activation.Find(filepath.Join(t.TempDir(), "missing"), t.TempDir()); len(found) != 0 {
-		t.Errorf("Find under a missing root = %+v, want none", found)
+	if found, errs := activation.Find(filepath.Join(t.TempDir(), "missing"), t.TempDir()); len(found) != 0 || len(errs) != 0 {
+		t.Errorf("Find under a missing root = %+v, %v, want none and no errors", found, errs)
 	}
 }
