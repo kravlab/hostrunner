@@ -154,7 +154,8 @@ func TestARunsTailIsSanitised(t *testing.T) {
 // and the container gets the output as without a session.
 func TestARunsTailShowsSecretsMasked(t *testing.T) {
 	t.Setenv("TOKEN", testToken)
-	h := daemonMode.startDaemon(t, policy(t, `
+	forEachMode(t, func(t *testing.T, m mode) {
+		h := m.startDaemon(t, policy(t, `
 rules:
   - command: printf
     secrets:
@@ -166,14 +167,15 @@ rules:
     positional:
       allow: ["ok"]
 `))
-	s := h.startSession(t)
-	ch := h.ask(t, "printf", `first\n%s\n`)
-	s.approveYes(t)
-	if got := awaitResult(t, ch); got.code != 0 || got.stdout != "first\n***\n" {
-		t.Fatalf("got %+v, want the injected secret printed masked", got)
-	}
-	got := s.waitForMatch(t, summaryPattern(1, `printf 'first\n%s\n'`, "exit 0", "2 lines")+`.*\n.*\n`)
-	if !strings.HasSuffix(got, " lines ──\n│ first\n│ ***\n") || strings.Contains(s.out.String(), testToken) {
-		t.Fatalf("the session printed %q, want the secret masked in the tail", got)
-	}
+		s := h.startSession(t)
+		ch := h.ask(t, "printf", `first\n%s\n`)
+		s.approveYes(t)
+		if got := awaitResult(t, ch); got.code != 0 || got.stdout != "first\n***\n" {
+			t.Fatalf("got %+v, want the injected secret printed masked", got)
+		}
+		got := s.waitForMatch(t, summaryPattern(1, `printf 'first\n%s\n'`, "exit 0", "2 lines")+`.*\n.*\n`)
+		if !strings.HasSuffix(got, " lines ──\n│ first\n│ ***\n") || strings.Contains(s.out.String(), testToken) {
+			t.Fatalf("the session printed %q, want the secret masked in the tail", got)
+		}
+	})
 }

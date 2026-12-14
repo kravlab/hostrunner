@@ -18,6 +18,9 @@ import (
 // run.
 const addRuleRules = "rules:\n  - command: echo\n    args: any\n"
 
+// handEditedAddRuleRules is addRuleRules changed by hand.
+const handEditedAddRuleRules = "# hand edited\n" + addRuleRules
+
 // ruleKeptOldRulesText is what the session prints once the daemon kept its
 // old rules after a rule was added.
 const ruleKeptOldRulesText = "rule added, but the daemon kept its old rules: "
@@ -26,12 +29,20 @@ const ruleKeptOldRulesText = "rule added, but the daemon kept its old rules: "
 // approval session that it could not record.
 const notRecordedLog = "msg=\"allow not recorded\" file="
 
-// startAddRuleDaemon starts a daemon serving addRuleRules, whose allow of
-// the rules file is checked in a's store (with allowSettings) and, for a
-// rule added from the approval session, recorded through record.
-func startAddRuleDaemon(t *testing.T, a allowStore, log *slog.Logger, record func(writtenOver allow.Scope, digest string) error) harness {
+// startAddRuleDaemon starts, in mode m, a daemon serving addRuleRules,
+// whose allow of the rules file is checked in a's store (with
+// allowSettings) and, for a rule added from the approval session,
+// recorded through record.
+func (m mode) startAddRuleDaemon(t *testing.T, a allowStore, log *slog.Logger, record func(writtenOver allow.Scope, digest string) error) harness {
 	t.Helper()
-	return startRulesDaemon(t, log, addRuleRules, false,
+	return m.startAddRuleDaemonOver(t, a, log, addRuleRules, record)
+}
+
+// startAddRuleDaemonOver is startAddRuleDaemon with the rules file holding
+// content as the daemon loads it, instead of addRuleRules.
+func (m mode) startAddRuleDaemonOver(t *testing.T, a allowStore, log *slog.Logger, content string, record func(writtenOver allow.Scope, digest string) error) harness {
+	t.Helper()
+	return m.startRulesDaemonAllowedIn(t, a, log, content,
 		daemon.WithSettings(allowSettings), daemon.WithAllowed(a.check), daemon.WithAllowRecorder(record))
 }
 
@@ -53,52 +64,68 @@ func (s *session) addRuleKeptOld(t *testing.T, rulesFile string) (digest string)
 // rereads it, the request runs under it, a later run needs no approval,
 // and the store allows the file as written.
 func TestAddRuleToAnAllowedFileIsAllowed(t *testing.T) {
-	var log lockedBuffer
-	a := newAllowStore(t)
-	h := startAddRuleDaemon(t, a, slog.New(slog.NewTextHandler(&log, nil)), a.record)
-	a.allow(t, h.rulesFile, addRuleRules)
-	s := h.startSession(t)
-	ch := h.ask(t, "touch", "-a", "marker")
-	s.addRule(t)
-	s.waitFor(t, ruleAddedText+" · request 1 runs under it\n")
-	if got := awaitResult(t, ch); got.code != 0 {
-		t.Fatalf("got %+v, want the request to run", got)
-	}
-	digest := rules.ContentDigest([]byte(readFile(t, h.rulesFile)))
-	if ok, err := a.store.Allowed(a.place(), allow.Scope{Digest: digest, Settings: allowSettings}); err != nil || !ok {
-		t.Fatalf("the store allows the file as written (digest %s): %v, %v; want it allowed", digest, ok, err)
-	}
-	waitForLog(t, &log, `msg="rules reread" file=`+h.rulesFile+" digest="+digest)
-	if got := h.run(t, containerRoot, "", "touch", "-a", "marker"); got != (result{}) {
-		t.Fatalf("a later run: got %+v, want it to run without asking", got)
-	}
+	forEachMode(t, func(t *testing.T, m mode) {
+		var log lockedBuffer
+		a := newAllowStore(t)
+		h := m.startAddRuleDaemon(t, a, slog.New(slog.NewTextHandler(&log, nil)), a.record)
+		a.allow(t, h.rulesFile, addRuleRules)
+		s := h.startSession(t)
+		ch := h.ask(t, "touch", "-a", "marker")
+		s.addRule(t)
+		s.waitFor(t, ruleAddedText+" · request 1 runs under it\n")
+		if got := awaitResult(t, ch); got.code != 0 {
+			t.Fatalf("got %+v, want the request to run", got)
+		}
+		digest := rules.ContentDigest([]byte(readFile(t, h.rulesFile)))
+		if ok, err := a.store.Allowed(a.place(), allow.Scope{Digest: digest, Settings: allowSettings}); err != nil || !ok {
+			t.Fatalf("the store allows the file as written (digest %s): %v, %v; want it allowed", digest, ok, err)
+		}
+		waitForLog(t, &log, `msg="rules reread" file=`+h.rulesFile+" digest="+digest)
+		if got := h.run(t, containerRoot, "", "touch", "-a", "marker"); got != (result{}) {
+			t.Fatalf("a later run: got %+v, want it to run without asking", got)
+		}
+	})
 }
 
 // A rule added to a rules file that is not allowed is not allowed either:
 // no allow is recorded, the daemon keeps its old rules and treats the
 // written file as a change not allowed, the request runs once, and a later
-// run of the rule's command is refused.
+// run of the rule's command is refused. In perRequestMode the file not
+// allowed is a hand edit of the allowed rules the copy holds, made before
+// the session loads the file, and a command of the old rules is served
+// from that copy.
 func TestAddRuleToAFileNotAllowedRecordsNoAllow(t *testing.T) {
-	var log lockedBuffer
-	a := newAllowStore(t)
-	h := startAddRuleDaemon(t, a, slog.New(slog.NewTextHandler(&log, nil)), a.record)
-	s := h.startSession(t)
-	ch := h.ask(t, "touch", "-a", "marker")
-	digest := s.addRuleKeptOld(t, h.rulesFile)
-	s.waitFor(t, "(digest "+digest+") is not allowed; run `hostrunner allow` on the host · request 1 runs once\n")
-	if got := awaitResult(t, ch); got.code != 0 {
-		t.Fatalf("got %+v, want the request to run once", got)
-	}
-	if ok, err := a.store.Allowed(a.place(), allow.Scope{Digest: digest, Settings: allowSettings}); err != nil || ok {
-		t.Fatalf("the store allows the file as written (digest %s): %v, %v; want it not allowed", digest, ok, err)
-	}
-	waitForLog(t, &log, notAllowedLog+h.rulesFile+" digest="+digest)
-	if got := h.run(t, containerRoot, "", "touch", "-a", "marker"); got.code != protocol.ExitRejected {
-		t.Fatalf("a later run of the new rule's command: got %+v, want it refused", got)
-	}
-	if got := h.run(t, containerRoot, "", "echo", "old"); got != (result{stdout: "old\n", stderr: notAllowedWarningLine(digest)}) {
-		t.Fatalf("a command of the old rules: got %+v, want it to run, with the warning of the change pending", got)
-	}
+	forEachMode(t, func(t *testing.T, m mode) {
+		var log lockedBuffer
+		a := newAllowStore(t)
+		content := addRuleRules
+		if m == perRequestMode {
+			content = handEditedAddRuleRules
+		}
+		h := m.startAddRuleDaemonOver(t, a, slog.New(slog.NewTextHandler(&log, nil)), content, a.record)
+		if m == perRequestMode {
+			if err := a.keep(h.rulesFile, rules.ContentDigest([]byte(addRuleRules)), []byte(addRuleRules)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s := h.startSession(t)
+		ch := h.ask(t, "touch", "-a", "marker")
+		digest := s.addRuleKeptOld(t, h.rulesFile)
+		s.waitFor(t, "(digest "+digest+") is not allowed; run `hostrunner allow` on the host · request 1 runs once\n")
+		if got := awaitResult(t, ch); got.code != 0 {
+			t.Fatalf("got %+v, want the request to run once", got)
+		}
+		if ok, err := a.store.Allowed(a.place(), allow.Scope{Digest: digest, Settings: allowSettings}); err != nil || ok {
+			t.Fatalf("the store allows the file as written (digest %s): %v, %v; want it not allowed", digest, ok, err)
+		}
+		waitForLog(t, &log, notAllowedLog+h.rulesFile+" digest="+digest)
+		if got := h.run(t, containerRoot, "", "touch", "-a", "marker"); got.code != protocol.ExitRejected {
+			t.Fatalf("a later run of the new rule's command: got %+v, want it refused", got)
+		}
+		if got := h.run(t, containerRoot, "", "echo", "old"); got != (result{stdout: "old\n", stderr: notAllowedWarningLine(digest)}) {
+			t.Fatalf("a command of the old rules: got %+v, want it to run, with the warning of the change pending", got)
+		}
+	})
 }
 
 // A rule added to a rules file that is allowed, whose allow the daemon
@@ -107,34 +134,36 @@ func TestAddRuleToAFileNotAllowedRecordsNoAllow(t *testing.T) {
 // written file is a change not allowed that is pending, though the daemon
 // does not reread by itself: it is logged and hostrun warns of it.
 func TestAddRuleKeepsTheOldRulesWhenTheAllowFails(t *testing.T) {
-	var log lockedBuffer
-	a := newAllowStore(t)
-	h := startAddRuleDaemon(t, a, slog.New(slog.NewTextHandler(&log, nil)),
-		func(allow.Scope, string) error { return errors.New("the allow store is read-only") })
-	a.allow(t, h.rulesFile, addRuleRules)
-	s := h.startSession(t)
-	ch := h.ask(t, "touch", "-a", "marker")
-	digest := s.addRuleKeptOld(t, h.rulesFile)
-	s.waitFor(t, "the allow store is read-only · request 1 runs once\n")
-	if got := awaitResult(t, ch); got.code != 0 {
-		t.Fatalf("got %+v, want the request to run once", got)
-	}
-	waitForLog(t, &log, notRecordedLog+h.rulesFile+" digest="+digest+` error="the allow store is read-only"`)
-	for _, line := range strings.Split(log.String(), "\n") {
-		if strings.Contains(line, notRecordedLog) && !strings.Contains(line, "level=WARN") {
-			t.Fatalf("the failure is not logged as a warning: %s", line)
+	forEachMode(t, func(t *testing.T, m mode) {
+		var log lockedBuffer
+		a := newAllowStore(t)
+		h := m.startAddRuleDaemon(t, a, slog.New(slog.NewTextHandler(&log, nil)),
+			func(allow.Scope, string) error { return errors.New("the allow store is read-only") })
+		a.allow(t, h.rulesFile, addRuleRules)
+		s := h.startSession(t)
+		ch := h.ask(t, "touch", "-a", "marker")
+		digest := s.addRuleKeptOld(t, h.rulesFile)
+		s.waitFor(t, "the allow store is read-only · request 1 runs once\n")
+		if got := awaitResult(t, ch); got.code != 0 {
+			t.Fatalf("got %+v, want the request to run once", got)
 		}
-	}
-	if strings.Contains(log.String(), `msg="rules reread"`) {
-		t.Fatalf("the daemon reread the rules:\n%s", log.String())
-	}
-	waitForLog(t, &log, notAllowedLog+h.rulesFile+" digest="+digest)
-	if got := h.run(t, containerRoot, "", "touch", "-a", "marker"); got.code != protocol.ExitRejected {
-		t.Fatalf("a later run of the new rule's command: got %+v, want it refused", got)
-	}
-	if got := h.run(t, containerRoot, "", "echo", "old"); got != (result{stdout: "old\n", stderr: notAllowedWarningLine(digest)}) {
-		t.Fatalf("a command of the old rules: got %+v, want it to run, with the warning of the change pending", got)
-	}
+		waitForLog(t, &log, notRecordedLog+h.rulesFile+" digest="+digest+` error="the allow store is read-only"`)
+		for _, line := range strings.Split(log.String(), "\n") {
+			if strings.Contains(line, notRecordedLog) && !strings.Contains(line, "level=WARN") {
+				t.Fatalf("the failure is not logged as a warning: %s", line)
+			}
+		}
+		if strings.Contains(log.String(), `msg="rules reread"`) {
+			t.Fatalf("the daemon reread the rules:\n%s", log.String())
+		}
+		waitForLog(t, &log, notAllowedLog+h.rulesFile+" digest="+digest)
+		if got := h.run(t, containerRoot, "", "touch", "-a", "marker"); got.code != protocol.ExitRejected {
+			t.Fatalf("a later run of the new rule's command: got %+v, want it refused", got)
+		}
+		if got := h.run(t, containerRoot, "", "echo", "old"); got != (result{stdout: "old\n", stderr: notAllowedWarningLine(digest)}) {
+			t.Fatalf("a command of the old rules: got %+v, want it to run, with the warning of the change pending", got)
+		}
+	})
 }
 
 // A rule added to a rules file that is allowed, whose allow is recorded but
@@ -142,27 +171,29 @@ func TestAddRuleKeepsTheOldRulesWhenTheAllowFails(t *testing.T) {
 // allowed: the request runs under it, a later run needs no approval, and
 // the failure is logged as a warning.
 func TestAddRuleIsRereadWhenAnAnsweredRequestIsNotRemoved(t *testing.T) {
-	var log lockedBuffer
-	a := newAllowStore(t)
-	h := startAddRuleDaemon(t, a, slog.New(slog.NewTextHandler(&log, nil)),
-		func(writtenOver allow.Scope, digest string) error {
-			if err := a.record(writtenOver, digest); err != nil {
-				return err
-			}
-			return &allow.RequestsNotRemovedError{Err: errors.New("the request is read-only")}
-		})
-	a.allow(t, h.rulesFile, addRuleRules)
-	s := h.startSession(t)
-	ch := h.ask(t, "touch", "-a", "marker")
-	s.addRule(t)
-	s.waitFor(t, ruleAddedText+" · request 1 runs under it\n")
-	if got := awaitResult(t, ch); got.code != 0 {
-		t.Fatalf("got %+v, want the request to run", got)
-	}
-	waitForLog(t, &log, `level=WARN msg="allow request not removed" file=`+h.rulesFile)
-	if got := h.run(t, containerRoot, "", "touch", "-a", "marker"); got != (result{}) {
-		t.Fatalf("a later run: got %+v, want it to run without asking", got)
-	}
+	forEachMode(t, func(t *testing.T, m mode) {
+		var log lockedBuffer
+		a := newAllowStore(t)
+		h := m.startAddRuleDaemon(t, a, slog.New(slog.NewTextHandler(&log, nil)),
+			func(writtenOver allow.Scope, digest string) error {
+				if err := a.record(writtenOver, digest); err != nil {
+					return err
+				}
+				return &allow.RequestsNotRemovedError{Err: errors.New("the request is read-only")}
+			})
+		a.allow(t, h.rulesFile, addRuleRules)
+		s := h.startSession(t)
+		ch := h.ask(t, "touch", "-a", "marker")
+		s.addRule(t)
+		s.waitFor(t, ruleAddedText+" · request 1 runs under it\n")
+		if got := awaitResult(t, ch); got.code != 0 {
+			t.Fatalf("got %+v, want the request to run", got)
+		}
+		waitForLog(t, &log, `level=WARN msg="allow request not removed" file=`+h.rulesFile)
+		if got := h.run(t, containerRoot, "", "touch", "-a", "marker"); got != (result{}) {
+			t.Fatalf("a later run: got %+v, want it to run without asking", got)
+		}
+	})
 }
 
 // A rule added to a rules file that is allowed, whose allow is recorded
@@ -170,27 +201,29 @@ func TestAddRuleIsRereadWhenAnAnsweredRequestIsNotRemoved(t *testing.T) {
 // reread as any rule allowed: the request runs under it, a later run needs
 // no approval, and the skipped file is logged as a warning.
 func TestAddRuleIsRereadWhenADamagedAllowFileIsSkipped(t *testing.T) {
-	var log lockedBuffer
-	a := newAllowStore(t)
-	h := startAddRuleDaemon(t, a, slog.New(slog.NewTextHandler(&log, nil)),
-		func(writtenOver allow.Scope, digest string) error {
-			if err := a.record(writtenOver, digest); err != nil {
-				return err
-			}
-			return &allow.DamagedFilesError{Files: []allow.DamagedFile{{Path: "/store/b.json", Err: errors.New("not json")}}}
-		})
-	a.allow(t, h.rulesFile, addRuleRules)
-	s := h.startSession(t)
-	ch := h.ask(t, "touch", "-a", "marker")
-	s.addRule(t)
-	s.waitFor(t, ruleAddedText+" · request 1 runs under it\n")
-	if got := awaitResult(t, ch); got.code != 0 {
-		t.Fatalf("got %+v, want the request to run", got)
-	}
-	waitForLog(t, &log, `level=WARN msg="damaged allow file skipped" file=`+h.rulesFile)
-	if got := h.run(t, containerRoot, "", "touch", "-a", "marker"); got != (result{}) {
-		t.Fatalf("a later run: got %+v, want it to run without asking", got)
-	}
+	forEachMode(t, func(t *testing.T, m mode) {
+		var log lockedBuffer
+		a := newAllowStore(t)
+		h := m.startAddRuleDaemon(t, a, slog.New(slog.NewTextHandler(&log, nil)),
+			func(writtenOver allow.Scope, digest string) error {
+				if err := a.record(writtenOver, digest); err != nil {
+					return err
+				}
+				return &allow.DamagedFilesError{Files: []allow.DamagedFile{{Path: "/store/b.json", Err: errors.New("not json")}}}
+			})
+		a.allow(t, h.rulesFile, addRuleRules)
+		s := h.startSession(t)
+		ch := h.ask(t, "touch", "-a", "marker")
+		s.addRule(t)
+		s.waitFor(t, ruleAddedText+" · request 1 runs under it\n")
+		if got := awaitResult(t, ch); got.code != 0 {
+			t.Fatalf("got %+v, want the request to run", got)
+		}
+		waitForLog(t, &log, `level=WARN msg="damaged allow file skipped" file=`+h.rulesFile)
+		if got := h.run(t, containerRoot, "", "touch", "-a", "marker"); got != (result{}) {
+			t.Fatalf("a later run: got %+v, want it to run without asking", got)
+		}
+	})
 }
 
 // sendReread sends rr on conn, the serving approval session's, as a session
@@ -216,50 +249,60 @@ func sendReread(t *testing.T, conn net.Conn, rr protocol.Reread) protocol.Reread
 // result says so, and the store allows neither the content reported nor
 // the one in the file.
 func TestAddRuleRecordsNoAllowWhenTheFileHoldsOtherContent(t *testing.T) {
-	var log lockedBuffer
-	a := newAllowStore(t)
-	h := startAddRuleDaemon(t, a, slog.New(slog.NewTextHandler(&log, nil)), a.record)
-	a.allow(t, h.rulesFile, addRuleRules)
-	conn := h.serveRaw(t)
-	const other = addRuleRules + "  - command: ls\n    args: any\n"
-	writeRules(t, h.rulesFile, other)
-	reported := rules.ContentDigest([]byte(touchRules))
-	res := sendReread(t, conn, protocol.Reread{Rule: "touch", Digest: reported, WrittenOver: rules.ContentDigest([]byte(addRuleRules))})
-	if res.Error == "" || res.Digest != "" {
-		t.Fatalf("got %+v, want an error: the daemon keeps its old rules", res)
-	}
-	for _, digest := range []string{reported, rules.ContentDigest([]byte(other))} {
-		if ok, err := a.store.Allowed(a.place(), allow.Scope{Digest: digest, Settings: allowSettings}); err != nil || ok {
-			t.Fatalf("the store allows content of digest %s: %v, %v; want it not allowed", digest, ok, err)
+	forEachMode(t, func(t *testing.T, m mode) {
+		var log lockedBuffer
+		a := newAllowStore(t)
+		h := m.startAddRuleDaemon(t, a, slog.New(slog.NewTextHandler(&log, nil)), a.record)
+		a.allow(t, h.rulesFile, addRuleRules)
+		conn := h.serveRaw(t)
+		const other = addRuleRules + "  - command: ls\n    args: any\n"
+		writeRules(t, h.rulesFile, other)
+		reported := rules.ContentDigest([]byte(touchRules))
+		res := sendReread(t, conn, protocol.Reread{Rule: "touch", Digest: reported, WrittenOver: rules.ContentDigest([]byte(addRuleRules))})
+		if res.Error == "" || res.Digest != "" {
+			t.Fatalf("got %+v, want an error: the daemon keeps its old rules", res)
 		}
-	}
-	if got := h.run(t, containerRoot, "", "ls"); got.code != protocol.ExitRejected {
-		t.Fatalf("a command of the file's content: got %+v, want it refused", got)
-	}
+		for _, digest := range []string{reported, rules.ContentDigest([]byte(other))} {
+			if ok, err := a.store.Allowed(a.place(), allow.Scope{Digest: digest, Settings: allowSettings}); err != nil || ok {
+				t.Fatalf("the store allows content of digest %s: %v, %v; want it not allowed", digest, ok, err)
+			}
+		}
+		if got := h.run(t, containerRoot, "", "ls"); got.code != protocol.ExitRejected {
+			t.Fatalf("a command of the file's content: got %+v, want it refused", got)
+		}
+	})
 }
 
 // A rule added to a rules file that is allowed records no allow of content
 // that does not parse as rules: the daemon keeps its old rules, the result
-// says so, and the store does not allow the content.
+// says so, and the store does not allow the content. In perRequestMode a
+// request process serves the copy of the allowed rules over that content,
+// and hostrun warns of the change not allowed.
 func TestAddRuleRecordsNoAllowWhenTheFileDoesNotParse(t *testing.T) {
-	var log lockedBuffer
-	a := newAllowStore(t)
-	h := startAddRuleDaemon(t, a, slog.New(slog.NewTextHandler(&log, nil)), a.record)
-	a.allow(t, h.rulesFile, addRuleRules)
-	conn := h.serveRaw(t)
-	const broken = "rules: [\n"
-	writeRules(t, h.rulesFile, broken)
-	digest := rules.ContentDigest([]byte(broken))
-	res := sendReread(t, conn, protocol.Reread{Rule: "touch", Digest: digest, WrittenOver: rules.ContentDigest([]byte(addRuleRules))})
-	if res.Error == "" || res.Digest != "" {
-		t.Fatalf("got %+v, want an error: the daemon keeps its old rules", res)
-	}
-	if ok, err := a.store.Allowed(a.place(), allow.Scope{Digest: digest, Settings: allowSettings}); err != nil || ok {
-		t.Fatalf("the store allows content of digest %s: %v, %v; want it not allowed", digest, ok, err)
-	}
-	if got := h.run(t, containerRoot, "", "echo", "old"); got != (result{stdout: "old\n"}) {
-		t.Fatalf("a command of the old rules: got %+v, want it to run", got)
-	}
+	forEachMode(t, func(t *testing.T, m mode) {
+		var log lockedBuffer
+		a := newAllowStore(t)
+		h := m.startAddRuleDaemon(t, a, slog.New(slog.NewTextHandler(&log, nil)), a.record)
+		a.allow(t, h.rulesFile, addRuleRules)
+		conn := h.serveRaw(t)
+		const broken = "rules: [\n"
+		writeRules(t, h.rulesFile, broken)
+		digest := rules.ContentDigest([]byte(broken))
+		res := sendReread(t, conn, protocol.Reread{Rule: "touch", Digest: digest, WrittenOver: rules.ContentDigest([]byte(addRuleRules))})
+		if res.Error == "" || res.Digest != "" {
+			t.Fatalf("got %+v, want an error: the daemon keeps its old rules", res)
+		}
+		if ok, err := a.store.Allowed(a.place(), allow.Scope{Digest: digest, Settings: allowSettings}); err != nil || ok {
+			t.Fatalf("the store allows content of digest %s: %v, %v; want it not allowed", digest, ok, err)
+		}
+		want := result{stdout: "old\n"}
+		if m == perRequestMode {
+			want.stderr = notAllowedWarningLine(digest)
+		}
+		if got := h.run(t, containerRoot, "", "echo", "old"); got != want {
+			t.Fatalf("a command of the old rules: got %+v, want %+v: it runs", got, want)
+		}
+	})
 }
 
 // A daemon that checks the allow of its rules file but records none (no
@@ -268,22 +311,24 @@ func TestAddRuleRecordsNoAllowWhenTheFileDoesNotParse(t *testing.T) {
 // written file is a change not allowed, the request runs once, and a later
 // run of the rule's command is refused.
 func TestAddRuleWithoutAnAllowRecordIsAHandEdit(t *testing.T) {
-	var log lockedBuffer
-	a := newAllowStore(t)
-	h := startRulesDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), addRuleRules, false,
-		daemon.WithSettings(allowSettings), daemon.WithAllowed(a.check))
-	a.allow(t, h.rulesFile, addRuleRules)
-	s := h.startSession(t)
-	ch := h.ask(t, "touch", "-a", "marker")
-	digest := s.addRuleKeptOld(t, h.rulesFile)
-	s.waitFor(t, "(digest "+digest+") is not allowed; run `hostrunner allow` on the host · request 1 runs once\n")
-	if got := awaitResult(t, ch); got.code != 0 {
-		t.Fatalf("got %+v, want the request to run once", got)
-	}
-	if ok, err := a.store.Allowed(a.place(), allow.Scope{Digest: digest, Settings: allowSettings}); err != nil || ok {
-		t.Fatalf("the store allows the file as written (digest %s): %v, %v; want it not allowed", digest, ok, err)
-	}
-	if got := h.run(t, containerRoot, "", "touch", "-a", "marker"); got.code != protocol.ExitRejected {
-		t.Fatalf("a later run of the new rule's command: got %+v, want it refused", got)
-	}
+	forEachMode(t, func(t *testing.T, m mode) {
+		var log lockedBuffer
+		a := newAllowStore(t)
+		h := m.startRulesDaemonAllowedIn(t, a, slog.New(slog.NewTextHandler(&log, nil)), addRuleRules,
+			daemon.WithSettings(allowSettings), daemon.WithAllowed(a.check))
+		a.allow(t, h.rulesFile, addRuleRules)
+		s := h.startSession(t)
+		ch := h.ask(t, "touch", "-a", "marker")
+		digest := s.addRuleKeptOld(t, h.rulesFile)
+		s.waitFor(t, "(digest "+digest+") is not allowed; run `hostrunner allow` on the host · request 1 runs once\n")
+		if got := awaitResult(t, ch); got.code != 0 {
+			t.Fatalf("got %+v, want the request to run once", got)
+		}
+		if ok, err := a.store.Allowed(a.place(), allow.Scope{Digest: digest, Settings: allowSettings}); err != nil || ok {
+			t.Fatalf("the store allows the file as written (digest %s): %v, %v; want it not allowed", digest, ok, err)
+		}
+		if got := h.run(t, containerRoot, "", "touch", "-a", "marker"); got.code != protocol.ExitRejected {
+			t.Fatalf("a later run of the new rule's command: got %+v, want it refused", got)
+		}
+	})
 }

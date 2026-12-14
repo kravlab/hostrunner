@@ -223,7 +223,10 @@ func activatedConn(fd uintptr) (net.Conn, error) {
 // (allow.Canonical: where up wrote them and hostrunner allow keeps the copy
 // when dir is reached through a symbolic link), and must not be reachable
 // through any mount of the armed container, read-only ones included, which
-// its mount check judges (serveConfig.readsFrom). It returns the
+// its mount check judges (serveConfig.readsFrom); nor must its approvals,
+// the approval socket a session's hub listens on and the standing
+// approvals file with its lock file (see requestApprovals), which the
+// container could otherwise answer or grant itself. It returns the
 // record too, whose ArmedAt picks the armed containers and whose rules a
 // request process without reread serves.
 func prepareRequest(dir, version string) (serveConfig, []watch.Runtime, activation.Record, error) {
@@ -251,7 +254,14 @@ func prepareRequest(dir, version string) (serveConfig, []watch.Runtime, activati
 		return serveConfig{}, nil, activation.Record{}, fmt.Errorf("the arm record: %w", err)
 	}
 	cfg.runsIn = settings.ProcessPerRequest
-	cfg.readsFrom = []string{activation.EnvFile(base), activation.RecordFile(base), activation.RulesCopyFile(base)}
+	approvalSocket, standing, err := requestApprovals(cfg)
+	if err != nil {
+		return serveConfig{}, nil, activation.Record{}, err
+	}
+	cfg.readsFrom = []string{
+		activation.EnvFile(base), activation.RecordFile(base), activation.RulesCopyFile(base),
+		approvalSocket, standing.Path, standing.Lock,
+	}
 	return cfg, runtimes, record, nil
 }
 
@@ -262,7 +272,12 @@ func prepareRequest(dir, version string) (serveConfig, []watch.Runtime, activati
 // without reread those of the arm of record, when allowed (see
 // selectRules), finds the armed containers of that arm with runtimes for
 // the mount check (see wireRequestMountCheck), then serves the request with a Server built
-// with the options a daemon has too (see serverOptions). When it cannot,
+// with the options a daemon has too (see serverOptions), whose approvals go
+// through the hub of the approval session of its runtime directory, if one
+// listens there, and whose standing approvals are those of the standing
+// file beside it (see requestApprovals, daemon.WithSessionSocket); a
+// request the session answers by adding a rule, which the hub reread, has
+// it select its rules again before it runs (see selectPolicy). When it cannot,
 // it refuses the request (see daemon.RefuseRequest): rules not allowed
 // with 126, any other failure, which it returns too, with 125. The
 // message of the 126 goes to the container, so it holds no host path (see
@@ -320,7 +335,22 @@ func serveRequest(
 		"watch", cfg.watch,
 		"mount_check", cfg.MountCheck,
 	)
+	approvalSocket, standing, err := requestApprovals(cfg)
+	if err != nil {
+		return fail("the request process cannot find its approval session", err)
+	}
 	srvOpts := append(opts, mountOpts...)
+	srvOpts = append(srvOpts, daemon.WithSessionSocket(approvalSocket, standing))
+	// A request answered by a rule added, which the hub reread, runs under
+	// the rules the request process selects then.
+	reselect := func() (daemon.Policy, string, error) {
+		p, err := selectPolicy(cfg, record)
+		if err != nil {
+			return nil, "", err
+		}
+		return p, p.Digest(), nil
+	}
+	srvOpts = append(srvOpts, daemon.WithReread(policy.Digest(), reselect))
 	if served.over != "" {
 		reportRulesNotAllowed(cfg, log, served.over)
 		srvOpts = append(srvOpts, daemon.WithRulesNotAllowed(served.over))
@@ -411,6 +441,32 @@ func selectRules(cfg serveConfig, record activation.Record) (servedRules, *reque
 		return servedRules{policy: copied, over: digest}, nil
 	}
 	return refuseNotAllowed(cfg, digest)
+}
+
+// selectPolicy is selectServed for a caller that needs only the rules
+// selected: a request process rereading its rules for a rule added (see
+// serveRequest).
+func selectPolicy(cfg serveConfig, record activation.Record) (*rules.Policy, error) {
+	served, err := selectServed(cfg, record)
+	return served.policy, err
+}
+
+// selectServed is selectRules for a caller that serves the rules selected
+// or nothing: the hub of an approval session (see approvalHub) and, through
+// selectPolicy, a request process rereading its rules for a rule added.
+// What a request process would refuse its request for, the *requestRefusal
+// of rules not selected or the *launch.NotAllowedError of rules not
+// allowed, is an error; otherwise the rules served have a policy, and over
+// when they are the copy of the last allowed rules.
+func selectServed(cfg serveConfig, record activation.Record) (servedRules, error) {
+	served, refusal := selectRules(cfg, record)
+	if refusal != nil {
+		return servedRules{}, fmt.Errorf("%s: %w", refusal.message, refusal.err)
+	}
+	if served.notAllowed != nil {
+		return servedRules{}, served.notAllowed
+	}
+	return served, nil
 }
 
 // reportRulesNotAllowed reports the content of the rules file of cfg, whose

@@ -20,7 +20,8 @@ import (
 // A file that does not load keeps the rules served and is logged once
 // for its content; a missing one loads as rules that deny every command.
 // Either way the session serving the daemon is told, if it reads that
-// (protocol.Serve.Notices).
+// (protocol.Serve.Notices). Serve watches the file, and so does
+// ServeApprovals for a hub (see WithHub), whose session is told alike.
 // Without WithApprovals or WithReread it does nothing.
 func WithRereadEvery(interval time.Duration) Option {
 	return func(s *Server) { s.rereadEvery = interval }
@@ -54,7 +55,9 @@ func WithAllowRequest(request func(digest string) error) Option {
 // rules file holds content of digest, which a human on the host has not
 // allowed and the Server does not serve: a request process serving the copy
 // of the last allowed rules (ADR 0014) over content not allowed makes its
-// Server so. The Server reports the content as it reports a refusal of its
+// Server so, and so does the hub of an approval session (see WithHub) made
+// as the copy is served, so that its session is told of the content as it
+// starts serving and its rules watcher does not report it again. The Server reports the content as it reports a refusal of its
 // watcher, for the warning it gives the hostrun of every exchange while the
 // content stays not allowed (see pendingAllowWarning); the allow check
 // (see WithAllowed) judges whether it is allowed still. Unlike that
@@ -113,8 +116,10 @@ func statRules(path string) fileState {
 }
 
 // watchRules looks at the rules file every rereadEvery until ctx is done
-// and rereads it when it changed (see rereadChanged). The first look
-// always reads it, so an edit made before Serve started is not missed.
+// and rereads it when it changed (see rereadChanged). Serve runs it for a
+// daemon, ServeApprovals for a hub, each until it returns. The first look
+// always reads it, so an edit made before Serve or ServeApprovals started
+// is not missed.
 // While content not allowed is pending (see WithAllowed), every look
 // reads the file, changed or not, so an allow made meanwhile is taken at
 // the next look.

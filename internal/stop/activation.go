@@ -7,72 +7,14 @@ import (
 	"time"
 
 	"github.com/kravlab/hostrunner/internal/activation"
-	"github.com/kravlab/hostrunner/internal/allow"
+	"github.com/kravlab/hostrunner/internal/daemonlist"
 	"github.com/kravlab/hostrunner/internal/hostterm"
 	"github.com/kravlab/hostrunner/internal/launch"
-	"github.com/kravlab/hostrunner/internal/protocol"
-	"github.com/kravlab/hostrunner/internal/settings"
 )
 
 // errNoActivation means the activation socket of a runtime directory is
 // no longer there to be stopped: it is gone, or replaced by a daemon.
 var errNoActivation = errors.New("no activation socket")
-
-// lookupActivation is activation.Lookup for the runtime directory dir,
-// named by its allow.Canonical path as `up` names it, in the unit
-// directory unitDir: none for an empty unitDir, or a dir that cannot be
-// resolved, as a missing one cannot.
-func lookupActivation(dir, unitDir string) (activation.Record, bool, error) {
-	base, ok := activationBase(dir, unitDir)
-	if !ok {
-		return activation.Record{}, false, nil
-	}
-	return activation.Lookup(base, unitDir)
-}
-
-// findActivation is activation.Find under the runtime root root, named by
-// its allow.Canonical path as `up` names a runtime directory's parent, in
-// the unit directory unitDir: none for an empty unitDir, or a root that
-// cannot be resolved. It returns the errors of the runtime directories
-// that could not be read beside those found.
-func findActivation(root, unitDir string) ([]activation.Found, []error) {
-	base, ok := activationBase(root, unitDir)
-	if !ok {
-		return nil, nil
-	}
-	return activation.Find(base, unitDir)
-}
-
-// activationBase returns the allow.Canonical path of p, the name `up` gives
-// a runtime directory or its parent, and whether activation sockets are
-// looked for at all: not for an empty unitDir, or a p that cannot be
-// resolved.
-func activationBase(p, unitDir string) (string, bool) {
-	base, err := allow.Canonical(p)
-	if unitDir == "" || err != nil {
-		return "", false
-	}
-	return base, true
-}
-
-// activationInfo is what the arm record r says of its activation socket,
-// as a daemon says it of itself: its workspaces, its build version, the
-// process per-request, and the rules file, the rereading and the daemon
-// settings it armed with (by their key names, which carry the container
-// selector a restart keeps, see Restart.Settings).
-func activationInfo(r activation.Record) protocol.DaemonInfo {
-	return protocol.DaemonInfo{
-		Version:            protocol.ApprovalVersion,
-		Workspace:          r.Workspace,
-		ContainerWorkspace: r.ContainerWorkspace,
-		BuildVersion:       r.BuildVersion,
-		Process:            string(settings.ProcessPerRequest),
-		RulesFile:          r.Settings[settings.RulesFileKey],
-		Rereads:            r.Settings[settings.RereadKey] == "true",
-		NoReread:           r.Settings[settings.RereadKey] == "false",
-		Settings:           r.Settings,
-	}
-}
 
 // stopActivationOrDaemon is stopActivation for the activation socket of
 // the runtime directory dir that a stop chose before it held the lock: if
@@ -97,10 +39,18 @@ func (t *term) stopActivationOrDaemon(ctx context.Context, cfg Config, dir strin
 // cfg.StopTimeout. A restart prepares its replacement first (see
 // activationEnding). While request processes run, cfg.Answer, or the
 // human, says whether they are killed or finish (see whatOfRequests);
-// leaving it running stops nothing. Once the socket is stopped, the
+// leaving it running stops nothing. Before anything is stopped it says, as
+// a stop of a daemon does, how many standing and session approvals end with
+// the hub of an approval session answering on the approval socket (see
+// sayHubApprovals), before removing the activation socket deletes the
+// standing approvals; also when the stop then is left running, or the wait
+// for the requests ends early and keeps the hub. Once the socket is stopped, the
 // requests are killed or waited for (see waitRequests), then it is
 // removed, also when the wait ended early, which is an error saying the
-// requests finish on their own and starts no replacement. A step that
+// requests finish on their own and starts no replacement. Once removed,
+// so that no new request process starts, the hub of an approval session
+// answering on its approval socket is stopped (see launch.StopHub), unless the
+// wait ended early: the requests finishing on their own keep it. A step that
 // fails is an error naming it, and leaves what later steps would remove.
 // The activation socket is looked up again once the lock is held, as a
 // concurrent `up` may have replaced it while the stop waited: none found
@@ -114,7 +64,7 @@ func (t *term) stopActivation(ctx context.Context, cfg Config, dir string) error
 		return err
 	}
 	defer unlock()
-	_, found, err := lookupActivation(dir, cfg.UnitDir)
+	_, found, err := activation.Lookup(dir, cfg.UnitDir)
 	if err != nil {
 		return fmt.Errorf("%s: %w; the activation socket keeps running", name, err)
 	}
@@ -129,6 +79,9 @@ func (t *term) stopActivation(ctx context.Context, cfg Config, dir string) error
 	if err != nil {
 		return err
 	}
+	// Asked before anything is stopped, and so before a.Remove deletes the
+	// standing approvals file, which the hub counts them from.
+	t.sayHubApprovals(ctx, name, dir)
 	requests, err := a.RequestProcesses(ctx, cfg.StopTimeout)
 	if err != nil {
 		return fmt.Errorf("%s: %w", name, err)
@@ -154,8 +107,33 @@ func (t *term) stopActivation(ctx context.Context, cfg Config, dir string) error
 	if interrupted != nil {
 		return fmt.Errorf("%s: stopped, %w", name, interrupted)
 	}
-	// Nothing accepts on its sockets any more, which stopped sees at once.
+	if err := launch.StopHub(ctx, dir); err != nil {
+		return fmt.Errorf("%s: stopped, but the approval session's hub did not stop: %w", name, err)
+	}
+	// Nothing accepts on its socket any more; stopped waits for the hub to
+	// close the approval socket.
 	return t.stopped(ctx, cfg, dir, e)
+}
+
+// sayHubApprovals says, as stopDaemon does for a daemon (see sayApprovals),
+// how many standing and session approvals end with the hub of an approval
+// session answering on the approval socket of dir, named name, as the hub
+// counts them with FrameRunning. Nothing answering, or a hub that does not
+// say what it holds, needs nothing said: the stop goes on, and stops the hub
+// all the same (see launch.StopHub).
+func (t *term) sayHubApprovals(ctx context.Context, name, dir string) {
+	conn, err := dial(ctx, launch.ApprovalSocket(dir))
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(exchangeTimeout))
+	if _, err := daemonlist.Hello(conn); err != nil {
+		return
+	}
+	if list, err := running(conn); err == nil {
+		t.sayApprovals(name, list)
+	}
 }
 
 // endRequests ends the n request processes of a, stopped and named name, as
@@ -197,7 +175,7 @@ func (t *term) activationEnding(cfg Config, dir string) (ending, error) {
 		return ending{kind: justStop}, nil
 	}
 	name := hostterm.Display(dir)
-	record, found, err := lookupActivation(dir, cfg.UnitDir)
+	record, found, err := activation.Lookup(dir, cfg.UnitDir)
 	if err != nil {
 		return ending{}, fmt.Errorf("%s: %w; the activation socket keeps running", name, err)
 	}
@@ -207,7 +185,7 @@ func (t *term) activationEnding(cfg Config, dir string) (ending, error) {
 	if record.Workspace == "" {
 		return ending{}, fmt.Errorf("%s: its arm record names no workspace; the activation socket keeps running: run hostrunner up in its workspace again", name)
 	}
-	info := activationInfo(record)
+	info := record.DaemonInfo()
 	return t.replacement(cfg, dir, &info, "the activation socket")
 }
 

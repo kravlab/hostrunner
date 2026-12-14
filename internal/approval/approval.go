@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -53,6 +54,28 @@ type Config struct {
 	// setting approve_tail_lines sets it, settings.DefaultApproveTailLines
 	// by default.
 	TailLines int
+	// Hub, when set, makes a hub for Socket, an approval socket nothing
+	// listens on: when its runtime directory has an activation socket, it
+	// listens on the approval socket and returns ok and serve, which serves
+	// it as the hub of the session until its ctx ends (a daemon.Server
+	// with daemon.WithHub, whose ServeApprovals it is), numbering its
+	// requests after after, the last request number of the hub the session
+	// took over (protocol.Moved), 0 for none; ok is false when the
+	// directory has none. Run then serves the hub as it serves a daemon,
+	// and the request processes of the activation socket relay their
+	// approvals through it. An error wrapping transport.ErrAlreadyListening
+	// says another session's hub listened there first, which Run then
+	// serves as a daemon another session may serve. Nil makes none: the
+	// socket has no approvals.
+	Hub func(ctx context.Context, socket string, after uint64) (serve func(ctx context.Context) error, ok bool, err error)
+	// UnitDir is the unit directory of the user service manager, where
+	// `up` installs the units of activation sockets (see
+	// activation.UserUnitDir). With Hub, which serves them, the list of
+	// daemons shows the activation sockets under Root that nothing listens
+	// for yet beside the daemons (see choose), and the wait for the next
+	// daemon in a runtime directory also ends once Hub makes the session a
+	// hub there (see awaitDaemon). "" looks for none.
+	UnitDir string
 }
 
 // errNoEditor is what editInEditor returns when neither $VISUAL nor
@@ -191,13 +214,28 @@ var scopeTexts = map[protocol.Scope]scopeText{
 // the session taken over says so and ends. With cfg.Socket, a daemon
 // another session serves is taken over once the human confirms (see
 // askTakeOver). When its daemon ends, the session waits for the next one
-// in the same runtime directory. It returns an error when it cannot serve
-// the daemon cfg.Socket names: one without an approval socket has no
-// approvals, and one another session serves is left to it unless taken
-// over.
-func Run(ctx context.Context, cfg Config, in io.Reader, out io.Writer) error {
+// in the same runtime directory, or, with cfg.Hub and cfg.UnitDir, a new
+// activation socket there that cfg.Hub makes a hub for (see awaitDaemon). It returns an error when it
+// cannot serve the daemon cfg.Socket names: one without an approval
+// socket has no approvals, and one another session serves is left to it
+// unless taken
+// over. With cfg.Hub, a socket nothing listens on, in a runtime directory
+// with an activation socket, gets a hub of the session's own, which the
+// session then serves as a daemon (see Config.Hub): one hub per socket
+// (see hubs), each running until Run returns, also while the session
+// serves another socket or lists the daemons; all stop before Run
+// returns, and Run returns their errors too, each once. A hub that ends by
+// itself (`hostrunner stop` stops it) is dropped: the session waits as for
+// the next daemon and starts a new hub the next time nothing listens
+// there, and Run returns the dropped hub's error as well. A hub taken over
+// leaves the socket to the session that took over, which then listens
+// there with its own hub (protocol.FrameMoved), the one it had there
+// stopped first.
+func Run(ctx context.Context, cfg Config, in io.Reader, out io.Writer) (err error) {
 	t := &term{out: out, Input: hostterm.NewInput(in), version: cmp.Or(cfg.BuildVersion, hostterm.DevVersion), tailLines: cfg.TailLines}
 	defer t.Close()
+	var h hubs
+	defer func() { err = errors.Join(err, h.stop()) }()
 	fmt.Fprintf(out, "hostrunner approve %s\n", hostterm.Display(t.version))
 	socket, takeOver := cfg.Socket, false
 	first := socket != ""
@@ -210,12 +248,39 @@ func Run(ctx context.Context, cfg Config, in io.Reader, out io.Writer) error {
 		}
 		then, said, err := t.serveDaemon(ctx, socket, takeOver, cfg.Root != "")
 		takeOver = false
+		if then == nextNoDaemon && cfg.Hub != nil && !h.started(socket) && transport.NothingListens(err) {
+			listens, err := h.listen(ctx, cfg.Hub, socket)
+			if err != nil {
+				return err
+			}
+			if listens {
+				continue // a hub listens: it is served as a daemon
+			}
+		}
 		if then == nextNoDaemon && !first && cfg.Root == "" {
 			// Its daemon went away between waits or at the question: the
 			// session waits for the next one, as when it ends while served.
 			then, said = nextAwait, goneSaid
 		}
 		switch {
+		case then == nextMoved:
+			// The hub it took over left the socket to the session, which
+			// listens there with its own, the one before on that socket
+			// (a hub of its own it took over) stopped first.
+			if err := h.stopAt(socket); err != nil {
+				return err
+			}
+			if cfg.Hub == nil {
+				return errMoved
+			}
+			// Its hub numbers its requests after those of the hub taken
+			// over. Should another session's hub listen there first, it is
+			// served as a daemon another session may serve.
+			var moved movedError
+			errors.As(err, &moved)
+			if _, err := h.start(ctx, cfg.Hub, socket, moved.lastRequest); err != nil && !errors.Is(err, transport.ErrAlreadyListening) {
+				return err
+			}
 		case then == nextNoDaemon && first:
 			return fmt.Errorf("%s has no approvals: no daemon takes them there: %w", strings.TrimSuffix(socket, protocol.ApprovalSuffix), err)
 		case then == nextServedElsewhere && cfg.Root == "":
@@ -242,10 +307,12 @@ func Run(ctx context.Context, cfg Config, in io.Reader, out io.Writer) error {
 		case then == nextList:
 			socket = ""
 		case then == nextAwait:
-			switch t.awaitDaemon(ctx, socket, cfg.Root != "", said) {
+			switch then, err := t.awaitDaemon(ctx, cfg, &h, socket, said); then {
 			case nextServe: // serve it
 			case nextList:
 				socket = ""
+			case nextFailed:
+				return err
 			default:
 				return nil
 			}
@@ -254,6 +321,135 @@ func Run(ctx context.Context, cfg Config, in io.Reader, out io.Writer) error {
 		}
 		first = false
 	}
+}
+
+// hubs are the hubs a session made (see Config.Hub), one per approval
+// socket, each a hub of its own; its zero value has none. A hub lives
+// until Run returns, also while its session serves another socket or
+// lists the daemons, so that another session can serve it meanwhile.
+type hubs struct {
+	by map[string]*hub // by approval socket
+}
+
+// started reports whether the hub on socket was started and has not ended
+// by itself (see hub.started).
+func (hs *hubs) started(socket string) bool {
+	h := hs.by[socket]
+	return h != nil && h.started()
+}
+
+// start starts a hub on socket, which has none running (see hub.start),
+// and reports whether it does.
+func (hs *hubs) start(ctx context.Context, newHub func(context.Context, string, uint64) (func(context.Context) error, bool, error), socket string, after uint64) (bool, error) {
+	h := hs.by[socket]
+	if h == nil {
+		if hs.by == nil {
+			hs.by = make(map[string]*hub)
+		}
+		h = &hub{}
+		hs.by[socket] = h
+	}
+	return h.start(ctx, newHub, socket, after)
+}
+
+// listen starts a hub on socket, which has none running, numbering its
+// requests from the first, and reports whether something listens there
+// now to be served: the hub, or another session's hub that listened there
+// first (transport.ErrAlreadyListening), served as a daemon another
+// session may serve. It is false when newHub makes no hub there.
+func (hs *hubs) listen(ctx context.Context, newHub func(context.Context, string, uint64) (func(context.Context) error, bool, error), socket string) (bool, error) {
+	started, err := hs.start(ctx, newHub, socket, 0)
+	if errors.Is(err, transport.ErrAlreadyListening) {
+		return true, nil
+	}
+	return started, err
+}
+
+// stopAt stops the hub on socket, if there is one, and returns its errors
+// (see hub.stop), leaving the other hubs running.
+func (hs *hubs) stopAt(socket string) error {
+	h := hs.by[socket]
+	if h == nil {
+		return nil
+	}
+	delete(hs.by, socket)
+	return h.stop()
+}
+
+// stop stops every hub, in the order of their sockets, and returns their
+// errors joined, each once: it leaves hs with none, so a second stop
+// returns nil at once.
+func (hs *hubs) stop() error {
+	var err error
+	for _, socket := range slices.Sorted(maps.Keys(hs.by)) {
+		err = errors.Join(err, hs.by[socket].stop())
+	}
+	hs.by = nil
+	return err
+}
+
+// hub is the hub a session made for one socket (see hubs), served in a
+// goroutine of its own; its zero value has none. A hub can end by itself
+// (`hostrunner stop` stops it with protocol.FrameStop): started then drops
+// it, keeping its error for stop, so that the session starts a new one the
+// next time nothing listens on the socket. stop returns those errors and
+// leaves h with no hub again.
+type hub struct {
+	cancel context.CancelFunc // stops the hub; nil until it is started, and once dropped or stopped
+	done   chan error         // the hub's error, once it has stopped
+	ended  error              // the errors of the hubs dropped once they ended by themselves, until stop returns them
+}
+
+// started reports whether h was started and has not ended by itself. One
+// that has ended is dropped, its error kept for stop, and reported as not
+// started.
+func (h *hub) started() bool {
+	if h.cancel == nil {
+		return false
+	}
+	select {
+	case err := <-h.done:
+		h.cancel()
+		h.ended = errors.Join(h.ended, err)
+		h.cancel, h.done = nil, nil
+		return false
+	default:
+		return true
+	}
+}
+
+// start asks newHub for a hub on socket, numbering its requests after
+// after (see Config.Hub), and, when there is one, serves it until stop,
+// and reports whether it does. Its context outlives ctx's cancellation,
+// so that the session, interrupted, leaves the hub before the hub stops,
+// as it leaves a daemon.
+func (h *hub) start(ctx context.Context, newHub func(context.Context, string, uint64) (func(context.Context) error, bool, error), socket string, after uint64) (bool, error) {
+	serve, ok, err := newHub(ctx, socket, after)
+	if err != nil {
+		return false, fmt.Errorf("start the approval session's hub: %w", err)
+	}
+	if !ok {
+		return false, nil
+	}
+	ctx, h.cancel = context.WithCancel(context.WithoutCancel(ctx))
+	h.done = make(chan error, 1)
+	go func() { h.done <- serve(ctx) }()
+	return true, nil
+}
+
+// stop stops the hub, if it was started, and returns its error once it
+// has stopped, joined to those of the hubs dropped before (see started).
+// It leaves h with none, its errors returned: a second stop returns nil at
+// once, so that no error is returned twice and no stop waits on a hub
+// another stop has already waited for.
+func (h *hub) stop() error {
+	err := h.ended
+	if h.cancel != nil {
+		h.cancel()
+		err = errors.Join(err, <-h.done)
+	}
+	*h = hub{}
+	return err
 }
 
 // errServed is why a session does not serve a daemon another session
@@ -272,7 +468,24 @@ const (
 	nextNoDaemon                        // no daemon answered on the socket
 	nextFailed                          // the daemon would not be served, for another reason
 	nextServedElsewhere                 // another session serves the daemon, not taken over
+	nextMoved                           // the hub taken over left the socket to this session (protocol.FrameMoved)
 )
+
+// errMoved is what serve returns when the hub of another session, taken
+// over, answers with protocol.FrameMoved: the approval socket is the
+// session's own to listen on, with a hub of its own.
+var errMoved = errors.New("the approval session's hub moved to this session")
+
+// movedError is the errMoved serve returns, with the last request number
+// the hub taken over gave (protocol.Moved.LastRequest), which the
+// session's own hub numbers its requests after.
+type movedError struct{ lastRequest uint64 }
+
+// Error returns the text of errMoved.
+func (movedError) Error() string { return errMoved.Error() }
+
+// Is reports whether target is errMoved.
+func (movedError) Is(target error) bool { return target == errMoved }
 
 // serveDaemon serves the daemon on socket, taking it over from the session
 // serving it with takeOver, until the human or the daemon ends it; canList
@@ -287,7 +500,8 @@ const (
 // its mount check has failed (see mountCheckFailedText), and the warnings
 // about its containers that hold (protocol.DaemonInfo.Warnings).
 // Without takeOver, a daemon another session serves is not served
-// (nextServedElsewhere, errServed).
+// (nextServedElsewhere, errServed); a hub taken over moves to the session
+// (nextMoved, a movedError).
 func (t *term) serveDaemon(ctx context.Context, socket string, takeOver, canList bool) (next, string, error) {
 	conn, err := transport.Unix{Path: socket}.Dial(ctx)
 	if err != nil {
@@ -312,6 +526,9 @@ func (t *term) serveDaemon(ctx context.Context, socket string, takeOver, canList
 	if err := serve(conn, takeOver); err != nil {
 		if err.Error() == protocol.ServedRefusal {
 			return nextServedElsewhere, "", errServed
+		}
+		if errors.Is(err, errMoved) {
+			return nextMoved, "", err
 		}
 		return nextFailed, "", err
 	}
@@ -385,7 +602,8 @@ func halfClose(conn net.Conn) {
 // changed but not allowed (protocol.RulesNotAllowed.Text), of a failed
 // mount check (see mountCheckFailedText), the daemon's warnings about its
 // containers (protocol.DaemonWarning) and the frames of the approved runs
-// (see runs).
+// (see runs). A hub taken over answers with protocol.FrameMoved: serve
+// then returns a movedError.
 func serve(conn io.ReadWriter, takeOver bool) error {
 	if err := protocol.WriteJSON(conn, protocol.FrameServe, protocol.Serve{TakeOver: takeOver, Notices: true, Runs: true, MountCheck: true, RulesNotAllowed: true, Warnings: true}); err != nil {
 		return err
@@ -393,6 +611,13 @@ func serve(conn io.ReadWriter, takeOver bool) error {
 	f, err := protocol.ReadFrame(conn)
 	if err != nil {
 		return fmt.Errorf("the daemon did not answer: %w", err)
+	}
+	if f.Type == protocol.FrameMoved {
+		var m protocol.Moved
+		if err := protocol.DecodeJSON(f, &m); err != nil {
+			return err
+		}
+		return movedError{lastRequest: m.LastRequest}
 	}
 	if f.Type != protocol.FrameServing {
 		return daemonlist.ErrorOf(f)

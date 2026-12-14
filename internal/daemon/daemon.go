@@ -17,7 +17,9 @@
 // a rule to the rules file makes the daemon reread it (WithReread), and
 // with WithRereadEvery the daemon rereads it by itself once it changes
 // (see reread.go). The session that asks for them learns how the runs a
-// human approved go (see runs.go).
+// human approved go (see runs.go). With an activation socket, a request
+// process's approvals go through the hub of the approval session, which
+// listens on the approval socket in a daemon's place (see relay.go).
 package daemon
 
 import (
@@ -78,13 +80,23 @@ type Server struct {
 	mountOffHint     *string                                                  // nil: the mount check is off; see WithMountCheck
 	mountLiveCheck   MountCheck                                               // the mount check made before every request; see WithMountCheck
 	environment      *Environment                                             // what commands and secret sources run with; never nil, see WithEnvironment
+	hub              bool                                                     // it is the hub of an approval session; see WithHub
+	hubAfter         uint64                                                   // the request number a hub numbers its requests after; see WithHub
+	moves            *hubMoves                                                // a hub's relays, told when its session is taken over; see moveHub
+	hubMount         *mountState                                              // a hub's mount check, which keeps what its request processes forward; nil for no hub; see WithHub
+	sessionSocket    string                                                   // "": a request is served by no approval session through a hub; see WithSessionSocket
+	standingFiles    *StandingFiles                                           // nil: standing approvals live in memory; see WithHub, WithSessionSocket
 
 	// The order of the locks: a goroutine takes one only while it holds
 	// none listed after it, so they never wait for each other in a cycle.
-	// approvals.takeovers, then the mount check's hold (see serveSession);
+	// approvals.takeovers, then the mount check's hold (see serveSession),
+	// and a hub's stop takes takeovers, then mu, with nothing else held
+	// (see markStopping);
 	// rereading; noticing; warnMu; then notAllowedMu, armMu and mu, each
 	// held alone; then the locks of the approvals and of the sessions'
-	// frameWriters, which take none of these. refuseNotAllowed and
+	// frameWriters, which take none of these. A hub's relay.mu and
+	// hubMoves.mu are held alone (see relay, hubMoves), and a relay's
+	// sending only around its frameWriter's lock. refuseNotAllowed and
 	// endNotAllowed release notAllowedMu before they take noticing (see
 	// noticeChanges), and a reread holding rereading may take noticing
 	// (see rereadRules).
@@ -100,8 +112,8 @@ type Server struct {
 	noticing       sync.Mutex
 	noticed        []protocol.RulesNotAllowed // the changes not allowed pending, as the session serving was last told of them; see noticeChanges
 	mu             sync.Mutex
-	stopServe      context.CancelFunc                 // stops the running Serve; nil when not serving
-	closeListeners func()                             // closes the running Serve's sockets; nil when not serving
+	stopServe      context.CancelFunc                 // stops the running Serve, or a hub's ServeApprovals; nil when not serving
+	closeListeners func()                             // closes the sockets of the running Serve, or a hub's ServeApprovals; nil when not serving
 	policy         Policy                             // the rules served; see rules
 	digest         string                             // their digest; see rulesDigest
 	running        map[uint64]protocol.RunningCommand // the commands started and not yet finished; see track
@@ -208,7 +220,7 @@ func (s *Server) rulesDigest() string {
 // (WithReread's, or a reread's). If f returns true, the Server steps
 // aside: it answers so and then stops Serve, so `up` can start a new
 // daemon. f is called from connection goroutines, so it must be safe for
-// concurrent use.
+// concurrent use. A hub (see WithHub) never calls it.
 func WithArmHandler(f func(a protocol.Arm, digest string) (stepAside bool)) Option {
 	return func(s *Server) { s.onArm = f }
 }
@@ -275,9 +287,21 @@ func New(mapper *workspace.Mapper, policy Policy, log *slog.Logger, opts ...Opti
 	s := newServer(log, opts)
 	s.mapper, s.policy = mapper, policy
 	// After the options, so that WithMountCheck, WithApprovals and
-	// WithWarnings work in any order.
-	if s.mountOffHint != nil {
+	// WithWarnings work in any order. A hub checks no mounts itself: its
+	// mount check keeps the results its request processes forward (see
+	// handleRelay).
+	if s.hub {
+		s.hubMount = &mountState{log: s.log, approvals: s.approvals, warnings: s.warnings}
+		s.mount = s.hubMount
+	} else if s.mountOffHint != nil {
 		s.mount = &mountState{log: s.log, approvals: s.approvals, offHint: *s.mountOffHint, warnings: s.warnings, liveCheck: s.mountLiveCheck}
+	}
+	// After the options too, so that WithHub works before WithApprovals.
+	if s.standingFiles != nil && s.approvals != nil {
+		s.approvals.standing = s.standingFiles
+	}
+	if s.hub && s.approvals != nil {
+		s.approvals.lastID = s.hubAfter
 	}
 	return s
 }
@@ -304,8 +328,9 @@ func newServer(log *slog.Logger, opts []Option) *Server {
 // kills running commands and returns once every connection is finished.
 // Temporary accept errors (e.g. out of file descriptors) are retried with
 // backoff. It returns nil when stopped by cancellation, a step aside or a
-// stop request, and the accept error otherwise. A stop that drains closes
-// l at once and stops Serve once no command runs; a Server stopped by a
+// stop request, and the accept error otherwise. A stop request closes l at
+// once, before it is confirmed (see Server.stop), and one that drains
+// stops Serve once no command runs; a Server stopped by a
 // stop request does not Serve again. With WithApprovals it accepts
 // approval sessions on the approval socket meanwhile, and closes that
 // socket when it stops too; with WithRereadEvery it rereads the rules file
@@ -338,7 +363,11 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 		backoff time.Duration
 	)
 	if s.approvals != nil {
-		contain.GoIn(ctx, &wg, func() { s.serveApprovals(ctx, &wg) })
+		contain.GoIn(ctx, &wg, func() {
+			if err := s.serveApprovals(ctx, &wg); err != nil {
+				s.log.Warn("approval socket failed", "error", err)
+			}
+		})
 	}
 	if s.rereadsByItself() {
 		contain.GoIn(ctx, &wg, func() { s.watchRules(ctx) })
@@ -355,8 +384,10 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 				case <-ctx.Done():
 				}
 			}
-			if s.isDraining() {
-				// The drain closed l: the running commands finish first.
+			if s.isStopping() {
+				// The stop closed l before it was confirmed (see
+				// Server.stop): it stops Serve once confirmed, a drain
+				// once the running commands finish.
 				<-ctx.Done()
 			}
 			stopped := ctx.Err() != nil // cancelled by the caller, a step aside or a stop
@@ -387,7 +418,10 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 // goroutine started for the request is contained by ctx's containment, if
 // any (see contain.Within). ServeConn serves no
 // approval socket, does not reread the rules file by itself and is not
-// stopped by a stop request: those come with Serve.
+// stopped by a stop request: those come with Serve. With
+// WithSessionSocket it first joins the approval session whose hub
+// listens on that socket, if one does, which then serves the request
+// (see joinSession).
 func (s *Server) ServeConn(ctx context.Context, conn net.Conn) {
 	daemon := ctx // the daemon's context, which the request's is derived from
 	// The goroutines reading conn (see readFrames) end once it is closed
@@ -414,6 +448,9 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) {
 			s.reject(out, protocol.ExitHostrunError, "internal error in the hostrunner daemon", fmt.Errorf("panic: %v\n%s", r, debug.Stack()), logArgs...)
 		}
 	}()
+	if s.sessionSocket != "" {
+		defer s.joinSession(daemon)()
+	}
 	_ = conn.SetReadDeadline(time.Now().Add(s.requestTimeout))
 	f, err := readOpening(conn)
 	_ = conn.SetReadDeadline(time.Time{})
@@ -524,11 +561,21 @@ func (s *Server) dryRun(ctx context.Context, out *frameWriter, who requester, re
 // an arm without one ends it (see pendingChanges); it is logged with its
 // digest and whether its settings differ from the daemon's, and the
 // session serving the daemon is told of it unless it was told of it
-// already, or the allow store allows it by now (see noticeChanges).
+// already, or the allow store allows it by now (see noticeChanges). A hub
+// (see WithHub) only answers: it serves no container, so there is nothing
+// to arm. It records no change not allowed, tells its session nothing,
+// does not call the arm handler and keeps serving; its answer is marked
+// as a hub's (protocol.Armed.Hub), so that up does not take it for a
+// daemon.
 func (s *Server) arm(out *frameWriter, f protocol.Frame) {
 	var a protocol.Arm
 	if err := protocol.DecodeJSON(f, &a); err != nil {
 		s.reject(out, protocol.ExitHostrunError, err.Error(), err)
+		return
+	}
+	if s.hub {
+		s.log.Info("armed by hostrunner up: a hub, nothing to arm")
+		_ = out.writeJSON(protocol.FrameArmed, protocol.Armed{Version: protocol.Version, Hub: true})
 		return
 	}
 	var na *protocol.ArmNotAllowed
@@ -777,6 +824,10 @@ type startArgs struct {
 	// and how the run ended, also when it does not start; nil for a
 	// command the rules allowed.
 	run *approvedRun
+	// approvalID is the number the log names the request a human just
+	// approved by (see approvalRequest.logID); 0 for a command no human
+	// was asked about.
+	approvalID uint64
 	// passed, when not nil, is called once every check has passed, right
 	// before the command starts, so that nothing it grants outlives a
 	// request refused before then.
@@ -813,7 +864,7 @@ func (s *Server) start(ctx context.Context, x exchange, a startArgs) {
 	// meanwhile is not missed; with the requirements of the rules p was
 	// prepared as, whatever a reread since serves.
 	refused := s.mountRefused(x.daemon, x.requester, p.startRequirements(), func(r *refusal) {
-		if run != nil && run.start.Request != 0 {
+		if a.approvalID != 0 {
 			// A run a human just approved is refused as a new request
 			// would be; a check the daemon's stop cut short did not
 			// fail.
@@ -821,7 +872,7 @@ func (s *Server) start(ctx context.Context, x exchange, a startArgs) {
 			if errors.Is(r.err, errDraining) {
 				reason = endedDraining
 			}
-			s.log.Info("approval not run", "approval_id", run.start.Request, "reason", string(reason))
+			s.log.Info("approval not run", "approval_id", a.approvalID, "reason", string(reason))
 		}
 		s.rejectRun(x.out, run, *r, r.message)
 	})

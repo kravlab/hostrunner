@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,12 +15,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/kravlab/hostrunner/internal/activation"
 	"github.com/kravlab/hostrunner/internal/activation/activationtest"
 	"github.com/kravlab/hostrunner/internal/allow"
+	"github.com/kravlab/hostrunner/internal/protocol"
 	"github.com/kravlab/hostrunner/internal/settings"
 	"github.com/kravlab/hostrunner/internal/transport"
 )
@@ -664,6 +667,163 @@ func TestUpsChangingProcessBetweenSharedAndPerRequestLeaveOneServing(t *testing.
 		t.Fatalf("Up with process shared again: %v; request log %s", err, systemctl.RequestLog())
 	}
 	assertDaemonServes(t)
+}
+
+// fakeHub is a hub listenHub runs: stopped is closed once it got the stop,
+// and arms counts the arms it answered.
+type fakeHub struct {
+	stopped <-chan struct{}
+	arms    *atomic.Int32
+}
+
+// listenHub listens on the approval socket of dir as the hub of an
+// approval session does: it answers an arm marked as a hub's
+// (protocol.Armed.Hub), a hello with info as a hub that stops, marked as a
+// hub's (protocol.DaemonInfo.Hub), and a stop with FrameStopping; it then
+// accepts lingers more connections, closing each, before it stops
+// listening, which removes the socket. A hub of this build closes its
+// socket before it answers the stop (see daemon.Server.stop); the
+// lingering lets a test show that a stop waits for the socket to close
+// rather than trusting FrameStopping.
+func listenHub(t *testing.T, dir string, info protocol.DaemonInfo, lingers int) fakeHub {
+	t.Helper()
+	l, err := net.Listen("unix", ApprovalSocket(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	info.Version, info.Stops, info.Hub = protocol.ApprovalVersion, true, true
+	stopped := make(chan struct{})
+	hub := fakeHub{stopped: stopped, arms: new(atomic.Int32)}
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			f, err := protocol.ReadFrame(c)
+			switch {
+			case err != nil:
+			case f.Type == protocol.FrameArm:
+				hub.arms.Add(1)
+				_ = protocol.WriteJSON(c, protocol.FrameArmed, protocol.Armed{Version: protocol.Version, Hub: true})
+			case f.Type == protocol.FrameHello:
+				_ = protocol.WriteJSON(c, protocol.FrameDaemonInfo, info)
+				if f, err := protocol.ReadFrame(c); err == nil && f.Type == protocol.FrameStop {
+					_ = protocol.WriteFrame(c, protocol.Frame{Type: protocol.FrameStopping})
+					c.Close()
+					close(stopped)
+					for range lingers {
+						if c, err := l.Accept(); err == nil {
+							c.Close()
+						}
+					}
+					l.Close()
+					return
+				}
+			}
+			c.Close()
+		}
+	}()
+	return hub
+}
+
+// up with process shared over an activation socket while the hub of an
+// approval session listens on its approval socket stops the hub, as a stop
+// does, and starts the daemon, which then serves the runtime directory.
+func TestUpWithProcessSharedOverAnActivationSocketStopsTheHubAndStartsTheDaemon(t *testing.T) {
+	cfg := sharedConfigs(t, mustHostrunner(t), sharedRules)[0]
+	cfg.StopTimeout = settings.DefaultStopTimeout
+	runtime := shortDir(t)
+	t.Setenv("XDG_RUNTIME_DIR", runtime)
+	activationtest.Install(t)
+	perRequest := cfg
+	perRequest.Process = settings.ProcessPerRequest
+	if err := Up(context.Background(), perRequest); err != nil {
+		t.Fatalf("Up with process per-request: %v", err)
+	}
+	hub := listenHub(t, cfg.Dir, protocol.DaemonInfo{}, 0)
+
+	if err := Up(context.Background(), cfg); err != nil {
+		t.Fatalf("Up with process shared: %v", err)
+	}
+
+	select {
+	case <-hub.stopped:
+	default:
+		t.Error("the hub was not stopped")
+	}
+	if got, code := runIn(t, cfg, "pwd"); got != cfg.Workspace+"\n" || code != 0 {
+		t.Errorf("pwd: got %q, exit %d; want %q, exit 0, from the daemon", got, code, cfg.Workspace+"\n")
+	}
+}
+
+// With rules not allowed, up does not take the hub of an approval session
+// listening on the approval socket for a daemon serving allowed rules,
+// though its hello says the allowed rules and settings of the workspace:
+// marked as a hub's (protocol.DaemonInfo.Hub), it is no daemon, so up
+// fails with a *NotAllowedError, as with nothing listening there, arms
+// nothing and leaves the hub listening.
+func TestUpOfRulesNotAllowedDoesNotTakeTheHubForADaemonServingAllowedRules(t *testing.T) {
+	cfg, systemctl, _ := perRequestConfig(t)
+	allowed, err := Prepare(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := listenHub(t, cfg.Dir, protocol.DaemonInfo{
+		Workspace: cfg.Workspace, ContainerWorkspace: cfg.ContainerWorkspace, RulesFile: cfg.RulesFile,
+		RulesDigest: allowed.digest, Settings: cfg.Settings.AllowedSettings(),
+	}, 0)
+	if err := os.WriteFile(cfg.RulesFile, []byte(gitStatusRules), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	err = Up(context.Background(), cfg)
+	if _, ok := errors.AsType[*NotAllowedError](err); !ok {
+		t.Fatalf("Up of rules not allowed: %v, want a *NotAllowedError", err)
+	}
+	if n := hub.arms.Load(); n != 0 {
+		t.Errorf("the hub was armed %d times, want none", n)
+	}
+	select {
+	case <-hub.stopped:
+		t.Error("the hub was stopped")
+	default:
+	}
+	if !listening(context.Background(), ApprovalSocket(cfg.Dir)) {
+		t.Error("the hub does not listen on the approval socket")
+	}
+	if calls := systemctl.Calls(); len(calls) != 0 {
+		t.Errorf("systemctl calls %q, want none", calls)
+	}
+}
+
+// stopHub waits for the hub it stopped to close its approval socket within
+// cfg.StopTimeout, as a stop waits for a daemon, not cfg.ReadyTimeout,
+// and does not take FrameStopping for the end: a hub that still accepts
+// a connection after it answered the stop (a fake one: see listenHub),
+// past a ready timeout of a nanosecond, and closes its socket well within
+// the stop timeout, has stopped.
+func TestStopHubWaitsTheStopTimeout(t *testing.T) {
+	cfg, _, _ := perRequestConfig(t)
+	cfg.ReadyTimeout = time.Nanosecond
+	p, err := Prepare(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := listenHub(t, cfg.Dir, protocol.DaemonInfo{}, 1)
+
+	if err := p.stopHub(context.Background()); err != nil {
+		t.Fatalf("stopHub: %v", err)
+	}
+	select {
+	case <-hub.stopped:
+	default:
+		t.Error("the hub was not stopped")
+	}
+	if listening(context.Background(), ApprovalSocket(cfg.Dir)) {
+		t.Error("something still listens on the approval socket")
+	}
 }
 
 // up with process: per-request keeps the rules it armed with twice, both

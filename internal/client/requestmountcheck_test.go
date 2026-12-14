@@ -62,13 +62,20 @@ func (c *requestCheck) count() int {
 	return c.calls
 }
 
-// startRequestCheckingDaemon starts a daemon that checks its armed
-// container's mounts with check before every request, serving echoOnly
-// and logging to log; its attach-time check has passed.
+// startRequestCheckingDaemon is startRequestChecking in daemonMode.
 func startRequestCheckingDaemon(t *testing.T, log *lockedBuffer, check *requestCheck) harness {
 	t.Helper()
-	h := daemonMode.startDaemonWith(t, slog.New(slog.NewTextHandler(log, nil)), policy(t, echoOnly), daemon.WithMountCheck(mountCheckOffHint, check.check))
-	h.srv.MountChecked(time.Time{}, nil)
+	return daemonMode.startRequestChecking(t, log, check)
+}
+
+// startRequestChecking starts, in mode m, a daemon that checks its armed
+// container's mounts with check before every request, serving echoOnly
+// and logging to log; its attach-time check has passed (see
+// harness.mountChecked).
+func (m mode) startRequestChecking(t *testing.T, log *lockedBuffer, check *requestCheck) harness {
+	t.Helper()
+	h := m.startDaemonWith(t, slog.New(slog.NewTextHandler(log, nil)), policy(t, echoOnly), daemon.WithMountCheck(mountCheckOffHint, check.check))
+	h.mountChecked(nil)
 	return h
 }
 
@@ -254,94 +261,100 @@ func TestRequestMountCheckFailureRefusesARepeat(t *testing.T) {
 // failing for a path and reason: once, however many requests the same
 // failure refuses, and again after a check passed, or for another failure.
 func TestRequestMountCheckFailureIsNoticedOncePerChange(t *testing.T) {
-	var log lockedBuffer
-	var check requestCheck
-	h := startRequestCheckingDaemon(t, &log, &check)
-	s := h.startSession(t)
-	failure := writableConfig(h)
-	other := writableConfig(h)
-	other.ContainerPath += "/other"
-	for _, err := range []error{failure, failure, nil, failure, other} {
-		check.set(err)
-		h.run(t, containerRoot, "", "echo", "hi")
-	}
-	s.waitFor(t, mountCheckFailedNotice+other.Error()+"\n")
-	out := s.out.String()
-	if n := strings.Count(out, mountCheckFailedNotice+failure.Error()+"\n"); n != 2 {
-		t.Fatalf("the session was told of the failure %d times, want 2:\n%s", n, out)
-	}
-	if n := strings.Count(out, mountCheckFailedNotice); n != 3 {
-		t.Fatalf("the session was told of %d failures, want 3:\n%s", n, out)
-	}
+	forEachMode(t, func(t *testing.T, m mode) {
+		var log lockedBuffer
+		var check requestCheck
+		h := m.startRequestChecking(t, &log, &check)
+		s := h.startSession(t)
+		failure := writableConfig(h)
+		other := writableConfig(h)
+		other.ContainerPath += "/other"
+		for _, err := range []error{failure, failure, nil, failure, other} {
+			check.set(err)
+			h.run(t, containerRoot, "", "echo", "hi")
+		}
+		s.waitFor(t, mountCheckFailedNotice+other.Error()+"\n")
+		out := s.out.String()
+		if n := strings.Count(out, mountCheckFailedNotice+failure.Error()+"\n"); n != 2 {
+			t.Fatalf("the session was told of the failure %d times, want 2:\n%s", n, out)
+		}
+		if n := strings.Count(out, mountCheckFailedNotice); n != 3 {
+			t.Fatalf("the session was told of %d failures, want 3:\n%s", n, out)
+		}
+	})
 }
 
 // Two per-request failures for the same container path and reason are the
 // same failure, whatever else their text says: the session is told of the
 // first alone, and again for a failure at another container path.
 func TestRequestMountCheckFailureIsNoticedByItsPathAndReason(t *testing.T) {
-	var log lockedBuffer
-	var check requestCheck
-	h := startRequestCheckingDaemon(t, &log, &check)
-	s := h.startSession(t)
-	first := writableConfig(h)
-	same := writableConfig(h)
-	same.Source += "-elsewhere"
-	other := writableConfig(h)
-	other.ContainerPath += "/other"
-	for _, err := range []error{first, same, other} {
-		check.set(err)
-		h.run(t, containerRoot, "", "echo", "hi")
-	}
-	s.waitFor(t, mountCheckFailedNotice+other.Error()+"\n")
-	out := s.out.String()
-	if strings.Contains(out, same.Error()) {
-		t.Fatalf("the session was told again of the same path and reason:\n%s", out)
-	}
-	if n := strings.Count(out, mountCheckFailedNotice); n != 2 {
-		t.Fatalf("the session was told of %d failures, want 2:\n%s", n, out)
-	}
+	forEachMode(t, func(t *testing.T, m mode) {
+		var log lockedBuffer
+		var check requestCheck
+		h := m.startRequestChecking(t, &log, &check)
+		s := h.startSession(t)
+		first := writableConfig(h)
+		same := writableConfig(h)
+		same.Source += "-elsewhere"
+		other := writableConfig(h)
+		other.ContainerPath += "/other"
+		for _, err := range []error{first, same, other} {
+			check.set(err)
+			h.run(t, containerRoot, "", "echo", "hi")
+		}
+		s.waitFor(t, mountCheckFailedNotice+other.Error()+"\n")
+		out := s.out.String()
+		if strings.Contains(out, same.Error()) {
+			t.Fatalf("the session was told again of the same path and reason:\n%s", out)
+		}
+		if n := strings.Count(out, mountCheckFailedNotice); n != 2 {
+			t.Fatalf("the session was told of %d failures, want 2:\n%s", n, out)
+		}
+	})
 }
 
 // A per-request check that fails withdraws no request waiting for an
 // answer, nor does it change the result of the attach-time check a new
 // session is told of: the waiting request runs once approved and checked.
 func TestRequestMountCheckFailureLeavesWaitingRequestsAndTheAttachResult(t *testing.T) {
-	var log lockedBuffer
-	var check requestCheck
-	h := startRequestCheckingDaemon(t, &log, &check)
-	s := h.startSession(t)
-	ch := h.ask(t, "touch", "marker")
-	s.waitFor(t, answerPromptText)
-	failure := writableConfig(h)
-	check.set(failure)
-	if got := h.run(t, containerRoot, "", "echo", "hi"); got.code != protocol.ExitRejected {
-		t.Fatalf("got %+v, want it refused", got)
-	}
+	forEachMode(t, func(t *testing.T, m mode) {
+		var log lockedBuffer
+		var check requestCheck
+		h := m.startRequestChecking(t, &log, &check)
+		s := h.startSession(t)
+		ch := h.ask(t, "touch", "marker")
+		s.waitFor(t, answerPromptText)
+		failure := writableConfig(h)
+		check.set(failure)
+		if got := h.run(t, containerRoot, "", "echo", "hi"); got.code != protocol.ExitRejected {
+			t.Fatalf("got %+v, want it refused", got)
+		}
 
-	conn, err := transport.Unix{Path: h.approvalSocket}.Dial(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	if err := protocol.WriteJSON(conn, protocol.FrameHello, protocol.Hello{Version: protocol.ApprovalVersion}); err != nil {
-		t.Fatal(err)
-	}
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	f, err := protocol.ReadFrame(conn)
-	var info protocol.DaemonInfo
-	if err == nil && f.Type == protocol.FrameDaemonInfo {
-		err = protocol.DecodeJSON(f, &info)
-	}
-	if err != nil || f.Type != protocol.FrameDaemonInfo || info.MountCheckFailed != "" {
-		t.Fatalf("frame %v %q, err %v; want a DaemonInfo with no failed check", f.Type, f.Payload, err)
-	}
+		conn, err := transport.Unix{Path: h.approvalSocket}.Dial(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if err := protocol.WriteJSON(conn, protocol.FrameHello, protocol.Hello{Version: protocol.ApprovalVersion}); err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		f, err := protocol.ReadFrame(conn)
+		var info protocol.DaemonInfo
+		if err == nil && f.Type == protocol.FrameDaemonInfo {
+			err = protocol.DecodeJSON(f, &info)
+		}
+		if err != nil || f.Type != protocol.FrameDaemonInfo || info.MountCheckFailed != "" {
+			t.Fatalf("frame %v %q, err %v; want a DaemonInfo with no failed check", f.Type, f.Payload, err)
+		}
 
-	check.set(nil)
-	s.answer(t, "o")
-	if got := awaitResult(t, ch); got.code != 0 {
-		t.Fatalf("got %+v, want it to run", got)
-	}
-	if _, err := os.Stat(filepath.Join(h.hostRoot, "marker")); err != nil {
-		t.Fatalf("the approved command did not run: %v", err)
-	}
+		check.set(nil)
+		s.answer(t, "o")
+		if got := awaitResult(t, ch); got.code != 0 {
+			t.Fatalf("got %+v, want it to run", got)
+		}
+		if _, err := os.Stat(filepath.Join(h.hostRoot, "marker")); err != nil {
+			t.Fatalf("the approved command did not run: %v", err)
+		}
+	})
 }

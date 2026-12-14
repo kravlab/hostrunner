@@ -43,6 +43,41 @@ func TestLookupReturnsTheArmRecordOfAnArmedRuntimeDir(t *testing.T) {
 	}
 }
 
+// linkedRoot returns a new runtime root by its allow.Canonical path, real,
+// and a symbolic link to it, link.
+func linkedRoot(t *testing.T) (real, link string) {
+	t.Helper()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	real, link = filepath.Join(base, "real"), filepath.Join(base, "link")
+	if err := os.Mkdir(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	return real, link
+}
+
+// `up` names a runtime directory by its allow.Canonical path; Lookup finds
+// it by another name too.
+func TestLookupFindsARuntimeDirNamedThroughASymbolicLink(t *testing.T) {
+	real, link := linkedRoot(t)
+	unitDir := t.TempDir()
+	dir := filepath.Join(real, "a")
+	if err := os.Mkdir(dir, 0o700); err != nil { // as `up` makes it
+		t.Fatal(err)
+	}
+	armed(t, unitDir, dir, activation.Record{RulesDigest: "abc"}, true, true)
+
+	got, ok, err := activation.Lookup(filepath.Join(link, "a"), unitDir)
+	if err != nil || !ok || got.RulesDigest != "abc" {
+		t.Errorf("Lookup = %+v, %v, %v; want the record", got, ok, err)
+	}
+}
+
 func TestLookupFindsNothingWhenTheArmRecordOrTheSocketUnitIsMissing(t *testing.T) {
 	for _, c := range []struct {
 		name                 string
@@ -88,6 +123,18 @@ func TestLookupFailsOnAnArmRecordItCannotRead(t *testing.T) {
 	}
 }
 
+// With no unit directory there are no activation sockets to look for: the
+// arm record is not read.
+func TestLookupLooksForNothingWithoutAUnitDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "a")
+	if err := os.WriteFile(activation.RecordFile(dir), []byte("not json\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := activation.Lookup(dir, ""); ok || err != nil {
+		t.Errorf("Lookup = %+v, %v, %v; want none and no error", got, ok, err)
+	}
+}
+
 func TestFindReturnsTheArmedRuntimeDirsUnderTheRootSortedByDirectory(t *testing.T) {
 	root, unitDir := t.TempDir(), t.TempDir()
 	// "a-b" sorts before "a" by file name ("a-b.arm.json" < "a.arm.json")
@@ -118,6 +165,20 @@ func TestFindReturnsTheArmedRuntimeDirsUnderTheRootSortedByDirectory(t *testing.
 	wantDirs := []string{filepath.Join(root, "a"), filepath.Join(root, "a-b"), filepath.Join(root, "b")}
 	if !slices.Equal(dirs, wantDirs) || !slices.Equal(digests, []string{"a", "a-b", "b"}) {
 		t.Errorf("Find = dirs %q with rules digests %q; want %q with a, a-b, b", dirs, digests, wantDirs)
+	}
+}
+
+// `up` names a runtime root by its allow.Canonical path; Find finds the
+// runtime directories under it by another name too, named under that
+// name, also one whose directory is gone.
+func TestFindFindsTheRuntimeDirsUnderARootNamedThroughASymbolicLink(t *testing.T) {
+	real, link := linkedRoot(t)
+	unitDir := t.TempDir()
+	armed(t, unitDir, filepath.Join(real, "a"), activation.Record{RulesDigest: "a"}, true, true)
+
+	found, errs := activation.Find(link, unitDir)
+	if len(found) != 1 || found[0].Dir != filepath.Join(link, "a") || found[0].Record.RulesDigest != "a" || len(errs) != 0 {
+		t.Errorf("Find = %+v, %v; want %s alone", found, errs, filepath.Join(link, "a"))
 	}
 }
 

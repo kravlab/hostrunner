@@ -24,6 +24,8 @@ hostrunner up --restart [--kill | --wait] --dir … --workspace … --container-
 
 The settings of `stop` and `restart` are `--settings`, `--runtime-root`
 and `--stop-timeout`, resolved as the README's Settings section says.
+`up` reads `--stop-timeout` (`stop_timeout`) too, from the same sources:
+`up --restart` waits that long for the daemon it stops.
 `restart` also takes `--workspace-settings` and `--rules-file` (or
 `--config`), for the new daemon's settings; with `--all` they are a
 usage error, as they name one workspace's files.
@@ -90,6 +92,20 @@ and session approvals it holds.
   daemon. Idle daemons are stopped without a question.
 - Approvals lost are reported (`2 standing and 1 session approvals end
   with the daemon`).
+- The hub of an approval session is the server an approval session runs on
+  the approval socket of a runtime directory served with `process:
+  per-request`. Plain `stop` of a directory where it answers is as above.
+  The activation socket is stopped as a daemon is: before anything stops,
+  the hub is asked what it holds and the same line is printed (nothing
+  when both counts are 0), so before removing the activation socket
+  deletes the standing approvals file. The hub counts the standing
+  approvals from that file (`<dir>.standing.json`), not only those it
+  holds; one it cannot read is logged (`standing approvals not read`) and
+  the line counts the session approvals alone. When the wait for running
+  requests ends early (Ctrl+C), the line is still printed and the
+  activation socket is removed, which deletes the standing file; the hub
+  is kept for the requests still finishing and holds only its session
+  approvals.
 - Stop returns once the daemon has exited (nothing accepts on its socket
   any more).
 
@@ -121,11 +137,22 @@ and session approvals it holds.
   for an older daemon, which does not, `restart` asks docker or podman
   whether a container of its workspace is running.
 - Standing and session approvals end with the old daemon; an approval
-  session waiting for the next daemon serves the new one.
+  session waiting for the next daemon serves the new one. It finds it on
+  its next poll, within about 2 s; until then the new daemon has no
+  session, and `hostrun --ask` is refused with 126.
+- Where the hub of an approval session answers and no activation socket is
+  installed, `restart` is refused (`<dir>: the hub of an approval session
+  answers there, not a daemon: nothing to restart; hostrunner up serves
+  it`), before anything stops, and the hub keeps running. `restart --all`
+  restarts the daemons and refuses such a hub beside them.
 
 ## `up --restart`
 
-- No daemon running: as `up`.
+- No daemon running: as `up`. So is a hub of an approval session with no
+  activation socket: it is not stopped for the restart; with `process:
+  per-request` it keeps serving, and with `process: own` or `shared` it is
+  stopped only to start the daemon, as `up` does. `up --restart` waits
+  `stop_timeout` for what it stops.
 - A daemon running: stop it as `restart` does (running commands, `--kill`,
   `--wait`), then start a new one. From `initializeCommand` there is no
   terminal, so a busy daemon without `--kill` or `--wait` fails `up`, and

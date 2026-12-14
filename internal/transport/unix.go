@@ -105,6 +105,12 @@ func (u Unix) Dial(ctx context.Context) (net.Conn, error) {
 	return d.DialContext(ctx, "unix", u.Path)
 }
 
+// NothingListens reports whether err, from Dial, says that nothing
+// listens on the socket: it does not exist, or nobody accepts on it.
+func NothingListens(err error) bool {
+	return errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)
+}
+
 // removeStaleSocket deletes the socket file at path if no daemon answers on
 // it. A missing path is fine; a live socket or a non-socket file is an error.
 func removeStaleSocket(path string) error {

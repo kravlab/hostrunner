@@ -16,8 +16,14 @@ func TestRemoveFilesRemovesTheFilesBesideTheRuntimeDirOnly(t *testing.T) {
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	mine := []string{activation.EnvFile(dir), activation.RecordFile(dir), activation.RulesCopyFile(dir)}
-	others := []string{other + ".env", other + ".arm.json", other + ".rules.yaml", dir + ".other"}
+	mine := []string{
+		activation.EnvFile(dir), activation.RecordFile(dir), activation.RulesCopyFile(dir),
+		activation.StandingFile(dir), activation.StandingLockFile(dir),
+	}
+	others := []string{
+		other + ".env", other + ".arm.json", other + ".rules.yaml",
+		other + ".standing.json", other + ".standing.lock", dir + ".other",
+	}
 	for _, name := range append(append([]string{}, mine...), others...) {
 		if err := os.WriteFile(name, []byte("x"), 0o600); err != nil {
 			t.Fatal(err)

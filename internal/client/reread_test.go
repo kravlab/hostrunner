@@ -24,10 +24,19 @@ const (
 )
 
 // startRereadingDaemon starts a daemon serving the rules file content
-// that rereads the file by itself once it changes.
+// that rereads the file by itself once it changes, in daemonMode (see
+// mode.startRereadingDaemon).
 func startRereadingDaemon(t *testing.T, log *slog.Logger, content string, opts ...daemon.Option) harness {
 	t.Helper()
-	return startRulesDaemon(t, log, content, false, append([]daemon.Option{daemon.WithRereadEvery(rereadEvery)}, opts...)...)
+	return daemonMode.startRereadingDaemon(t, log, content, opts...)
+}
+
+// startRereadingDaemon is the startRereadingDaemon of mode m: in
+// perRequestMode the hub of a session rereads the rules file by itself as
+// the daemon does (see mode.startRulesDaemon).
+func (m mode) startRereadingDaemon(t *testing.T, log *slog.Logger, content string, opts ...daemon.Option) harness {
+	t.Helper()
+	return m.startRulesDaemon(t, log, content, false, append([]daemon.Option{daemon.WithRereadEvery(rereadEvery)}, opts...)...)
 }
 
 // writeRules replaces the rules file at path with content, as an editor

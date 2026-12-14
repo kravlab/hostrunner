@@ -701,7 +701,7 @@ Besides its rules, a daemon has settings:
 | `startup_timeout` | `HOSTRUNNER_STARTUP_TIMEOUT` | `--startup-timeout` | `30m` | how long it waits for its container to start |
 | `grace` | `HOSTRUNNER_GRACE` | `--grace` | `15s` | how long its container may be gone before it exits |
 | `reread` | `HOSTRUNNER_REREAD` | `--reread`, `--no-reread` | `true` | whether it rereads the rules file by itself once it changes |
-| `poll_interval` | `HOSTRUNNER_POLL_INTERVAL` | `--poll-interval` | `2s` | how often it asks the container runtimes about its container and looks at the rules file |
+| `poll_interval` | `HOSTRUNNER_POLL_INTERVAL` | `--poll-interval` | `2s` | how often it asks the container runtimes about its container and looks at the rules file; with `process: per-request`, how often the hub of the approval session looks at the rules file |
 | `stopped_inspection_max_age` | `HOSTRUNNER_STOPPED_INSPECTION_MAX_AGE` | `--stopped-inspection-max-age` | `0` | with the mount check, how old an inspection that found its container stopped may be before the check of a request inspects it again; `0` (also unset) means `poll_interval` |
 | `ask_timeout` | `HOSTRUNNER_ASK_TIMEOUT` | `--ask-timeout` | `10m` | how long an `--ask` request waits for an answer when hostrun sets no limit |
 | `request_timeout` | `HOSTRUNNER_REQUEST_TIMEOUT` | `--request-timeout` | `10s` | how long a new connection may take to send its request |
@@ -717,7 +717,7 @@ Besides its rules, a daemon has settings:
 | Key | Variable | Flag | Default | What it sets | Read by |
 |---|---|---|---|---|---|
 | `runtime_root` | `HOSTRUNNER_RUNTIME_ROOT` | `--runtime-root` | `$XDG_RUNTIME_DIR/hostrunner` | where they look for daemons without `--dir` | `stop`, `restart`, `approve` |
-| `stop_timeout` | `HOSTRUNNER_STOP_TIMEOUT` | `--stop-timeout` | `10s` | how long they wait for a stopped daemon to close its sockets | `stop`, `restart` |
+| `stop_timeout` | `HOSTRUNNER_STOP_TIMEOUT` | `--stop-timeout` | `10s` | how long they wait for a stopped daemon to close its sockets | `stop`, `restart`, `up` |
 | `approve_tail_lines` | `HOSTRUNNER_APPROVE_TAIL_LINES` | `--approve-tail-lines` | `3` | how many of an approved run's last lines of output show under its summary; `0` shows the summary alone | `approve` |
 
 They do not know a workspace before they choose a daemon, so they read
@@ -729,11 +729,12 @@ expansion; a relative `--runtime-root` is read against the current
 directory. Without `XDG_RUNTIME_DIR` and a runtime root from any source,
 these commands need `--dir`.
 
-`up` and `serve` neither read nor check these settings. `up` puts
-the runtime directory where its `--dir` says, so set `runtime_root` to
-the directory that holds the `--dir` of your `devcontainer.json`;
-`up --restart` waits 10 seconds for the daemon it stops to close its
-sockets.
+`serve` neither reads nor checks these settings, and `up` only
+`stop_timeout`, which it reads as `stop` does, from the same sources:
+`up --restart` waits that long for the daemon it stops to close its
+sockets. `up` puts the runtime directory where its `--dir` says, so set
+`runtime_root` to the directory that holds the `--dir` of your
+`devcontainer.json`.
 
 Each daemon setting comes from the first that gives it:
 
@@ -981,7 +982,9 @@ hostrun --ask git rebase -i main
   other fails with 125.
 - Approvals are on only while a session serves the daemon: without one,
   `--ask` is refused at once with 126 and `not approved: no approval
-  session serves this devcontainer`.
+  session serves this devcontainer`. After a daemon is replaced (a
+  restart, `up --restart`), `--ask` gets that 126 until the session
+  waiting for the next daemon finds it, within about 2 s.
 - A refusal exits 126 with `refused on the host` and the human's note
   (`hostrun: refused on the host: use git rebase main`).
 - A request waits as long as the daemon's `ask_timeout` (10 minutes
@@ -990,7 +993,10 @@ hostrun --ask git rebase -i main
   then it is refused with 126 `not approved: nobody answered on the
   host`. A limit that is not a positive duration fails with 125 before
   connecting; the daemon refuses one over 1 hour with 125 (`ask_timeout`
-  may be longer). Set it within your tool's timeout.
+  may be longer). Set it within your tool's timeout. With `process:
+  per-request`, a limit that runs out before the approval session has
+  shown the request ends the same way, after `waiting for approval on the
+  host`.
 - Ctrl+C, or anything else that drops the connection, withdraws the
   request. A session that leaves refuses every request still waiting
   (126 `refused on the host`); a daemon that stops or steps aside

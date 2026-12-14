@@ -21,6 +21,7 @@ import (
 	"github.com/kravlab/hostrunner/internal/allow"
 	"github.com/kravlab/hostrunner/internal/allow/allowtest"
 	"github.com/kravlab/hostrunner/internal/daemon"
+	"github.com/kravlab/hostrunner/internal/daemonlist"
 	"github.com/kravlab/hostrunner/internal/launch"
 	"github.com/kravlab/hostrunner/internal/procgroup"
 	"github.com/kravlab/hostrunner/internal/procgroup/procgrouptest"
@@ -330,6 +331,46 @@ func (d *currentDaemon) stillServes(t *testing.T) {
 	}
 }
 
+// startBareHub starts, for a new runtime directory, the hub of an approval
+// session with no activation record: it is what keeps running when a
+// stop of its activation socket is interrupted while the requests drain
+// (see stopActivation). It ends when the test does; served receives what
+// it returned once it has ended.
+func startBareHub(t *testing.T) *currentDaemon {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return startBareHubAt(t, dir, ws)
+}
+
+// startBareHubAt is startBareHub for the existing runtime directory dir
+// and the host workspace ws.
+func startBareHubAt(t *testing.T, dir, ws string) *currentDaemon {
+	t.Helper()
+	rulesFile := filepath.Join(ws, "hostrun.yaml")
+	if err := os.WriteFile(rulesFile, []byte(validRules), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return &currentDaemon{dir: dir, workspace: ws, rulesFile: rulesFile, served: startHubAt(t, dir, ws)}
+}
+
+// answersAsAHub fails the test unless the hub of d still answers a hello
+// on its approval socket as a hub.
+func (d *currentDaemon) answersAsAHub(t *testing.T) {
+	t.Helper()
+	d.stillServes(t)
+	info, err := daemonlist.Probe(context.Background(), launch.ApprovalSocket(d.dir))
+	if err != nil || !info.Hub {
+		t.Fatalf("hello to %s: %+v, %v; want the answer of a hub", d.dir, info, err)
+	}
+}
+
 // fakeRuntime reports one container for every label filter, running as
 // running says. It carries the filter's label, as a container a runtime
 // lists by that filter does; a filter with any value gets an empty value.
@@ -382,6 +423,76 @@ func TestRestartReplacesTheDaemon(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(d.dir, launch.ClientName)); err != nil {
 		t.Fatalf("the client was not installed: %v", err)
+	}
+}
+
+// A restart of the hub of an approval session that has no activation
+// record, as one is left when a stop of its activation socket is
+// interrupted, is refused before the hub is asked to stop: it is no
+// daemon, so there is nothing to restart, and it keeps serving its
+// session.
+func TestRestartOfAHubWithoutARecordIsRefusedAndLeavesItRunning(t *testing.T) {
+	h := startBareHub(t)
+	r := restartConfig(t)
+	allowRestart(t, r, h.workspace, h.dir)
+	out, err := runStop(t, stop.Config{Dir: h.dir, Restart: r})
+	want := h.dir + ": the hub of an approval session answers there, not a daemon: nothing to restart; hostrunner up serves it"
+	if err == nil || err.Error() != want {
+		t.Fatalf("got %v, want %q; printed %q", err, want, out)
+	}
+	h.answersAsAHub(t)
+	if args := newDaemonArgs(t, h.dir); args != nil {
+		t.Errorf("a new daemon started with %q", args)
+	}
+}
+
+// A restart --all that finds the hub of an approval session beside a
+// daemon restarts the daemon and refuses the hub, which keeps serving:
+// the refusal is printed, counts as not restarted, and does not keep the
+// daemon from being restarted.
+func TestRestartAllRestartsTheDaemonAndRefusesTheHubBesideIt(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirs := map[string]string{}
+	for _, name := range []string{"daemon", "hub"} {
+		dirs[name] = filepath.Join(root, name)
+		if err := os.Mkdir(dirs[name], 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ws, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := startCurrentDaemonAt(t, dirs["daemon"], ws, validRules, false, rereading...)
+	hubWs, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := startBareHubAt(t, dirs["hub"], hubWs)
+	r := restartConfig(t)
+	allowRestart(t, r, d.workspace, d.dir)
+	allowRestart(t, r, h.workspace, h.dir)
+	out, err := runStop(t, stop.Config{Root: root, All: true, Restart: r})
+	if err == nil || err.Error() != "1 of 2 not stopped" {
+		t.Errorf("got %v, want 1 of 2 not stopped; printed %q", err, out)
+	}
+	refusal := "hostrunner: " + h.dir + ": the hub of an approval session answers there, not a daemon: nothing to restart; hostrunner up serves it\n"
+	if !strings.Contains(out, refusal) {
+		t.Errorf("printed %q, want the refusal %q", out, refusal)
+	}
+	if !strings.Contains(out, "hostrunner: restarted "+d.dir) {
+		t.Errorf("printed %q, want the daemon restarted", out)
+	}
+	d.waitStopped(t)
+	if args := newDaemonArgs(t, d.dir); args == nil {
+		t.Error("no new daemon started for the daemon")
+	}
+	h.answersAsAHub(t)
+	if args := newDaemonArgs(t, h.dir); args != nil {
+		t.Errorf("a new daemon started for the hub with %q", args)
 	}
 }
 

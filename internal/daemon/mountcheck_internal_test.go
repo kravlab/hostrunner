@@ -807,7 +807,7 @@ func TestEveryMountCheckOfARequestNamesAnotherContainer(t *testing.T) {
 		}, failingAfter(1, writable.failure)},
 		{"right before a repeat starts", func(t *testing.T, s *Server) []protocol.Frame {
 			req := echoRequest("echo", "hi")
-			if _, ok := s.approvals.grant(req, false, pathPasses{}, nil); !ok {
+			if _, ok, _ := s.approvals.grant(req, false, pathPasses{}, nil); !ok {
 				t.Fatal("the standing approval was not granted")
 			}
 			return <-served(t, s, protocol.FrameRequest, req)

@@ -29,8 +29,8 @@ func withXDG(vars map[string]string) map[string]string {
 }
 
 // stop and restart take --settings, --runtime-root and --stop-timeout,
-// approve the first two and --approve-tail-lines; up and serve take none
-// of the last three.
+// approve the first two and --approve-tail-lines; up takes --stop-timeout
+// alone of the last three, serve none.
 func TestRegisterStopAndRegisterApproveAddTheirFlagsAlone(t *testing.T) {
 	names := func(register func(*settings.Flags, *flag.FlagSet)) []string {
 		var f settings.Flags
@@ -46,11 +46,15 @@ func TestRegisterStopAndRegisterApproveAddTheirFlagsAlone(t *testing.T) {
 	if got, want := names((*settings.Flags).RegisterApprove), []string{"approve-tail-lines", "runtime-root", "settings"}; !slices.Equal(got, want) {
 		t.Errorf("RegisterApprove: got %q, want %q", got, want)
 	}
-	for _, register := range []func(*settings.Flags, *flag.FlagSet){(*settings.Flags).Register, (*settings.Flags).RegisterUp} {
-		for _, name := range names(register) {
-			if name == "runtime-root" || name == "stop-timeout" || name == "approve-tail-lines" {
-				t.Errorf("up or serve takes --%s", name)
+	for command, register := range map[string]func(*settings.Flags, *flag.FlagSet){"serve": (*settings.Flags).Register, "up": (*settings.Flags).RegisterUp} {
+		got := names(register)
+		for _, name := range []string{"runtime-root", "approve-tail-lines"} {
+			if slices.Contains(got, name) {
+				t.Errorf("%s takes --%s", command, name)
 			}
+		}
+		if takes := slices.Contains(got, "stop-timeout"); takes != (command == "up") {
+			t.Errorf("%s: takes --stop-timeout: %v, want %v", command, takes, command == "up")
 		}
 	}
 }
@@ -109,6 +113,33 @@ func TestResolveHostTakesEachKeyFromTheHighestSource(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Errorf("%s: got %+v, %v; want %+v", tt.name, got, err, want)
 		}
+	}
+}
+
+// up takes the stop timeout as stop and restart do: from the flag, the
+// variable, the common part of the host settings file, then the default,
+// 10s.
+func TestUpResolvesTheStopTimeoutFromTheHighestSource(t *testing.T) {
+	file := writeFile(t, "stop_timeout: 1m\n")
+	vars := map[string]string{"HOSTRUNNER_SETTINGS": file, "HOSTRUNNER_STOP_TIMEOUT": "2m"}
+	tests := []struct {
+		name  string
+		vars  map[string]string
+		flags []string
+		want  time.Duration
+	}{
+		{"default", nil, nil, 10 * time.Second},
+		{"common part", map[string]string{"HOSTRUNNER_SETTINGS": file}, nil, time.Minute},
+		{"variable over the file", vars, nil, 2 * time.Minute},
+		{"flag over the variable", vars, []string{"--stop-timeout", "3m"}, 3 * time.Minute},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseUp(t, tt.flags...).Resolve(env(tt.vars), noWorkspace)
+			if err != nil || got.StopTimeout != tt.want {
+				t.Fatalf("got %v, %v; want %v", got.StopTimeout, err, tt.want)
+			}
+		})
 	}
 }
 
@@ -271,13 +302,17 @@ func TestResolveHostForApproveIgnoresTheStopTimeout(t *testing.T) {
 }
 
 // up and serve neither read nor check the keys of stop, restart and
-// approve in the common part or their variables.
+// approve in the common part or their variables, but the stop timeout,
+// which up takes (see TestUpResolvesTheStopTimeoutFromTheHighestSource).
 func TestDaemonCommandsIgnoreTheHostKeys(t *testing.T) {
 	file := writeFile(t, "runtime_root: rt\nstop_timeout: soon\napprove_tail_lines: -1\n")
 	vars := map[string]string{"HOSTRUNNER_SETTINGS": file, "HOSTRUNNER_RUNTIME_ROOT": "rt", "HOSTRUNNER_STOP_TIMEOUT": "soon", "HOSTRUNNER_APPROVE_TAIL_LINES": "abc"}
-	for name, f := range map[string]*settings.Flags{"serve": parse(t), "up": parseUp(t)} {
-		if got, err := f.Resolve(env(vars), noWorkspace); err != nil || got.RuntimeRoot != "" || got.StopTimeout != 0 || got.ApproveTailLines != 0 {
-			t.Errorf("%s: got %+v, %v; want no runtime root, stop timeout or tail lines", name, got, err)
-		}
+	if got, err := parse(t).Resolve(env(vars), noWorkspace); err != nil || got.RuntimeRoot != "" || got.StopTimeout != 0 || got.ApproveTailLines != 0 {
+		t.Errorf("serve: got %+v, %v; want no runtime root, stop timeout or tail lines", got, err)
+	}
+	upFile := writeFile(t, "runtime_root: rt\napprove_tail_lines: -1\n")
+	upVars := map[string]string{"HOSTRUNNER_SETTINGS": upFile, "HOSTRUNNER_RUNTIME_ROOT": "rt", "HOSTRUNNER_APPROVE_TAIL_LINES": "abc"}
+	if got, err := parseUp(t).Resolve(env(upVars), noWorkspace); err != nil || got.RuntimeRoot != "" || got.ApproveTailLines != 0 {
+		t.Errorf("up: got %+v, %v; want no runtime root or tail lines", got, err)
 	}
 }

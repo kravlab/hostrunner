@@ -28,7 +28,12 @@ import (
 // socket found that a concurrent `up` replaced by a daemon while the stop
 // waited for the lock of up.Dir is not touched: that daemon is stopped
 // instead (see stopActivationOrDaemon), and with none, up runs as for no
-// daemon to replace.
+// daemon to replace. The hub of an approval session answering on the
+// approval socket of up.Dir, with no activation socket installed, is not
+// stopped by the restart: up runs as for no daemon to replace, which
+// leaves the hub for process: per-request and stops it, to start the
+// daemon, for own and shared (see launch.Prepared.UpLocked); the runtime
+// directory's lock is held meanwhile, as when a daemon is replaced.
 func UpRestart(ctx context.Context, up launch.Config, commands Commands, in io.Reader, out io.Writer) error {
 	commands = commands.withStopTimeout()
 	p, err := launch.PrepareAllowed(up)
@@ -46,7 +51,7 @@ func UpRestart(ctx context.Context, up launch.Config, commands Commands, in io.R
 	defer t.close()
 	// Looked for before any connection to Socket(up.Dir), which would
 	// start a request process of an activation socket.
-	_, found, err := lookupActivation(up.Dir, cfg.UnitDir)
+	_, found, err := activation.Lookup(up.Dir, cfg.UnitDir)
 	if err != nil {
 		return fmt.Errorf("%s: %w; the activation socket keeps running", hostterm.Display(up.Dir), err)
 	}

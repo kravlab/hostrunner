@@ -26,9 +26,10 @@ over the host settings file.
   but they take effect only once a human allows them with `hostrunner
   allow` ([ADR 0009](0009-allow-rules-and-settings.md)).
 - `runtime_root`, `stop_timeout` and `approve_tail_lines` are refused in
-  the workspace file and in workspace sections: only `stop`, `restart`
-  and `approve` read them, before they know a workspace (an approval
-  session may serve several daemons in turn).
+  the workspace file and in workspace sections: `stop`, `restart` and
+  `approve` read them before they know a workspace (an approval
+  session may serve several daemons in turn), and `up`, which also reads
+  `stop_timeout`, reads it from the same sources as they do.
 - `mount_check` is refused in the workspace settings file, which the
   container could write, so that the container cannot turn off the
   daemon's check of its mounts: only the host settings file (its common

@@ -60,8 +60,24 @@ does not cover it, as with ADR 0010.
 - A stop ends the activation socket; running requests finish, as in a
   drain, or are killed with `--kill`. Changing `process` replaces one
   mode with the other, as a step aside does.
-- `startup_timeout`, `grace` and `poll_interval` have no effect;
-  `ready_timeout` is how long `up` waits for the unit to listen.
+- Before it stops anything, a stop or restart of an activation socket
+  asks the hub of the approval session for its approvals and prints how
+  many standing and session approvals end, as for a daemon; the hub
+  counts the standing ones from the standing file. If the wait for the
+  requests ends early, the activation socket is removed and the hub is
+  kept for them, holding only its session approvals. `restart` refuses a
+  hub where no activation socket is installed: it is no daemon.
+  `up --restart` leaves it as `up` does.
+- `startup_timeout` and `grace` have no effect; `poll_interval` is how
+  often the hub of the approval session rereads the rules file (with
+  `reread: true`), and tunes nothing else; `ready_timeout` is how long
+  `up` waits for the unit to listen.
+- The hub tells its session what a daemon would of its own accord, as far
+  as it can know it; what it tells and what it cannot is under Notices
+  in [host approvals](../specs/host-approvals.md).
+- An `--ask` whose limit runs out before the hub has shown it to the
+  human ends as `not approved: nobody answered on the host`, not as no
+  session, while the relay to the hub serves.
 - `up` fails when it cannot create the unit; it never falls back to a
   daemon.
 - With allowed rules, `up` with `process: per-request` arms a daemon

@@ -136,6 +136,52 @@ func TestARunEndingAsASessionTakesOverIsNotLeftWithoutAnEnd(t *testing.T) {
 	}
 }
 
+// holdingWriter is the container's side of a command's output: its Write
+// reports that it was entered, then takes all of p once released.
+type holdingWriter struct {
+	entered chan struct{} // gets one value as Write is entered
+	release chan struct{} // closed to let Write return
+}
+
+// Write waits to be released, then takes all of p.
+func (w *holdingWriter) Write(p []byte) (int, error) {
+	w.entered <- struct{}{}
+	<-w.release
+	return len(p), nil
+}
+
+// Output of an approved run that the container is taking as another
+// session takes over the daemon is not told to the new session, whose
+// contract is that output from before it served is not received: where it
+// goes is decided before the container takes it.
+func TestOutputBeingTakenAsASessionTakesOverIsNotToldToTheNewSession(t *testing.T) {
+	s, _, oldPeer := approvalsServer(t)
+	collectFrames(oldPeer)
+	run := s.approvals.startRun(protocol.RunStarted{Argv: []string{"make", "test"}, Approval: protocol.ScopeOnce, Request: 1})
+	w := &holdingWriter{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	written := make(chan struct{})
+	go func() {
+		defer close(written)
+		if _, err := (runTee{w: w, run: run}).Write([]byte("before")); err != nil {
+			t.Errorf("writing the output: %v", err)
+		}
+	}()
+	<-w.entered
+	c, peer := newSession(t, true)
+	frames := collectFrames(peer)
+	if why := s.serveSession(c, true); why != "" {
+		t.Fatalf("taking over refused: %s", why)
+	}
+	close(w.release)
+	<-written
+	run.exited(0)
+	s.closeStopping(c)
+	want := []protocol.FrameType{protocol.FrameServing, protocol.FrameRunStarted, protocol.FrameRunEnded}
+	if types := frameTypes(<-frames); !slices.Equal(types, want) {
+		t.Fatalf("the new session got frames %v, want %v", types, want)
+	}
+}
+
 // waitHeld waits until another goroutine holds mu, failing the test with
 // why if none does within a few seconds.
 func waitHeld(t *testing.T, mu *sync.Mutex, why string) {

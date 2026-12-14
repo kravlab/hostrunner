@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kravlab/hostrunner/internal/activation"
 	"github.com/kravlab/hostrunner/internal/allow"
 	"github.com/kravlab/hostrunner/internal/daemonlist"
 	"github.com/kravlab/hostrunner/internal/hostterm"
@@ -59,9 +60,8 @@ type Commands struct {
 	// `up` or stop, it ends the stop, which stops no more daemons.
 	Interrupts <-chan os.Signal
 	// StopTimeout bounds how long a daemon may take to close its sockets
-	// once it has stopped: the stop_timeout setting of stop and restart.
-	// Zero, as `up --restart` gives it (up takes no stop_timeout), means
-	// settings.DefaultStopTimeout.
+	// once it has stopped: the stop_timeout setting of stop, restart and
+	// `up --restart`. Zero means settings.DefaultStopTimeout.
 	StopTimeout time.Duration
 }
 
@@ -116,6 +116,9 @@ type Config struct {
 // they fail `up`, before the old daemon stops: it keeps running. An
 // activation socket is restarted the same way from what its arm record
 // holds, always replaced, as it cannot tell whether its container runs.
+// The hub of an approval session answering on an approval socket where no
+// activation socket is installed is no daemon: restart refuses it, and it
+// keeps running (see ending).
 type Restart struct {
 	Daemon string // hostrunner executable to start as the daemon
 	Client string // hostrun binary to install into the runtime directory
@@ -162,12 +165,14 @@ type ending struct {
 }
 
 // exchangeTimeout bounds one question to a daemon (its hello, what it
-// runs, the confirmation of a stop), connecting included.
-const exchangeTimeout = 5 * time.Second
+// runs, the confirmation of a stop), connecting included: that of up
+// stopping a hub too (see launch.StopHub).
+const exchangeTimeout = launch.ExchangeTimeout
 
 // goneTimeout bounds how long a daemon that failed an exchange may take
-// to close its sockets for the stop to count it stopped by itself.
-const goneTimeout = time.Second
+// to close its sockets for the stop to count it stopped by itself, as for
+// up (see launch.StopHub).
+const goneTimeout = launch.GoneTimeout
 
 // lockPoll is how often a stop waiting for the runtime directory's lock
 // tries it again.
@@ -233,7 +238,7 @@ type target struct {
 	dir string // the runtime directory
 	// info is what the daemon said of itself (zero for a daemon from
 	// before approvals), or what the arm record of an activation socket
-	// says of it (see activationInfo).
+	// says of it (see activation.Record.DaemonInfo).
 	info       protocol.DaemonInfo
 	activation bool // an activation socket, not a daemon
 }
@@ -242,23 +247,26 @@ type target struct {
 // of cfg.Dir, every one under cfg.Root, the one the human chooses from
 // them, or the one whose host workspace holds cfg.Cwd. None found, or
 // several holding cfg.Cwd, is an error; those found are printed then.
-// For cfg.Dir, a daemon answering on its approval socket is chosen, else
-// the activation socket `up` installed for it (see activation.Lookup),
-// else a daemon from before approvals listening on its socket; the
-// socket of an activation socket is never dialled, which would start a
-// request process. Under cfg.Root, the daemons and the activation
-// sockets (see activation.Find) are listed together, by runtime
-// directory. An activation socket under cfg.Root that cannot be read is
+// For cfg.Dir, the activation socket `up` installed for it (see
+// activation.Lookup) is chosen, looked up before its approval socket is
+// asked, where the hub of an approval session may answer for it; else a
+// daemon answering on its approval socket, else a daemon from before
+// approvals listening on its socket; the socket of an activation socket
+// is never dialled, which would start a request process. A lookup that
+// fails is an error. Under cfg.Root, the daemons and the activation
+// sockets are listed together (see launch.Find), one for each runtime
+// directory: its activation socket, if any, rather than the daemon or hub
+// answering on its approval socket. An activation socket under cfg.Root that cannot be read is
 // printed, as `hostrunner: <error>`, and left out; with cfg.All, choose
 // returns how many there were, to count as not stopped.
 func (t *term) choose(ctx context.Context, cfg Config) (chosen []target, unreadable int, err error) {
 	if cfg.Dir != "" {
+		if _, found, err := activation.Lookup(cfg.Dir, cfg.UnitDir); err != nil || found {
+			return []target{{dir: cfg.Dir, activation: true}}, 0, err
+		}
 		socket := launch.ApprovalSocket(cfg.Dir)
 		info, err := daemonlist.Probe(ctx, socket)
 		if err != nil {
-			if _, found, lerr := lookupActivation(cfg.Dir, cfg.UnitDir); lerr != nil || found {
-				return []target{{dir: cfg.Dir, activation: true}}, 0, lerr
-			}
 			// A daemon from before approvals has its socket only.
 			c, cerr := dial(ctx, launch.Socket(cfg.Dir))
 			if cerr != nil {
@@ -268,18 +276,18 @@ func (t *term) choose(ctx context.Context, cfg Config) (chosen []target, unreada
 		}
 		return []target{{dir: cfg.Dir, info: info}}, 0, nil
 	}
-	var found []target
-	for _, d := range daemonlist.List(ctx, cfg.Root) {
-		found = append(found, target{dir: launch.RuntimeDir(d.Socket), info: d.Info})
-	}
-	activations, errs := findActivation(cfg.Root, cfg.UnitDir)
-	for _, f := range activations {
-		found = append(found, target{dir: f.Dir, info: activationInfo(f.Record), activation: true})
+	dirs, errs := launch.Find(ctx, cfg.Root, cfg.UnitDir)
+	found := make([]target, len(dirs))
+	for i, d := range dirs {
+		if d.Activation != nil {
+			found[i] = target{dir: d.Dir, info: d.Activation.DaemonInfo(), activation: true}
+		} else {
+			found[i] = target{dir: d.Dir, info: *d.Daemon}
+		}
 	}
 	for _, err := range errs {
 		fmt.Fprintf(t.out, "hostrunner: %v\n", err)
 	}
-	slices.SortStableFunc(found, func(a, b target) int { return strings.Compare(a.dir, b.dir) })
 	switch {
 	case cfg.All:
 		return found, len(errs), nil
@@ -326,7 +334,12 @@ func (t *term) choose(ctx context.Context, cfg Config) (chosen []target, unreada
 // the daemon drains, so an `up` starts no daemon beside it), and returns
 // once it has closed its sockets. A daemon running commands is stopped as
 // cfg.Answer, or the human, says; one that stops by itself meanwhile
-// counts as stopped.
+// counts as stopped. What answers there may be the hub of an approval
+// session (protocol.DaemonInfo.Hub), no daemon: a restart refuses it
+// before the stop is sent (see ending), and `up --restart` does not stop
+// it but runs up in its place with the lock held (see
+// launch.Prepared.UpLocked), which leaves it for process: per-request and
+// stops it for own and shared; a plain stop stops it as it stops a daemon.
 func (t *term) stopDaemon(ctx context.Context, cfg Config, socket string) error {
 	dir := launch.RuntimeDir(socket)
 	name := hostterm.Display(dir)
@@ -357,6 +370,9 @@ func (t *term) stopDaemon(ctx context.Context, cfg Config, socket string) error 
 	if err != nil {
 		return t.stoppedAnyway(ctx, cfg, dir, err)
 	}
+	if info.Hub && cfg.up != nil {
+		return cfg.up.UpLocked(ctx)
+	}
 	e, err := t.ending(ctx, cfg, dir, &info)
 	if err != nil {
 		return err
@@ -371,9 +387,7 @@ func (t *term) stopDaemon(ctx context.Context, cfg Config, socket string) error 
 	_ = conn.SetDeadline(time.Time{})
 	c := watchConn(conn)
 	defer c.release()
-	if list.Standing > 0 || list.Session > 0 {
-		fmt.Fprintf(t.out, "%s: %d standing and %d session approvals end with the daemon\n", name, list.Standing, list.Session)
-	}
+	t.sayApprovals(name, list)
 	drain := false
 	if len(list.Commands) > 0 {
 		fmt.Fprintf(t.out, "%s runs:\n", name)
@@ -409,6 +423,15 @@ func (t *term) stopDaemon(ctx context.Context, cfg Config, socket string) error 
 	return t.stopped(ctx, cfg, dir, e)
 }
 
+// sayApprovals says, for the daemon or hub named name that is about to
+// stop, how many standing and session approvals end with it according to
+// list; it says nothing when there are none.
+func (t *term) sayApprovals(name string, list protocol.RunningList) {
+	if list.Standing > 0 || list.Session > 0 {
+		fmt.Fprintf(t.out, "%s: %d standing and %d session approvals end with the daemon\n", name, list.Standing, list.Session)
+	}
+}
+
 // ending returns what follows the daemon of dir, which said info of
 // itself (nil for a daemon from before approvals, which says nothing),
 // stopping: for a restart, a new daemon, prepared now so that invalid
@@ -418,7 +441,10 @@ func (t *term) stopDaemon(ctx context.Context, cfg Config, socket string) error 
 // workspace runs), which is only stopped, its settings and rules
 // unchecked as nothing would use them. A daemon still waiting for its
 // container (after an arm, during a rebuild) is replaced by one that
-// waits for it the same way. Not knowing what to start, or whether the
+// waits for it the same way. The hub of an approval session answering
+// there (info.Hub) is no daemon to restart: a restart refuses it, an
+// error saying so, before anything is stopped, and it keeps running; a
+// plain stop, which has no new daemon to prepare, is as for a daemon. Not knowing what to start, or whether the
 // container runs, is an error, and so are rules or settings not allowed
 // (a *launch.NotAllowedError, see launch.PrepareAllowed). A restart
 // warns when the new settings leave an older default rules file unread
@@ -438,6 +464,9 @@ func (t *term) ending(ctx context.Context, cfg Config, dir string, info *protoco
 	if info == nil {
 		return ending{}, fmt.Errorf("%s: a daemon from before approvals cannot be restarted, as it does not say what it serves: stop it, and the next hostrunner up starts a new one", name)
 	}
+	if info.Hub {
+		return ending{}, fmt.Errorf("%s: the hub of an approval session answers there, not a daemon: nothing to restart; hostrunner up serves it", name)
+	}
 	stopped := info.ContainerStopped
 	if !info.Stops {
 		running, err := containerRuns(ctx, r.Runtimes, info.Workspace)
@@ -454,7 +483,7 @@ func (t *term) ending(ctx context.Context, cfg Config, dir string, info *protoco
 
 // replacement is the ending of a restart that starts a new daemon, or
 // activation socket, in place of the one of dir, which said info of
-// itself (see activationInfo for an activation socket), what naming it in
+// itself (see activation.Record.DaemonInfo for an activation socket), what naming it in
 // the errors: for the workspace and container workspace info names, with
 // the settings cfg.Restart resolves for that workspace now and the
 // container selector of info, prepared and checked in the allow store,

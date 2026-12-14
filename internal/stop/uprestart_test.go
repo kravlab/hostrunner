@@ -391,3 +391,57 @@ func TestUpRestartReplacesADaemonBesideAnActivationSocket(t *testing.T) {
 	}
 	a.assertKept(t)
 }
+
+// up --restart of a runtime directory where the hub of an approval session
+// answers and no activation record is left behaves as up does: with
+// process: per-request, the hub is not stopped but keeps serving its
+// session, and the activation socket is installed beside it.
+func TestUpRestartOfAHubWithoutARecordWithProcessPerRequestLeavesItServing(t *testing.T) {
+	systemctl, runtime := installFakeSystemctl(t)
+	dir := filepath.Join(runtime, "hr", "id")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ws, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := startBareHubAt(t, dir, ws)
+	cfg := allowedUpConfig(t, dir, ws, h.rulesFile)
+	cfg.Process = settings.ProcessPerRequest
+	out, err := runUpRestart(t, cfg, stop.Commands{})
+	if err != nil || out != "" {
+		t.Fatalf("up --restart: %v; printed %q, want nothing, as up prints", err, out)
+	}
+	h.answersAsAHub(t)
+	unitDir, ok := activation.UserUnitDir(os.Getenv)
+	if !ok {
+		t.Fatal("no unit directory")
+	}
+	if _, found, err := activation.Lookup(dir, unitDir); err != nil || !found {
+		t.Errorf("activation socket found %v, %v; want it installed", found, err)
+	}
+	if calls := systemctl.Calls(); !slices.ContainsFunc(calls, func(c []string) bool {
+		return slices.Equal(c, []string{"--user", "start", activation.SocketUnit(dir)})
+	}) {
+		t.Errorf("systemctl calls %q, want a start of %s", calls, activation.SocketUnit(dir))
+	}
+}
+
+// up --restart of the hub of an approval session with no activation
+// record, with process own, behaves as up does: up itself stops the hub
+// and starts the daemon in its place, and nothing is printed.
+func TestUpRestartOfAHubWithoutARecordWithProcessOwnStartsADaemon(t *testing.T) {
+	h := startBareHub(t)
+	cfg := allowedUpConfig(t, h.dir, h.workspace, h.rulesFile)
+	cfg.Process = settings.ProcessOwn
+	cfg.StopTimeout = 5 * time.Second // what up waits for the hub it stops
+	out, err := runUpRestart(t, cfg, stop.Commands{})
+	if err != nil || out != "" {
+		t.Fatalf("up --restart: %v; printed %q, want nothing, as up prints", err, out)
+	}
+	h.waitStopped(t)
+	if args := newDaemonArgs(t, h.dir); !slices.Contains(args, "own") {
+		t.Errorf("the new daemon runs %q, want process own", args)
+	}
+}

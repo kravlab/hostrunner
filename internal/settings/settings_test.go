@@ -223,6 +223,7 @@ func TestResolveReadsEveryVariable(t *testing.T) {
 		"HOSTRUNNER_ASK_TIMEOUT":     "20m",
 		"HOSTRUNNER_REQUEST_TIMEOUT": "30s",
 		"HOSTRUNNER_READY_TIMEOUT":   "1m",
+		"HOSTRUNNER_STOP_TIMEOUT":    "2m",
 		"HOSTRUNNER_MOUNT_CHECK":     "false",
 	}), noWorkspace)
 	want := settings.Settings{
@@ -234,6 +235,7 @@ func TestResolveReadsEveryVariable(t *testing.T) {
 		AskTimeout:     20 * time.Minute,
 		RequestTimeout: 30 * time.Second,
 		ReadyTimeout:   time.Minute,
+		StopTimeout:    2 * time.Minute,
 		Process:        settings.ProcessShared,
 	}
 	if err != nil || !reflect.DeepEqual(got.Settings, want) {
@@ -438,7 +440,7 @@ func TestMountCheckOffHint(t *testing.T) {
 }
 
 func TestUpUsageAlsoNamesTheReadyTimeout(t *testing.T) {
-	want := strings.TrimSuffix(settings.Usage(), " [--process <own|shared|per-request>]") + " [--ready-timeout <duration>] [--process <own|shared|per-request>]"
+	want := strings.TrimSuffix(settings.Usage(), " [--process <own|shared|per-request>]") + " [--ready-timeout <duration>] [--process <own|shared|per-request>] [--stop-timeout <duration>]"
 	if got := settings.UpUsage(); got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}

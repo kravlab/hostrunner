@@ -3,6 +3,7 @@ package protocol
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"go/ast"
 	"go/parser"
@@ -104,11 +105,11 @@ func TestDecodeJSONRejectsMalformedPayload(t *testing.T) {
 }
 
 func TestReadFrameAcceptsUpToTheLastFrameType(t *testing.T) {
-	if _, err := ReadFrame(bytes.NewReader([]byte{byte(FrameDaemonWarning), 0, 0, 0, 0})); err != nil {
-		t.Fatalf("FrameDaemonWarning: %v", err)
+	if _, err := ReadFrame(bytes.NewReader([]byte{byte(FrameMountCheckPassed), 0, 0, 0, 0})); err != nil {
+		t.Fatalf("FrameMountCheckPassed: %v", err)
 	}
-	if _, err := ReadFrame(bytes.NewReader([]byte{byte(FrameDaemonWarning) + 1, 0, 0, 0, 0})); !errors.Is(err, ErrUnknownFrameType) {
-		t.Fatalf("the type after FrameDaemonWarning: got %v, want ErrUnknownFrameType", err)
+	if _, err := ReadFrame(bytes.NewReader([]byte{byte(FrameMountCheckPassed) + 1, 0, 0, 0, 0})); !errors.Is(err, ErrUnknownFrameType) {
+		t.Fatalf("the type after FrameMountCheckPassed: got %v, want ErrUnknownFrameType", err)
 	}
 }
 
@@ -120,7 +121,8 @@ func TestFrameTypesKeepTheirWireValues(t *testing.T) {
 		FrameRunning: 31, FrameRunningList: 32, FrameStop: 33, FrameStopping: 34,
 		FrameRulesReread: 35, FrameRunStarted: 36, FrameRunOutput: 37, FrameRunEnded: 38,
 		FrameMountCheckFailed: 39, FrameRulesNotAllowed: 40, FrameAddDaemon: 41, FrameDaemonAdded: 42,
-		FrameEnding: 43, FrameDaemonWarning: 44,
+		FrameEnding: 43, FrameDaemonWarning: 44, FrameRelay: 45, FrameHeld: 46, FrameUnanswered: 47, FrameEnqueued: 48, FrameGrant: 49,
+		FrameMoved: 50, FrameMountCheckPassed: 51,
 	} {
 		if byte(typ) != want {
 			t.Errorf("frame %v has value %d, want %d", typ, byte(typ), want)
@@ -275,6 +277,41 @@ func TestMountCheckFailedRuleWireFormat(t *testing.T) {
 	}
 }
 
+// The JSON names of the mount checks a request process forwards on a
+// relay are the contract between versions: the hub's Held that says it
+// takes them, a hub that predates it saying nothing, and the frames of a
+// failed and a passed check.
+func TestMountCheckRelayWireFormat(t *testing.T) {
+	var held Held
+	if err := DecodeJSON(Frame{Type: FrameHeld, Payload: []byte(`{"approvals":[],"served":true,"mount_checks":true}`)}, &held); err != nil {
+		t.Fatal(err)
+	}
+	if !held.MountChecks {
+		t.Fatalf("got %+v, want MountChecks", held)
+	}
+	var older Held
+	if err := DecodeJSON(Frame{Type: FrameHeld, Payload: []byte(`{"approvals":[],"served":true}`)}, &older); err != nil {
+		t.Fatal(err)
+	}
+	if older.MountChecks {
+		t.Fatalf("an older hub's Held decodes as %+v, want no MountChecks", older)
+	}
+	var m MountCheckFailed
+	if err := DecodeJSON(Frame{Type: FrameMountCheckFailed, Payload: []byte(`{"error":"e","rule":"git","key":{"reason":"writable","container":"c","name":"n","container_path":"/p"},"attach":true}`)}, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m.Key == nil || *m.Key != (MountFailureKey{Reason: "writable", Container: "c", Name: "n", ContainerPath: "/p"}) || m.Error != "e" || m.Rule != "git" || !m.Attach {
+		t.Fatalf("got %+v (key %+v)", m, m.Key)
+	}
+	var p MountCheckPassed
+	if err := DecodeJSON(Frame{Type: FrameMountCheckPassed, Payload: []byte(`{"rule":"git","attach":true}`)}, &p); err != nil {
+		t.Fatal(err)
+	}
+	if want := (MountCheckPassed{Rule: "git", Attach: true}); p != want {
+		t.Fatalf("got %+v, want %+v", p, want)
+	}
+}
+
 // The JSON names of a change not allowed are the contract between
 // versions: a session's Serve and the frame that reports the change.
 func TestRulesNotAllowedWireFormat(t *testing.T) {
@@ -318,6 +355,34 @@ func TestDaemonWarningWireFormat(t *testing.T) {
 	}
 	if want := (DaemonWarning{Text: "t"}); w != want {
 		t.Fatalf("got %+v, want %+v", w, want)
+	}
+}
+
+// The JSON names of a hub's move are the contract between versions: the
+// last request number FrameMoved carries to the session that took over,
+// and the number a request sent to the next hub keeps, left out of every
+// other request, so a session that predates the field reads it as before.
+func TestHubMoveWireFormat(t *testing.T) {
+	var m Moved
+	if err := DecodeJSON(Frame{Type: FrameMoved, Payload: []byte(`{"last_request":4}`)}, &m); err != nil {
+		t.Fatal(err)
+	}
+	if want := (Moved{LastRequest: 4}); m != want {
+		t.Fatalf("got %+v, want %+v", m, want)
+	}
+	var r ApprovalRequest
+	if err := DecodeJSON(Frame{Type: FrameApprovalRequest, Payload: []byte(`{"id":1,"hub_id":7}`)}, &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.ID != 1 || r.HubID != 7 {
+		t.Fatalf("got %+v, want ID 1 and HubID 7", r)
+	}
+	encoded, err := json.Marshal(ApprovalRequest{ID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "hub_id") {
+		t.Fatalf("a request with no hub id encodes as %s, want no hub_id", encoded)
 	}
 }
 
@@ -453,6 +518,46 @@ func TestStopWireFormat(t *testing.T) {
 	}
 	if !got.Drain {
 		t.Fatal("got Drain=false, want true")
+	}
+}
+
+// The JSON name hub is the contract between versions: an arm answered by
+// the hub of an approval session says so, and a daemon's answer leaves the
+// field out, so that an `up` that predates it reads the answer as before.
+func TestArmedHubWireFormat(t *testing.T) {
+	var got Armed
+	if err := DecodeJSON(Frame{Type: FrameArmed, Payload: []byte(`{"version":1,"restart":false,"hub":true}`)}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if want := (Armed{Version: 1, Hub: true}); got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	encoded, err := json.Marshal(Armed{Version: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"version":1,"restart":false}`; string(encoded) != want {
+		t.Fatalf("a daemon's answer encodes as %s, want %s", encoded, want)
+	}
+}
+
+// The JSON name hub is the contract between versions: the hello of the hub
+// of an approval session says so, and a daemon's leaves the field out, so
+// that a daemon's DaemonInfo is unchanged on the wire.
+func TestDaemonInfoHubWireFormat(t *testing.T) {
+	var got DaemonInfo
+	if err := DecodeJSON(Frame{Type: FrameDaemonInfo, Payload: []byte(`{"version":1,"workspace":"/w","container_workspace":"/c","rules_file":"/w/r","hub":true}`)}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if want := (DaemonInfo{Version: 1, Workspace: "/w", ContainerWorkspace: "/c", RulesFile: "/w/r", Hub: true}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	encoded, err := json.Marshal(DaemonInfo{Version: 1, Workspace: "/w", ContainerWorkspace: "/c", RulesFile: "/w/r"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"version":1,"workspace":"/w","container_workspace":"/c","rules_file":"/w/r"}`; string(encoded) != want {
+		t.Fatalf("a daemon's hello encodes as %s, want %s", encoded, want)
 	}
 }
 

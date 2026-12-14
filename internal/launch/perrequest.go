@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"strings"
@@ -12,7 +13,10 @@ import (
 
 	"github.com/kravlab/hostrunner/internal/activation"
 	"github.com/kravlab/hostrunner/internal/allow"
+	"github.com/kravlab/hostrunner/internal/daemonlist"
 	"github.com/kravlab/hostrunner/internal/hostterm"
+	"github.com/kravlab/hostrunner/internal/protocol"
+	"github.com/kravlab/hostrunner/internal/transport"
 )
 
 // systemctlWaitDelay bounds how long a systemctl killed at the deadline
@@ -32,14 +36,18 @@ const socketPollInterval = 20 * time.Millisecond
 // is nothing to do, unless `up` installed no activation socket for cfg.Dir
 // (see installedActivationSocket) and something listens on Socket(cfg.Dir),
 // a daemon older than approval sockets: that is an error, as for process
-// own or shared (see notTakingArms), before any unit is installed. It dials
+// own or shared (see notTakingArms), before any unit is installed. Nor is
+// the hub of an approval session answering there (protocol.Armed.Hub),
+// which holds no socket of the container's: it keeps serving the session,
+// and the request processes of the activation socket installed again
+// relay through it. It dials
 // Socket(cfg.Dir) only when no activation socket is installed, where an
 // installed one would start a request process. An arm that fails, a
 // lookup that fails, or a daemon that keeps serving or does not stop, is an
 // error naming the socket or the lookup.
 func (p *Prepared) stepAsideDaemon(ctx context.Context) error {
 	cfg, socket := p.cfg, p.socket
-	stepAside, err := arm(ctx, ApprovalSocket(cfg.Dir), upArm(p.digest, cfg.Settings))
+	armed, err := arm(ctx, ApprovalSocket(cfg.Dir), upArm(p.digest, cfg.Settings))
 	if errors.Is(err, errNotListening) {
 		_, installed, lookupErr := p.installedActivationSocket()
 		if lookupErr != nil {
@@ -56,7 +64,9 @@ func (p *Prepared) stepAsideDaemon(ctx context.Context) error {
 	switch {
 	case err != nil:
 		return fmt.Errorf("%w; stop the process serving %s and retry", err, hostterm.Display(socket))
-	case !stepAside:
+	case armed.Hub:
+		return nil
+	case !armed.Restart:
 		return fmt.Errorf("the daemon on %s did not step aside for process: per-request; stop it and retry", hostterm.Display(socket))
 	}
 	if err := WaitStopped(ctx, socket, cfg.ReadyTimeout); err != nil {
@@ -84,6 +94,73 @@ func (p *Prepared) endActivationSocket(ctx context.Context) error {
 		return err
 	}
 	return a.Remove(ctx, cfg.StopTimeout)
+}
+
+// stopHub is UpLocked with process own or shared when the hub of an
+// approval session answered its arm (protocol.Armed.Hub): it stops the
+// hub as a stop does (see StopHub) and waits, within cfg.StopTimeout as a
+// stop waits for a daemon it stopped, until nothing accepts on the
+// approval socket, which the daemon then takes; the session sees its hub
+// end and serves the daemon. A hub that does not stop within the stop
+// timeout is an error naming the approval socket and the timeout.
+func (p *Prepared) stopHub(ctx context.Context) error {
+	cfg := p.cfg
+	socket := ApprovalSocket(cfg.Dir)
+	if err := StopHub(ctx, cfg.Dir); err != nil {
+		return fmt.Errorf("stop the hub of the approval session on %s: %w", hostterm.Display(socket), err)
+	}
+	if WaitStopped(ctx, socket, cfg.StopTimeout) != nil {
+		return fmt.Errorf("the hub of the approval session on %s did not stop within the stop timeout, %v", hostterm.Display(socket), cfg.StopTimeout)
+	}
+	return nil
+}
+
+// StopHub stops whatever answers on the approval socket of dir, the hub of
+// an approval session serving the activation socket of dir as a rule, with
+// FrameStop, as a stop stops a daemon, and returns once the stop is
+// confirmed (FrameStopping): the hub's approval socket takes no connection
+// by then, and the hub ends at once, its session waiting for the next
+// daemon. A stop of the activation socket calls it, and so
+// does UpLocked with process own or shared, before it starts the daemon.
+// Nothing answering needs nothing, and so does one that fails the exchange
+// and stops accepting within GoneTimeout, gone meanwhile.
+func StopHub(ctx context.Context, dir string) error {
+	socket := ApprovalSocket(dir)
+	dialCtx, cancel := context.WithTimeout(ctx, ExchangeTimeout)
+	conn, err := transport.Unix{Path: socket}.Dial(dialCtx)
+	cancel()
+	if transport.NothingListens(err) {
+		return nil
+	}
+	if err == nil {
+		defer conn.Close()
+		err = confirmStop(conn)
+	}
+	if err != nil && WaitStopped(ctx, socket, GoneTimeout) != nil {
+		return err
+	}
+	return nil
+}
+
+// confirmStop sends FrameStop, killing what runs, to the daemon or hub on
+// conn past its hello, and returns once it confirmed the stop, each step
+// within ExchangeTimeout.
+func confirmStop(conn net.Conn) error {
+	_ = conn.SetDeadline(time.Now().Add(ExchangeTimeout))
+	if _, err := daemonlist.Hello(conn); err != nil {
+		return err
+	}
+	if err := protocol.WriteJSON(conn, protocol.FrameStop, protocol.Stop{}); err != nil {
+		return err
+	}
+	f, err := protocol.ReadFrame(conn)
+	if err != nil {
+		return err
+	}
+	if f.Type != protocol.FrameStopping {
+		return daemonlist.ErrorOf(f)
+	}
+	return nil
 }
 
 // installedActivationSocket returns the activation socket `up` installed

@@ -422,6 +422,34 @@ func TestRequestProcessRefusesAContainerThatCanReadTheFilesItReadsFrom(t *testin
 	}
 }
 
+// The approvals of a request process are out of the container's reach as
+// the files it reads from are: a container that only reads, through a
+// read-only mount, the approval socket a session's hub listens on, the
+// standing approvals file or its lock file has its request refused with
+// 126 by the mount check, and nothing runs.
+func TestRequestProcessRefusesAContainerThatCanReachItsApprovals(t *testing.T) {
+	point := readOnlyPoint(t)
+	for name, file := range map[string]func(dir string) string{
+		"the approval socket":            launch.ApprovalSocket,
+		"the standing approvals file":    activation.StandingFile,
+		"the lock of standing approvals": activation.StandingLockFile,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPerRequest(t, requestRules)
+			p.runContainer(containerMount{Type: "bind", Source: file(p.dir), Destination: point})
+			p.up()
+
+			code, _, stderr := p.run("sh", "-c", ": > ran")
+			if code != 126 || !strings.Contains(stderr, "mount_check: false in the host settings file") {
+				t.Errorf("got %d, %q; want 126 from the mount check", code, stderr)
+			}
+			if _, err := os.Stat(filepath.Join(p.workspace, "ran")); err == nil {
+				t.Error("the command ran")
+			}
+		})
+	}
+}
+
 // With mount_check off in the host settings, a request process checks no
 // mounts: the command of a container that can write the workspace's
 // configuration runs.

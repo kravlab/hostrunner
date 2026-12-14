@@ -4,20 +4,24 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/kravlab/hostrunner/internal/daemonlist"
 	"github.com/kravlab/hostrunner/internal/hostterm"
+	"github.com/kravlab/hostrunner/internal/launch"
 	"github.com/kravlab/hostrunner/internal/protocol"
+	"github.com/kravlab/hostrunner/internal/transport"
 )
 
 // pollInterval is how often the session looks for daemons while it lists
 // them or waits for one.
 const pollInterval = 2 * time.Second
 
-// choose lists the daemons under cfg.Root and returns the approval socket
-// of the one the human chooses, and whether to take it over from the
-// session serving it; ok is false when the human quits or input ends. It
+// choose lists the daemons under cfg.Root, with the activation sockets
+// there (see listed), and returns the approval socket of the one the human
+// chooses, and whether to take it over from the session serving it; ok is
+// false when the human quits or input ends. It
 // looks for daemons every pollInterval, showing the list again when it
 // changes, and waits while there is none. A daemon of another approval
 // protocol version cannot be chosen; one another session serves is taken
@@ -27,7 +31,7 @@ func (t *term) choose(ctx context.Context, cfg Config) (socket string, takeOver,
 	defer tick.Stop()
 	var shown []daemonlist.Daemon
 	show := func(force bool) {
-		found := daemonlist.List(ctx, cfg.Root)
+		found := listed(ctx, cfg)
 		if !force && slices.EqualFunc(found, shown, sameListing) {
 			return
 		}
@@ -75,6 +79,33 @@ func (t *term) choose(ctx context.Context, cfg Config) (socket string, takeOver,
 	}
 }
 
+// listed returns the daemons under cfg.Root, by approval socket, and, for
+// a session that serves activation sockets (see Config.UnitDir), the
+// activation sockets under it that nothing listens for yet, each as its
+// arm record says of it (see activation.Record.DaemonInfo; nothing
+// listening serves it yet), sorted by approval socket. Both come from
+// launch.Find, one for each runtime directory: the daemon or the hub
+// answering on its approval socket is the one listed for it. Activation
+// sockets whose arm record cannot be read are left out.
+func listed(ctx context.Context, cfg Config) []daemonlist.Daemon {
+	unitDir := cfg.UnitDir
+	if cfg.Hub == nil {
+		unitDir = "" // no activation sockets: the session has no hub to serve them
+	}
+	dirs, _ := launch.Find(ctx, cfg.Root, unitDir)
+	found := make([]daemonlist.Daemon, len(dirs))
+	for i, d := range dirs {
+		found[i] = daemonlist.Daemon{Socket: launch.ApprovalSocket(d.Dir)}
+		if d.Daemon != nil {
+			found[i].Info = *d.Daemon
+		} else {
+			found[i].Info = d.Activation.DaemonInfo()
+		}
+	}
+	slices.SortStableFunc(found, func(a, b daemonlist.Daemon) int { return strings.Compare(a.Socket, b.Socket) })
+	return found
+}
+
 // sameListing reports whether a and b show alike in the list: a change of
 // what the list does not show (a reread's digest) does not show it again.
 func sameListing(a, b daemonlist.Daemon) bool {
@@ -118,14 +149,17 @@ func (t *term) askTakeOver(ctx context.Context, prompt string) (yes, more bool) 
 }
 
 // awaitDaemon waits for the next daemon on socket, its runtime directory's,
-// asking for it every pollInterval, and returns nextServe once one answers,
-// to be served; nextList when the human asks for the list of daemons
-// (canList), and nextQuit when they quit or input ends. Anything else typed
-// gets a reminder of what it takes. said, what the session said of the
-// daemon gone, is the wait's prompt: a line typed once it shows counts.
-func (t *term) awaitDaemon(ctx context.Context, socket string, canList bool, said string) next {
+// asking for it every pollInterval, and returns nextServe once there is one
+// (see hasDaemon), to be served; nextList when the human asks for the list
+// of daemons (cfg.Root), and nextQuit when they quit or input ends.
+// Anything else typed gets a reminder of what it takes. said, what the
+// session said of the daemon gone, is the wait's prompt: a line typed once
+// it shows counts. A hub that cannot be started there ends the wait with
+// nextFailed and its error.
+func (t *term) awaitDaemon(ctx context.Context, cfg Config, h *hubs, socket string, said string) (next, error) {
 	tick := time.NewTicker(pollInterval)
 	defer tick.Stop()
+	canList := cfg.Root != ""
 	hint := "waiting for the next daemon: q quits"
 	if canList {
 		hint += ", daemons lists them"
@@ -134,25 +168,45 @@ func (t *term) awaitDaemon(ctx context.Context, socket string, canList bool, sai
 	for {
 		select {
 		case <-ctx.Done():
-			return nextQuit
+			return nextQuit, nil
 		case <-tick.C:
-			if _, err := daemonlist.Probe(ctx, socket); err == nil {
-				return nextServe
+			if found, err := hasDaemon(ctx, cfg, h, socket); err != nil {
+				return nextFailed, err
+			} else if found {
+				return nextServe, nil
 			}
 		case l, more := <-t.Lines():
 			if !more {
-				return nextQuit
+				return nextQuit, nil
 			}
 			text, fresh := t.Take(l)
 			switch {
 			case !fresh:
 			case hostterm.IsQuit(text):
-				return nextQuit
+				return nextQuit, nil
 			case text == "daemons" && canList:
-				return nextList
+				return nextList, nil
 			default:
 				t.prompt(hint + "\n")
 			}
 		}
 	}
+}
+
+// hasDaemon reports whether socket has a daemon to serve: one answers
+// there (a daemon, or another session's hub), or, for a session that
+// serves activation sockets (see Config.UnitDir), nothing listens there
+// and the session starts its hub on it (see hubs.listen). The hub factory
+// alone says whether there is an activation socket to serve: one it makes
+// no hub for is none. It returns the error of a hub that cannot be
+// started.
+func hasDaemon(ctx context.Context, cfg Config, h *hubs, socket string) (bool, error) {
+	_, err := daemonlist.Probe(ctx, socket)
+	if err == nil {
+		return true, nil
+	}
+	if cfg.Hub == nil || cfg.UnitDir == "" || !transport.NothingListens(err) || h.started(socket) {
+		return false, nil
+	}
+	return h.listen(ctx, cfg.Hub, socket)
 }

@@ -351,6 +351,24 @@ func TestCommonOnlyKeysAreRefusedOutsideTheCommonPart(t *testing.T) {
 	}
 }
 
+// up takes stop_timeout, which stays a key of the common part alone: a
+// valid one in the workspace settings file or in the workspace's own
+// section is refused all the same (ADR 0008).
+func TestUpRefusesTheStopTimeoutOutsideTheCommonPart(t *testing.T) {
+	ws := newWorkspace(t, "stop_timeout: 1m\n")
+	path := filepath.Join(ws, ".devcontainer", "hostrunner.yaml")
+	_, err := parseUp(t).Resolve(env(nil), ws)
+	if want := "settings file " + path + ": stop_timeout: only allowed in the common part of the host settings file"; err == nil || err.Error() != want {
+		t.Errorf("workspace file: got %v, want %q", err, want)
+	}
+	ws = newWorkspace(t, "")
+	host := writeFile(t, section(ws, "stop_timeout: 1m"))
+	_, err = parseUp(t, "--settings", host).Resolve(env(nil), ws)
+	if want := "settings file " + host + ": workspaces." + ws + ": stop_timeout: only allowed in the common part of the host settings file"; err == nil || err.Error() != want {
+		t.Errorf("section: got %v, want %q", err, want)
+	}
+}
+
 // mount_check comes from the common part of the host settings file and
 // from a workspace section, but the workspace settings file, which the
 // container could write, refuses it.

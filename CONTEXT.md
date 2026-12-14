@@ -209,9 +209,10 @@ adds to a shared process, to listen; a shared process that
 tunes `up`, not the daemon.
 
 **Stop timeout**:
-How long a stop or restart waits for a daemon it stopped,
-past any drain, to close its sockets; it tunes the stop, not
-the daemon.
+How long a stop, restart or `up` waits for what it stopped
+to end: a daemon, past any drain, to close its sockets, an
+activation socket to stop and be removed; it tunes the stop,
+not the daemon.
 
 **Runtime directory**:
 The host directory, one per devcontainer, that holds a

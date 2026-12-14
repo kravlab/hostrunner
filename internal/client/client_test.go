@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kravlab/hostrunner/internal/activation"
 	"github.com/kravlab/hostrunner/internal/client"
 	"github.com/kravlab/hostrunner/internal/daemon"
 	"github.com/kravlab/hostrunner/internal/launch"
@@ -31,16 +33,86 @@ const containerRoot = "/workspaces/app"
 // socket, and approval sessions over its approval socket beside the
 // socket's directory, torn down when the test ends; in perRequestMode, an
 // activation socket that serves each connection with a new Server instead
-// (see serveRequests).
+// (see serveRequests), and an approval socket that nothing listens on
+// until a session starts its hub there.
 type harness struct {
 	transport      transport.Unix
 	hostRoot       string
 	runtimeDir     string // the directory holding the socket
-	approvalSocket string // "" in perRequestMode, which serves no approval socket
+	approvalSocket string // the daemon's, or in perRequestMode the hub's, approval socket
 	rulesFile      string // the rules file a session adds rules to
 	stop           func() // shuts the daemon down; safe to call more than once
 	served         *serveResult
 	srv            *daemon.Server // the daemon, for what serve tells it besides its sockets (e.g. MountChecked); nil in perRequestMode
+	// hub makes a session's hub on the approval socket (approval.Config.Hub)
+	// in perRequestMode; nil in daemonMode, where the daemon listens there.
+	hub func(ctx context.Context, socket string, after uint64) (func(context.Context) error, bool, error)
+	// unitDir is where a session looks for activation sockets
+	// (approval.Config.UnitDir), shared by the runtime directories beside
+	// runtimeDir (see unitDirOf); in perRequestMode the .socket unit of
+	// runtimeDir is there.
+	unitDir string
+	// attach is the result of the attach-time mount check each request
+	// process of perRequestMode is given as it starts (see mountChecked);
+	// nil in daemonMode, whose daemon srv is given it.
+	attach *attachResult
+}
+
+// attachResult is the result of the attach-time mount check that the
+// request processes of a perRequestMode harness are given, as `hostrunner
+// request` gives its Server the check of the containers it finds before it
+// serves (daemon.Server.MountChecked): none until the test sets one, the
+// check then staying pending, as with no container found. It is safe for
+// concurrent use.
+type attachResult struct {
+	mu  sync.Mutex
+	set bool
+	err error
+}
+
+// give gives srv, a new request process's Server, the result set, if one
+// is, before it serves.
+func (r *attachResult) give(srv *daemon.Server) {
+	r.mu.Lock()
+	set, err := r.set, r.err
+	r.mu.Unlock()
+	if set {
+		srv.MountChecked(time.Time{}, err)
+	}
+}
+
+// mountChecked brings h the result err of the attach-time mount check (nil
+// for a pass): in daemonMode the daemon gets it at once, as from its
+// watcher once it attached; in perRequestMode every request process
+// started from then on gets it before it serves its request, as each
+// makes that check itself.
+func (h harness) mountChecked(err error) {
+	if h.attach == nil {
+		h.srv.MountChecked(time.Time{}, err)
+		return
+	}
+	h.attach.mu.Lock()
+	defer h.attach.mu.Unlock()
+	h.attach.set, h.attach.err = true, err
+}
+
+// unitDirOf is the unit directory of the activation sockets of the
+// runtime directories under root, as `up` installs their units, so that
+// a session listing root finds them (activation.Find).
+func unitDirOf(root string) string { return filepath.Join(root, "units") }
+
+// arm leaves of the runtime directory base what `up` leaves of an
+// activation socket that activation.Lookup finds: its arm record, naming
+// the host workspace hostRoot, and its .socket unit in unitDir.
+func arm(t *testing.T, base, hostRoot, unitDir string) {
+	t.Helper()
+	r := activation.Record{ArmedAt: time.Now(), Settings: map[string]string{"process": "per-request"}, Workspace: hostRoot, ContainerWorkspace: containerRoot}
+	if err := activation.WriteRecord(activation.RecordFile(base), r); err != nil {
+		t.Fatal(err)
+	}
+	if err := activation.InstallUnits(unitDir, base, filepath.Join(base, launch.SocketName), "/usr/bin/hostrunner"); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // mode is how a harness serves the container's socket.
@@ -52,8 +124,8 @@ const (
 	daemonMode mode = "daemon"
 	// perRequestMode serves each connection with a new Server, as the
 	// request processes of an activation socket do (daemon.New, then
-	// ServeConn),
-	// without an approval socket.
+	// ServeConn), whose approvals go through the hub of a session, if
+	// one listens on the approval socket (daemon.WithSessionSocket).
 	perRequestMode mode = "per-request"
 )
 
@@ -143,7 +215,9 @@ func (m mode) startSymlinkedDaemon(t *testing.T, p daemon.Policy) harness {
 // handed to the daemon as given, which may be a path leading to it through
 // a symlink. In
 // perRequestMode the options setup returns go to the new Server of each
-// request, and no approval socket is served.
+// request, which relays its approvals through the session's hub on the
+// approval socket, and to that hub, which a session makes with the
+// harness's hub as it starts (see startSession).
 func (m mode) startHarnessGiving(t *testing.T, log *slog.Logger, base, given string, setup func(rulesFile string) (daemon.Policy, []daemon.Option)) harness {
 	t.Helper()
 	hostRoot := appRoot(base)
@@ -159,12 +233,9 @@ func (m mode) startHarnessGiving(t *testing.T, log *slog.Logger, base, given str
 	if err != nil {
 		t.Fatal(err)
 	}
-	var (
-		approvalSocket string
-		al             net.Listener
-	)
+	approvalSocket := launch.ApprovalSocket(base)
+	var al net.Listener
 	if m == daemonMode {
-		approvalSocket = launch.ApprovalSocket(base)
 		al, err = transport.Unix{Path: approvalSocket}.Listen()
 		if err != nil {
 			t.Fatal(err)
@@ -174,7 +245,11 @@ func (m mode) startHarnessGiving(t *testing.T, log *slog.Logger, base, given str
 	served := &serveResult{done: make(chan struct{})}
 	rulesFile := filepath.Join(hostRoot, ".devcontainer", "hostrun.yaml")
 	p, opts := setup(rulesFile)
-	var srv *daemon.Server
+	var (
+		srv    *daemon.Server
+		hub    func(ctx context.Context, socket string, after uint64) (func(context.Context) error, bool, error)
+		attach *attachResult
+	)
 	if m == daemonMode {
 		opts = append([]daemon.Option{daemon.WithApprovals(al, rulesFile)}, opts...)
 		srv = daemon.New(mapper, p, log, opts...)
@@ -183,10 +258,22 @@ func (m mode) startHarnessGiving(t *testing.T, log *slog.Logger, base, given str
 			close(served.done)
 		}()
 	} else {
+		arm(t, base, hostRoot, unitDirOf(filepath.Dir(base)))
+		standing := daemon.StandingFiles{Path: activation.StandingFile(base), Lock: activation.StandingLockFile(base)}
+		requestOpts := append([]daemon.Option{daemon.WithSessionSocket(approvalSocket, standing)}, opts...)
+		attach = &attachResult{}
 		go func() {
-			served.err = serveRequests(ctx, l, mapper, p, log, opts)
+			served.err = serveRequests(ctx, l, mapper, p, log, requestOpts, attach.give)
 			close(served.done)
 		}()
+		hub = func(_ context.Context, socket string, after uint64) (func(context.Context) error, bool, error) {
+			hl, err := transport.Unix{Path: socket}.Listen()
+			if err != nil {
+				return nil, false, err
+			}
+			hubOpts := append([]daemon.Option{daemon.WithApprovals(hl, rulesFile), daemon.WithHub(standing, after)}, opts...)
+			return daemon.New(mapper, p, log, hubOpts...).ServeApprovals, true, nil
+		}
 	}
 	stop := sync.OnceFunc(func() {
 		cancel()
@@ -196,16 +283,29 @@ func (m mode) startHarnessGiving(t *testing.T, log *slog.Logger, base, given str
 		}
 	})
 	t.Cleanup(stop)
-	return harness{transport: tr, hostRoot: hostRoot, runtimeDir: base, approvalSocket: approvalSocket, rulesFile: rulesFile, stop: stop, served: served, srv: srv}
+	return harness{transport: tr, hostRoot: hostRoot, runtimeDir: base, approvalSocket: approvalSocket, rulesFile: rulesFile, stop: stop, served: served, srv: srv, hub: hub, unitDir: unitDirOf(filepath.Dir(base)), attach: attach}
+}
+
+// loadsPerRequest is a harness setup's policy that each request process
+// of perRequestMode loads afresh as it starts, as one reads the rules then
+// (ADR 0014): load returns the policy and the options that go with it (its
+// reread, of its digest), which follow the setup's. A daemon and a hub
+// serve the embedded Policy, the one the setup loaded.
+type loadsPerRequest struct {
+	daemon.Policy
+	load func() (daemon.Policy, []daemon.Option)
 }
 
 // serveRequests serves l as an activation socket does: it hands each
 // connection it accepts, in a goroutine of its own, to the ServeConn of a new
 // Server of mapper, p, log and opts (daemon.New), so that no Server state
-// outlives a request. Once ctx is cancelled it closes l and
+// outlives a request; a p that loadsPerRequest is loaded for each. Each
+// Server is handed to attach before it serves, as `hostrunner request`
+// gives it the attach-time mount check then (see attachResult). Once
+// ctx is cancelled it closes l and
 // returns nil after every request it handed over is done; an accept error
 // before then it returns, after those requests are done too.
-func serveRequests(ctx context.Context, l net.Listener, mapper *workspace.Mapper, p daemon.Policy, log *slog.Logger, opts []daemon.Option) error {
+func serveRequests(ctx context.Context, l net.Listener, mapper *workspace.Mapper, p daemon.Policy, log *slog.Logger, opts []daemon.Option, attach func(*daemon.Server)) error {
 	defer l.Close()
 	stop := context.AfterFunc(ctx, func() { l.Close() })
 	defer stop()
@@ -219,8 +319,40 @@ func serveRequests(ctx context.Context, l net.Listener, mapper *workspace.Mapper
 			}
 			return err
 		}
-		requests.Go(func() { daemon.New(mapper, p, log, opts...).ServeConn(ctx, conn) })
+		policy, more := p, []daemon.Option(nil)
+		if l, ok := p.(loadsPerRequest); ok {
+			policy, more = l.load()
+		}
+		requests.Go(func() {
+			srv := daemon.New(mapper, policy, log, append(slices.Clone(opts), more...)...)
+			attach(srv)
+			srv.ServeConn(ctx, conn)
+		})
 	}
+}
+
+// listenApprovals makes h's approval socket listen without a session
+// serving it: a daemon's listens already; in perRequestMode it starts a
+// hub there with h.hub, as a session that finds nothing listening does
+// (see approval.Config.Hub), which listens until the test ends.
+func (h harness) listenApprovals(t *testing.T) {
+	t.Helper()
+	if h.hub == nil {
+		return
+	}
+	serve, _, err := h.hub(t.Context(), h.approvalSocket, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("the hub: %v", err)
+		}
+	})
 }
 
 // serveResult is what the harness's Serve, or serveRequests in

@@ -79,8 +79,10 @@
 // [--stop-timeout <duration>], those of `approve` [--settings <path>]
 // [--runtime-root <path>] [--approve-tail-lines <integer>]; a setting no
 // flag gives comes from its HOSTRUNNER_* variable, the common part of the
-// host settings file or the default. `restart` resolves the new daemon's
-// settings as `up` does, for the old daemon's workspace, also taking
+// host settings file or the default. `up` takes [--stop-timeout
+// <duration>] too, read from the same sources, for what it stops before
+// it starts a daemon. `restart` resolves the new daemon's settings as
+// `up` does, for the old daemon's workspace, also taking
 // [--workspace-settings <path>] and [--rules-file <path>] (not with
 // --all).
 package main
@@ -227,7 +229,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 		if !cfg.restart {
 			return launch.Up(ctx, cfg.launch)
 		}
-		sctx, commands, releaseSignals := stopCommands(stop.Commands{Answer: cfg.answer})
+		sctx, commands, releaseSignals := stopCommands(stop.Commands{Answer: cfg.answer, StopTimeout: cfg.launch.StopTimeout})
 		defer releaseSignals()
 		return stop.UpRestart(sctx, cfg.launch, commands, os.Stdin, stderr)
 	case "stop", "restart":
@@ -291,6 +293,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		cfg.BuildVersion = version
+		cfg.Hub = approvalHub(version, cfg.UnitDir)
 		return approval.Run(ctx, cfg, os.Stdin, stdout)
 	case "update":
 		check, err := parseUpdate(args[1:], stderr)
@@ -586,7 +589,7 @@ type serveConfig struct {
 	allows            allow.Store         // where a hand edit of the rules file is checked as allowed
 	environment       *daemon.Environment // what its commands and secret sources run with; never nil: the process's as parseServe sets it (see daemon.WithEnvironment)
 	runsIn            settings.Process    // the process it runs in: ProcessOwn, ProcessShared once newSharedDaemon made it, or ProcessPerRequest once prepareRequest made it; its hello reports it, not the process setting (which the arm compares)
-	readsFrom         []string            // the files beside the runtime directory a request process reads its environment, arm record and rules from, which no mount of the armed container may reach and which prepareRequest sets (see checkMounts); none for a daemon
+	readsFrom         []string            // the files beside the runtime directory a request process reads its environment, arm record and rules from, and its approval socket and standing approvals files, which no mount of the armed container may reach and which prepareRequest sets (see checkMounts); none for a daemon
 	settings.Settings                     // the daemon's settings
 }
 
@@ -727,7 +730,10 @@ func newSharedDaemon(cfg serveConfig, runtimes []watch.Runtime) (shared.Daemon, 
 // directories) unless a setting says, and the current directory chooses
 // the default; with it, the session serves that daemon alone. The
 // settings are resolved with getenv reading the environment; the number
-// of tail lines applies with --dir or without.
+// of tail lines applies with --dir or without. The unit directory of the
+// user service manager in that environment, if any, is where the session
+// looks for activation sockets, whose approvals a hub of its own takes
+// (approval.Config.UnitDir; run sets the hub, see approvalHub).
 func parseApprove(args []string, getenv func(string) string, output io.Writer) (approval.Config, error) {
 	var (
 		dir string
@@ -749,6 +755,11 @@ func parseApprove(args []string, getenv func(string) string, output io.Writer) (
 		return approval.Config{}, err
 	}
 	c := approval.Config{Cwd: cwd, TailLines: s.ApproveTailLines}
+	// The unit directory up installed activation sockets in, if any (see
+	// activation.UserUnitDir), whose approvals the session's hub takes.
+	if unitDir, ok := activation.UserUnitDir(getenv); ok {
+		c.UnitDir = unitDir
+	}
 	if dir != "" {
 		c.Socket = launch.ApprovalSocket(dir)
 		return c, nil
@@ -1004,20 +1015,11 @@ func serve(ctx context.Context, cfg serveConfig, log *slog.Logger, runtimes []wa
 		watchOpts, bindWatch = wireWatch(cfg, &wc)
 		watcher = watch.New(runtimes, wc, log)
 	}
-	reread := func() (daemon.Policy, string, error) {
-		p, err := rules.Load(cfg.RulesFile)
-		if err != nil {
-			return nil, "", err
-		}
-		return p, p.Digest(), nil
-	}
 	opts := append(serverOptions(cfg),
 		daemon.WithArmHandler(armHandler(cfg.RulesFile, cfg.Reread, cfg.Settings.ArmSettings(), watcher, log)),
 		daemon.WithApprovals(al, cfg.RulesFile),
-		daemon.WithReread(policy.Digest(), reread))
-	if cfg.Reread {
-		opts = append(opts, daemon.WithRereadEvery(cfg.PollInterval))
-	}
+		daemon.WithReread(policy.Digest(), rereadRulesFile(cfg)))
+	opts = append(opts, watchRulesOptions(cfg)...)
 	if watcher != nil {
 		opts = append(opts, daemon.WithContainerStopped(watcher.ContainerStopped))
 		opts = append(opts, watchOpts...)
@@ -1033,6 +1035,32 @@ func serve(ctx context.Context, cfg serveConfig, log *slog.Logger, runtimes []wa
 		})
 	}
 	return srv.Serve(ctx, l)
+}
+
+// rereadRulesFile returns the reread of the rules file of cfg that a
+// daemon (see serve) and the hub of an approval session (see approvalHub)
+// are given (daemon.WithReread): it loads the file as `hostrunner up`
+// would, and returns the rules and their digest.
+func rereadRulesFile(cfg serveConfig) func() (daemon.Policy, string, error) {
+	return func() (daemon.Policy, string, error) {
+		p, err := rules.Load(cfg.RulesFile)
+		if err != nil {
+			return nil, "", err
+		}
+		return p, p.Digest(), nil
+	}
+}
+
+// watchRulesOptions returns the options that have a Server of cfg reread
+// its rules file by itself once it changes, looking at it every
+// poll_interval (daemon.WithRereadEvery): a daemon (see serve) and the hub
+// of an approval session (see approvalHub) get them alike. Without reread
+// there are none.
+func watchRulesOptions(cfg serveConfig) []daemon.Option {
+	if !cfg.Reread {
+		return nil
+	}
+	return []daemon.Option{daemon.WithRereadEvery(cfg.PollInterval)}
 }
 
 // serverOptions returns the options of the Server of cfg that a daemon

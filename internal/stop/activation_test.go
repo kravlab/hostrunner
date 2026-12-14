@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -17,10 +18,15 @@ import (
 
 	"github.com/kravlab/hostrunner/internal/activation"
 	"github.com/kravlab/hostrunner/internal/activation/activationtest"
+	"github.com/kravlab/hostrunner/internal/daemon"
+	"github.com/kravlab/hostrunner/internal/daemonlist"
 	"github.com/kravlab/hostrunner/internal/launch"
+	"github.com/kravlab/hostrunner/internal/protocol"
+	"github.com/kravlab/hostrunner/internal/rules"
 	"github.com/kravlab/hostrunner/internal/settings"
 	"github.com/kravlab/hostrunner/internal/stop"
 	"github.com/kravlab/hostrunner/internal/transport"
+	"github.com/kravlab/hostrunner/internal/workspace"
 )
 
 // requestEnv makes the test binary, started by an activator of the fake
@@ -81,6 +87,15 @@ type activationSocket struct {
 // its rules file hostrun.yaml in a new workspace, allowed.
 func startActivationSocket(t *testing.T) *activationSocket {
 	t.Helper()
+	systemctl, runtime := installFakeSystemctl(t)
+	return startActivationSocketAt(t, systemctl, filepath.Join(runtime, "hr", "id"))
+}
+
+// installFakeSystemctl points XDG_RUNTIME_DIR at a short directory of its
+// own, which it returns, and installs the fake systemctl, its request
+// processes the test binary (see requestEnv).
+func installFakeSystemctl(t *testing.T) (*activationtest.Systemctl, string) {
+	t.Helper()
 	runtime, err := os.MkdirTemp("", "hr")
 	if err != nil {
 		t.Fatal(err)
@@ -92,8 +107,7 @@ func startActivationSocket(t *testing.T) *activationSocket {
 	t.Setenv("XDG_RUNTIME_DIR", runtime)
 	t.Setenv(requestEnv, "1")
 	t.Setenv(requestsFileEnv, filepath.Join(runtime, "requests"))
-	systemctl := activationtest.Install(t)
-	return startActivationSocketAt(t, systemctl, filepath.Join(runtime, "hr", "id"))
+	return activationtest.Install(t), runtime
 }
 
 // startActivationSocketAt runs a per-request `up` for the runtime
@@ -413,6 +427,36 @@ func TestStopWithWaitEndedByCtrlCWithoutATerminalStillRemovesTheActivationSocket
 	a.assertRemoved(t)
 }
 
+// A wait for the requests ended by Ctrl+C keeps the hub of the approval
+// session running, as it did; the approvals that would end with it were
+// said before, as for any stop of the activation socket.
+func TestStopWithWaitEndedByCtrlCOfAnActivationSocketWithAHubSaysTheApprovalsAndKeepsTheHub(t *testing.T) {
+	a := startActivationSocket(t)
+	a.startHub(t)
+	a.holdApprovals(t, "touch", "a")
+	a.startRequest(t)
+	interrupts := make(chan os.Signal, 1)
+	go func() {
+		for deadline := time.Now().Add(stepTimeout); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if _, err := os.Lstat(launch.Socket(a.dir)); os.IsNotExist(err) {
+				interrupts <- os.Interrupt
+				return
+			}
+		}
+	}()
+	out, err := runStop(t, stop.Config{Dir: a.dir, UnitDir: a.unitDir, Commands: stop.Commands{Answer: stop.Wait, Interrupts: interrupts}})
+	if err == nil || !strings.Contains(err.Error(), "finish on their own") {
+		t.Fatalf("got %v, want an error saying the requests finish on their own; printed %q", err, out)
+	}
+	if want := a.dir + ": 1 standing and 1 session approvals end with the daemon\n"; !strings.HasPrefix(out, want) {
+		t.Errorf("printed %q, want it to start with %q", out, want)
+	}
+	conn := dialHub(t, a.dir)
+	if _, err := daemonlist.Hello(conn); err != nil {
+		t.Errorf("the hub does not answer after the stop: %v", err)
+	}
+}
+
 // A failing systemctl stop fails the stop, naming the step, and leaves
 // the units and the files beside the runtime directory.
 func TestStopOfAnActivationSocketWhoseSystemctlStopFailsKeepsItsFiles(t *testing.T) {
@@ -438,6 +482,111 @@ func (a *activationSocket) newDaemonBeside(t *testing.T, name string) *currentDa
 		t.Fatal(err)
 	}
 	return startCurrentDaemonAt(t, dir, ws, validRules, false)
+}
+
+// startHub starts on the approval socket of a the hub an approval session
+// serving a listens there with (see daemon.WithHub), until the test ends.
+func (a *activationSocket) startHub(t *testing.T) {
+	t.Helper()
+	startHubAt(t, a.dir, a.workspace)
+}
+
+// startHubAt starts on the approval socket of the runtime directory dir
+// the hub of an approval session serving the host workspace ws, which
+// holds hostrun.yaml, until the test ends. The channel receives what
+// ServeApprovals returned, once the hub has ended.
+func startHubAt(t *testing.T, dir, ws string) chan error {
+	t.Helper()
+	rulesFile := filepath.Join(ws, "hostrun.yaml")
+	policy, err := rules.Load(rulesFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapper, err := workspace.NewMapper(ws, "/workspaces/new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := transport.Unix{Path: launch.ApprovalSocket(dir)}.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	standing := daemon.StandingFiles{Path: activation.StandingFile(dir), Lock: activation.StandingLockFile(dir)}
+	hub := daemon.New(mapper, policy, slog.New(slog.DiscardHandler), daemon.WithApprovals(l, rulesFile), daemon.WithHub(standing, 0))
+	ctx, cancel := context.WithCancel(context.Background())
+	served, ended := make(chan error, 1), make(chan struct{})
+	go func() {
+		served <- hub.ServeApprovals(ctx)
+		close(ended)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-ended
+	})
+	return served
+}
+
+// holdApprovals makes the hub on the approval socket of a hold a standing
+// approval for argv, in its standing file, and a session approval for the
+// same argv with another last word, which a session serving the hub is given
+// as a request process of the activation socket grants it (see
+// protocol.Grant); the session serves the hub until the test ends.
+func (a *activationSocket) holdApprovals(t *testing.T, argv ...string) {
+	t.Helper()
+	_, err := activation.UpdateStanding(activation.StandingLockFile(a.dir), activation.StandingFile(a.dir), func(st *activation.Standing) error {
+		st.Last++
+		st.Approvals = append(st.Approvals, activation.StandingApproval{N: st.Last, Argv: argv, Cwd: "/workspaces/new"})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := dialHub(t, a.dir)
+	if _, err := daemonlist.Hello(session); err != nil {
+		t.Fatal(err)
+	}
+	if err := protocol.WriteJSON(session, protocol.FrameServe, protocol.Serve{}); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := protocol.ReadFrame(session); err != nil || f.Type != protocol.FrameServing {
+		t.Fatalf("got frame %v, err %v; want the hub to confirm the session serves it", f.Type, err)
+	}
+	relay := dialHub(t, a.dir)
+	if err := protocol.WriteJSON(relay, protocol.FrameRelay, protocol.Relay{Version: protocol.ApprovalVersion}); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := protocol.ReadFrame(relay); err != nil || f.Type != protocol.FrameHeld {
+		t.Fatalf("got frame %v, err %v; want what the hub holds", f.Type, err)
+	}
+	grant := protocol.Grant{Request: 1, Argv: append(slices.Clone(argv), "session"), Cwd: "/workspaces/new", Kind: protocol.ScopeSession}
+	if err := protocol.WriteJSON(relay, protocol.FrameGrant, grant); err != nil {
+		t.Fatal(err)
+	}
+	// The hub answers a grant with nothing: its list of approvals, asked of
+	// the session serving it, tells when it holds the grant.
+	waitFor(t, "the hub to hold both approvals", func() bool {
+		if err := protocol.WriteFrame(session, protocol.Frame{Type: protocol.FrameStanding}); err != nil {
+			t.Fatal(err)
+		}
+		f, err := protocol.ReadFrame(session)
+		var list protocol.StandingList
+		if err != nil || f.Type != protocol.FrameStandingList || protocol.DecodeJSON(f, &list) != nil {
+			t.Fatalf("got frame %v, err %v; want the list of approvals", f.Type, err)
+		}
+		return len(list.Approvals) == 2
+	})
+}
+
+// dialHub connects to the hub on the approval socket of the runtime
+// directory dir; the connection stays open until the test ends.
+func dialHub(t *testing.T, dir string) net.Conn {
+	t.Helper()
+	conn, err := transport.Unix{Path: launch.ApprovalSocket(dir)}.Dial(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(stepTimeout))
+	return conn
 }
 
 // --all stops the daemons and the activation sockets under the runtime
@@ -604,6 +753,93 @@ func TestStopChooseListsAnActivationSocketBesideADaemon(t *testing.T) {
 	d.stillServes(t)
 }
 
+// --choose lists an activation socket once while the hub of an approval
+// session listens on its approval socket, as it does while a session
+// serves the activation socket.
+func TestStopChooseListsAnActivationSocketWithAHubOnce(t *testing.T) {
+	a := startActivationSocket(t)
+	a.startHub(t)
+	out, err := runStop(t, stop.Config{Root: filepath.Dir(a.dir), Choose: true, UnitDir: a.unitDir, BuildVersion: "v9.9.9"}, "q")
+	if err == nil || err.Error() != "nothing stopped" {
+		t.Errorf("got %v, want nothing stopped; printed %q", err, out)
+	}
+	var entries []string
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "  ") {
+			entries = append(entries, line)
+		}
+	}
+	if len(entries) != 1 || !strings.Contains(entries[0], a.workspace) {
+		t.Errorf("listed %q, want the activation socket of %s once", entries, a.dir)
+	}
+	a.assertKept(t)
+}
+
+// --dir stops the activation socket of the runtime directory while the hub
+// of an approval session listens on its approval socket, not the hub.
+func TestStopDirStopsAnActivationSocketWithAHub(t *testing.T) {
+	a := startActivationSocket(t)
+	a.startHub(t)
+	out, err := runStop(t, stop.Config{Dir: a.dir, UnitDir: a.unitDir})
+	if err != nil {
+		t.Fatalf("stop: %v; printed %q", err, out)
+	}
+	if out != "hostrunner: stopped "+a.dir+"\n" {
+		t.Errorf("printed %q", out)
+	}
+	a.assertRemoved(t)
+}
+
+// A stop of an activation socket says, as a stop of a daemon does, how
+// many standing and session approvals end with the hub of its approval
+// session, which the hub answers before it is stopped: the standing
+// approvals of its standing file, removed with the activation socket, and
+// the session approvals it holds.
+func TestStopOfAnActivationSocketWithAHubSaysTheApprovalsThatEnd(t *testing.T) {
+	a := startActivationSocket(t)
+	a.startHub(t)
+	a.holdApprovals(t, "touch", "a")
+	out, err := runStop(t, stop.Config{Dir: a.dir, UnitDir: a.unitDir})
+	if err != nil {
+		t.Fatalf("stop: %v; printed %q", err, out)
+	}
+	if want := a.dir + ": 1 standing and 1 session approvals end with the daemon\nhostrunner: stopped " + a.dir + "\n"; out != want {
+		t.Errorf("printed %q, want %q", out, want)
+	}
+	a.assertRemoved(t)
+}
+
+// --all stops an activation socket once while the hub of an approval
+// session listens on its approval socket, the hub with it.
+func TestStopAllStopsAnActivationSocketWithAHubOnce(t *testing.T) {
+	a := startActivationSocket(t)
+	a.startHub(t)
+	out, err := runStop(t, stop.Config{Root: filepath.Dir(a.dir), All: true, UnitDir: a.unitDir})
+	if err != nil {
+		t.Fatalf("stop: %v; printed %q", err, out)
+	}
+	if out != "hostrunner: stopped "+a.dir+"\n" {
+		t.Errorf("printed %q", out)
+	}
+	a.assertRemoved(t)
+}
+
+// Without --dir, --all or --choose, the activation socket whose workspace
+// holds the current directory is stopped while the hub of an approval
+// session listens on its approval socket, the hub with it.
+func TestStopPicksTheActivationSocketWithAHubServingTheCurrentDirectory(t *testing.T) {
+	a := startActivationSocket(t)
+	a.startHub(t)
+	out, err := runStop(t, stop.Config{Root: filepath.Dir(a.dir), Cwd: filepath.Join(a.workspace, "sub"), UnitDir: a.unitDir})
+	if err != nil {
+		t.Fatalf("stop: %v; printed %q", err, out)
+	}
+	if out != "hostrunner: stopped "+a.dir+"\n" {
+		t.Errorf("printed %q", out)
+	}
+	a.assertRemoved(t)
+}
+
 // Without --dir, --all or --choose, the activation socket whose workspace
 // holds the current directory is stopped, not a daemon beside it.
 func TestStopPicksTheActivationSocketServingTheCurrentDirectory(t *testing.T) {
@@ -662,6 +898,27 @@ func TestRestartRecreatesTheActivationSocket(t *testing.T) {
 	}
 	if !after.ArmedAt.After(before.ArmedAt) || after.Workspace != a.workspace || after.ContainerWorkspace != before.ContainerWorkspace || after.BuildVersion != "v9.9.10" {
 		t.Errorf("arm record %+v after the restart, want one armed later for %s, %s, build v9.9.10 (was %+v)", after, a.workspace, before.ContainerWorkspace, before)
+	}
+	if !a.listens() {
+		t.Error("the new activation socket does not listen")
+	}
+}
+
+// A restart of an activation socket says the approvals that end with the
+// hub of its approval session as a stop does, before the new activation
+// socket is installed.
+func TestRestartOfAnActivationSocketWithAHubSaysTheApprovalsThatEnd(t *testing.T) {
+	a := startActivationSocket(t)
+	a.startHub(t)
+	a.holdApprovals(t, "touch", "a")
+	r := perRequestRestart(t)
+	allowRestart(t, r, a.workspace, a.dir)
+	out, err := runStop(t, stop.Config{Dir: a.dir, UnitDir: a.unitDir, Restart: r, BuildVersion: "v9.9.10"})
+	if err != nil {
+		t.Fatalf("restart: %v; printed %q", err, out)
+	}
+	if want := a.dir + ": 1 standing and 1 session approvals end with the daemon\nhostrunner: restarted " + a.dir + "\n"; out != want {
+		t.Errorf("printed %q, want %q", out, want)
 	}
 	if !a.listens() {
 		t.Error("the new activation socket does not listen")

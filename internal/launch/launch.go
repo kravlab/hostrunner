@@ -65,6 +65,15 @@ func RuntimeDir(approvalSocket string) string {
 // armTimeout bounds one arm request, including connecting.
 const armTimeout = 5 * time.Second
 
+// ExchangeTimeout bounds one question to a daemon or to the hub of an
+// approval session (its hello, what it runs, the confirmation of a stop),
+// connecting included.
+const ExchangeTimeout = 5 * time.Second
+
+// GoneTimeout bounds how long a daemon or a hub that failed an exchange
+// may take to close its sockets for a stop to count it stopped by itself.
+const GoneTimeout = time.Second
+
 // errNotListening means nothing accepts connections on the socket, so a
 // daemon has to be started.
 var errNotListening = errors.New("no daemon is listening")
@@ -162,8 +171,8 @@ func Up(ctx context.Context, cfg Config) error {
 // allowed rules and settings for the workspace (see allowedDaemon), it
 // arms that daemon so that it keeps serving them and reports the change
 // not allowed, for the daemon to warn hostrun of (see armAllowed).
-// Otherwise it returns notAllowed and starts nothing, a running daemon
-// staying as it is. A store that cannot be read is an
+// Otherwise it returns notAllowed and starts nothing, a running daemon, or
+// the hub of an approval session, staying as it is. A store that cannot be read is an
 // error of its own, as in checkAllowed. Whatever the process of the
 // Config: with process: per-request too, a daemon serving allowed rules
 // keeps serving them and no activation socket is installed.
@@ -184,12 +193,14 @@ func (p *Prepared) keepAllowed(ctx context.Context, notAllowed *NotAllowedError)
 // settings, the daemon settings its allow covers (a daemon older than
 // DaemonInfo.Settings does not say them), serves that workspace (symbolic
 // links followed, see allow.SameWorkspace), and the store allows what it
-// serves for it in cfg.Dir. No daemon answering is not an error; a
+// serves for it in cfg.Dir. No daemon answering is not an error, and the
+// hub of an approval session answering (protocol.DaemonInfo.Hub) is no
+// daemon, whatever it says it serves: it serves no container; a
 // workspace that cannot be compared, or a store that cannot be read, is.
 func (p *Prepared) allowedDaemon(ctx context.Context) (info protocol.DaemonInfo, ok bool, err error) {
 	cfg := p.cfg
 	info, err = daemonlist.Probe(ctx, ApprovalSocket(cfg.Dir))
-	if err != nil || info.RulesDigest == "" || info.Settings == nil {
+	if err != nil || info.Hub || info.RulesDigest == "" || info.Settings == nil {
 		return info, false, nil
 	}
 	same, err := allow.SameWorkspace(info.Workspace, cfg.Workspace)
@@ -219,14 +230,14 @@ func (p *Prepared) allowedDaemon(ctx context.Context) (info protocol.DaemonInfo,
 // after stepping aside, is joined to notAllowed.
 func (p *Prepared) armAllowed(ctx context.Context, info protocol.DaemonInfo, notAllowed *NotAllowedError) error {
 	cfg := p.cfg
-	stepAside, err := arm(ctx, ApprovalSocket(cfg.Dir), protocol.Arm{
+	armed, err := arm(ctx, ApprovalSocket(cfg.Dir), protocol.Arm{
 		ConfigDigest: info.RulesDigest, NoReread: info.NoReread, Settings: info.Settings,
 		NotAllowed: &protocol.ArmNotAllowed{Digest: p.digest, Settings: cfg.Settings.AllowedSettings()},
 	})
 	if err != nil {
 		return errors.Join(notAllowed, err)
 	}
-	if stepAside {
+	if armed.Restart {
 		if err := WaitStopped(ctx, p.socket, cfg.ReadyTimeout); err != nil {
 			return errors.Join(notAllowed, fmt.Errorf("%w after stepping aside", err))
 		}
@@ -363,9 +374,12 @@ func (cfg Config) allowed(sc allow.Scope) (bool, error) {
 // socket still listens) fails the up as any arm that fails, naming the
 // socket to free. Before it arms, it stops and removes the activation
 // socket `up` installed for cfg.Dir, if any (see endActivationSocket).
+// When the hub of an approval session answers the arm instead of a
+// daemon (protocol.Armed.Hub), it stops the hub (see stopHub), then starts
+// the daemon as for none.
 // With process: per-request it starts no daemon: it makes
-// the one serving cfg.Dir step aside (see stepAsideDaemon), then installs
-// the activation socket (see upPerRequest).
+// the one serving cfg.Dir step aside (see stepAsideDaemon), a hub left
+// serving, then installs the activation socket (see upPerRequest).
 func (p *Prepared) UpLocked(ctx context.Context) error {
 	cfg, socket := p.cfg, p.socket
 	if cfg.Process == settings.ProcessPerRequest {
@@ -378,10 +392,14 @@ func (p *Prepared) UpLocked(ctx context.Context) error {
 		return err
 	}
 	a := upArm(p.digest, cfg.Settings)
-	stepAside, err := arm(ctx, ApprovalSocket(cfg.Dir), a)
+	armed, err := arm(ctx, ApprovalSocket(cfg.Dir), a)
 	err = notTakingArms(ctx, socket, err)
 	switch {
-	case err == nil && !stepAside:
+	case err == nil && armed.Hub:
+		if err := p.stopHub(ctx); err != nil {
+			return err
+		}
+	case err == nil && !armed.Restart:
 		return nil
 	case err == nil: // the daemon is stopping for a new one
 		if err := WaitStopped(ctx, socket, cfg.ReadyTimeout); err != nil {
@@ -502,16 +520,18 @@ func lockFile(path, what string, how int) (unlock func(), busy bool, err error) 
 // the daemon settings by key name (as settings.Settings.ArmSettings returns
 // them; a setting left out of them is not compared) and, for a daemon
 // that predates the settings, whether it is not to reread the rules by
-// itself. stepAside reports that the daemon will not follow the arm (it
-// runs other rules or other settings, or its watch has ended) and is
-// stopping. err wraps errNotListening when nothing accepts connections,
-// and is another error when something listens but does not arm.
-func arm(ctx context.Context, socket string, a protocol.Arm) (stepAside bool, err error) {
+// itself. It returns the answer: its Restart reports that the daemon will
+// not follow the arm (it runs other rules or other settings, or its watch
+// has ended) and is stopping; its Hub that what answered is the hub of an
+// approval session (ADR 0014), no daemon. err wraps errNotListening when
+// nothing accepts connections, and is another error when something
+// listens but does not arm.
+func arm(ctx context.Context, socket string, a protocol.Arm) (protocol.Armed, error) {
 	ctx, cancel := context.WithTimeout(ctx, armTimeout)
 	defer cancel()
 	c, err := transport.Unix{Path: socket}.Dial(ctx)
 	if err != nil {
-		return false, fmt.Errorf("%w: %v", errNotListening, err)
+		return protocol.Armed{}, fmt.Errorf("%w: %v", errNotListening, err)
 	}
 	defer c.Close()
 	if deadline, ok := ctx.Deadline(); ok {
@@ -520,25 +540,25 @@ func arm(ctx context.Context, socket string, a protocol.Arm) (stepAside bool, er
 	a.Version = protocol.Version
 	name := hostterm.Display(socket)
 	if err := protocol.WriteJSON(c, protocol.FrameArm, a); err != nil {
-		return false, fmt.Errorf("daemon on %s did not accept the arm request: %w", name, err)
+		return protocol.Armed{}, fmt.Errorf("daemon on %s did not accept the arm request: %w", name, err)
 	}
 	f, err := protocol.ReadFrame(c)
 	if err != nil {
-		return false, fmt.Errorf("daemon on %s did not answer the arm request: %w", name, err)
+		return protocol.Armed{}, fmt.Errorf("daemon on %s did not answer the arm request: %w", name, err)
 	}
 	switch f.Type {
 	case protocol.FrameArmed:
 		var a protocol.Armed
 		if err := protocol.DecodeJSON(f, &a); err != nil {
-			return false, fmt.Errorf("daemon on %s: %w", name, err)
+			return protocol.Armed{}, fmt.Errorf("daemon on %s: %w", name, err)
 		}
-		return a.Restart, nil
+		return a, nil
 	case protocol.FrameError:
 		var e protocol.Error
 		_ = protocol.DecodeJSON(f, &e)
-		return false, fmt.Errorf("daemon on %s refused to arm: %s", name, e.Message)
+		return protocol.Armed{}, fmt.Errorf("daemon on %s refused to arm: %s", name, e.Message)
 	default:
-		return false, fmt.Errorf("daemon on %s answered the arm request with frame type %d", name, f.Type)
+		return protocol.Armed{}, fmt.Errorf("daemon on %s answered the arm request with frame type %d", name, f.Type)
 	}
 }
 
@@ -696,9 +716,9 @@ func spawn(what, exe string, args []string, dir, logPath string) (spawned, error
 // or the arm fails otherwise.
 func armReady(ctx context.Context, cfg Config, a protocol.Arm) func() (bool, error) {
 	return func() (bool, error) {
-		stepAside, err := arm(ctx, ApprovalSocket(cfg.Dir), a)
+		armed, err := arm(ctx, ApprovalSocket(cfg.Dir), a)
 		switch {
-		case err == nil && !stepAside:
+		case err == nil && !armed.Restart:
 			return true, nil
 		case err == nil: // e.g. the rules changed again while it started
 			return false, errors.New("the new daemon stepped aside; retry")

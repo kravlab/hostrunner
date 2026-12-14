@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/kravlab/hostrunner/internal/allow"
 	"github.com/kravlab/hostrunner/internal/hostterm"
 )
 
@@ -29,9 +30,15 @@ type Found struct {
 // first and looks at the unit file only when the record exists: a runtime
 // directory with no arm record is never armed per-request, whatever the unit
 // directory is (even no directory), so the unit directory is not looked at
-// for it. dir is named as `up` names it, by its allow.Canonical path (see
-// EnvFile), which Lookup does not resolve.
+// for it. dir may be named by any path: Lookup looks for it by its
+// allow.Canonical path, the name `up` gives it (see EnvFile); a dir that
+// cannot be resolved has none. An empty unitDir, no unit directory, has
+// none either, its arm record not read.
 func Lookup(dir, unitDir string) (Record, bool, error) {
+	dir, err := allow.Canonical(dir)
+	if unitDir == "" || err != nil {
+		return Record{}, false, nil
+	}
 	r, err := ReadRecord(RecordFile(dir))
 	if errors.Is(err, fs.ErrNotExist) {
 		return Record{}, false, nil
@@ -50,14 +57,20 @@ func Lookup(dir, unitDir string) (Record, bool, error) {
 
 // Find returns the runtime directories under root that `up` armed with
 // process: per-request (see Lookup), each with its arm record, sorted by
-// directory. root is named as `up` names a runtime directory's parent, by
-// its allow.Canonical path. A directory whose arm record cannot be read, or
-// whose unit file cannot be looked at, is not returned: Find returns one
-// error for it, naming it, beside the directories that were found, so that
-// the caller can tell how many it could not read. A root that cannot be
-// read has none, with no errors.
+// directory. root may be named by any path: Find looks under its
+// allow.Canonical path, the name `up` gives a runtime directory's parent,
+// and names what it finds under root. A directory whose arm record cannot
+// be read, or whose unit file cannot be looked at, is not returned: Find
+// returns one error for it, naming it, beside the directories that were
+// found, so that the caller can tell how many it could not read. A root
+// that cannot be resolved or read, or an empty unitDir (see Lookup), has
+// none, with no errors.
 func Find(root, unitDir string) ([]Found, []error) {
-	entries, err := os.ReadDir(root)
+	base, err := allow.Canonical(root)
+	if err != nil {
+		return nil, nil
+	}
+	entries, err := os.ReadDir(base)
 	if err != nil {
 		return nil, nil
 	}
@@ -69,7 +82,7 @@ func Find(root, unitDir string) ([]Found, []error) {
 			continue
 		}
 		dir := filepath.Join(root, name)
-		r, ok, err := Lookup(dir, unitDir)
+		r, ok, err := Lookup(filepath.Join(base, name), unitDir)
 		switch {
 		case err != nil:
 			errs = append(errs, fmt.Errorf("%s: %w", hostterm.Display(dir), err))

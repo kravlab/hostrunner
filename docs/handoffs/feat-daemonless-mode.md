@@ -507,3 +507,189 @@ for any failure the live e2e shows.
   the units and files of the stopped activation socket, as it did: the
   user chose this; the stop reports that the requests finish on their
   own.
+
+# Handoff: #178 (approvals through a listening approval session)
+
+- Branch: `feat/daemonless-mode`
+- Fixed point: `5d7abdf`.
+- Spec: #174 and `docs/adr/0014-per-request-process.md`. Ticket: #178
+  (blockers #175 and #177 done). Left to the sibling ticket #179
+  (README, e2e, ADR accepted).
+- Plan: decisions D1 to D9 and test seams S1 (the client harness in
+  per-request mode with a real session hub), S2 (the standing file in
+  `internal/activation`), S3 (`internal/stop`), S4 (`cmd/hostrunner`
+  with the fake `systemctl`) and S5 (the request process's mount
+  check), agreed in the session; the plan file was a session scratch
+  file and is not in the repository.
+
+## What was built
+
+- Hub (D1): `hostrunner approve`, for a runtime dir with an activation
+  socket, runs a hub: a `daemon.Server` built from the arm record as a
+  request process is, `WithApprovals` + `WithHub(standing, after)`,
+  served by `ServeApprovals` on `<dir>.approval.sock`
+  (`internal/daemon/relay.go`, `cmd/hostrunner/hub.go`
+  `approvalHub`). `internal/approval` gets the factory through
+  `Config.Hub` and keeps one hub per activation socket (`hubs`); it
+  lists and awaits activation sockets beside daemons when `Hub` and
+  `UnitDir` are set (`internal/approval/daemons.go`,
+  `internal/launch/find.go` `launch.Find`).
+- Relay (D2): a request process dials the hub (`hubLink`,
+  `joinSession`), sends its requests over a relay and gets the answers
+  back. New frames: FrameRelay 45, FrameHeld 46, FrameUnanswered 47,
+  FrameEnqueued 48, FrameGrant 49, FrameMoved 50, FrameMountCheckPassed
+  51. With no hub, `--ask` gets the same refusal as before.
+- Standing file (D3, S2): `<canonical dir>.standing.json` (0600,
+  atomic, under `<dir>.standing.lock`) in
+  `internal/activation/standing.go`, read by request processes and the
+  hub (`internal/daemon/standing.go`); `RemoveFiles` deletes it, so a
+  stop clears the standing approvals. Session approvals live in the
+  hub.
+- Take over (D4): the second session asks, the first hub stops
+  listening, tells its relays and the new session it moved
+  (`takeOverHub`, `moveHub`); each request process follows to the next
+  hub with its waiting requests (hub-1 ids kept) and runs going
+  (`hubLink.rejoin`, `approvals.rejoined`).
+- Add a rule (D5): the hub rereads with the added rule and keeps the
+  allowed-rules copy (`keepAddedRule`, `hubAllowRecorder`); a request
+  process answered `ScopeRule` rereads its rules before prepare.
+- Stop (D7, S3): a hub ends at once on FrameStop; `stopActivation`
+  says "N standing and M session approvals end" (`sayHubApprovals`);
+  `restart` refuses a hub; `up` recognises a hub (`Armed.Hub`,
+  `DaemonInfo.Hub`) and stops it before starting a daemon for own or
+  shared; a hub only answers an arm.
+- Unreachability (D8, S5): `readsFrom` adds the approval socket, the
+  standing file and its lock; the request process refuses a container
+  that can reach them
+  (`TestRequestProcessRefusesAContainerThatCanReachItsApprovals`).
+- Notices (D9):
+  - rules not allowed: the hub watches the rules file itself every
+    `poll_interval` (`ServeApprovals` runs `watchRules`;
+    `watchRulesOptions`) and reports a served file not allowed at its
+    start (`reportRulesNotAllowed`, `WithRulesNotAllowed`);
+  - runs: start line, output and summary come over the relay, never
+    the log;
+  - mount checks: request processes forward their attach-time and
+    per-request results (a failure with `MountFailureKey`, or a pass)
+    only to a hub whose FrameHeld says `MountChecks`; the hub tells its
+    session once per path and reason, again after a pass, and keeps
+    `DaemonInfo.MountCheckFailed`; the attach result is forwarded
+    again to the hub a request process moves to.
+- Also built on the way (each on the user's choice): `up` resolves
+  `stop_timeout` (settings, flags, README, ADR 0008, CONTEXT.md); the
+  runTee race (`runTee.Write` takes the feed before the container
+  write); a confirmed stop closes the listeners before FrameStopping
+  and `markStopping` waits for a take over in progress; an `--ask`
+  whose limit runs out before the hub showed it ends as "nobody
+  answered on the host" after a Waiting line, and the ask's limit runs
+  from the request's deadline.
+- Tests: the approval, session, standing, add-rule, take-over, run,
+  repeat, reread-allow and mount-check notice tests of
+  `internal/client` run on `forEachMode` (daemon and per-request);
+  white-box tests in `internal/daemon/relay_internal_test.go` and
+  `approvals_internal_test.go`; S4 in `cmd/hostrunner/hub_test.go`.
+- Docs: ADR 0014 (consequences; `poll_interval` tunes the hub's
+  rereads), `docs/specs/host-approvals.md` (Notices, unanswered
+  requests, standing, delivery), `docs/specs/daemon-stop-restart.md`,
+  README (`poll_interval`, the `--ask` limit, the 126 window).
+
+## Problems found and what was decided
+
+- Rules-not-allowed notices: the hub watches the rules file itself
+  instead of request processes forwarding them (user's choice).
+- A hub that does not say `MountChecks` gets no mount check frames: the
+  request process sends nothing (user's choice).
+- `--ask` flake (`TestAskLimitUnderAMillisecondExpiresAtOnce/
+  per-request`): a limit that ran out before the hub's ack was reported
+  as no session. Fixed at the root: expired while the relay serves, a
+  Waiting line first, the limit counted from the request's deadline. A
+  hub that moved without a next hub taking the request stays "no
+  session" (user's choice).
+- The full suite found a stop race: a stop confirmed before the
+  listeners closed (fixed, see above), and a window in which a take
+  over could reach a stopping hub (closed).
+- A flaky reread test is product behaviour that predates the ticket (an
+  in-place write seen half-written): #214.
+- `up` over an activation socket failed with a stop timeout of 0s: `up`
+  now resolves `stop_timeout` (outside the ticket text; user's choice).
+
+## Deviations and decisions made during implementation
+
+- D9 changed for rules not allowed (hub watcher, above).
+- D8 names `servesFrom`; it does not exist, only `readsFrom` changed.
+- `WithHub` takes `after` (the last request number of the hub taken
+  over); FrameMoved to a session carries `Moved{LastRequest}`, to a
+  request process nothing. No guard against a kept hub-1 id colliding.
+- Activation sockets are listed only when the session has a hub
+  factory and a unit dir.
+- An interrupted stop wait keeps the hub running (user's choice).
+- An unreadable standing file counts as 0 standing in the hub's
+  running answer; the reason is only in the hub log (user: record
+  here; a `RunningList.Error` would carry it).
+- A forwarded attach failure does not end the hub's waiting requests,
+  as a daemon's `MountChecked` does: each request process refuses its
+  own (user's choice).
+- A hub ignores `WithMountCheck` (documented on it and on `WithHub`).
+- The #176 section of this file says "`poll_interval` needs nothing in
+  per-request mode (P6)": no longer true, the hub rereads every
+  `poll_interval`; left as the record of #176.
+- TDD: most tests of behaviour that already existed were shown RED by
+  temporary mutations. Subagents wrote most code; several of them once
+  edited a file outside the edit tools (heredoc, `python3`, `cp`), and
+  the step-9c one joined script edits with test runs in one command;
+  one (the runTee fix) also edited `host-approvals.md` beyond its
+  brief. The results were checked.
+
+## Risks: what the reviewer should check
+
+- Not told to a per-request session: a daemon's warnings, an armed
+  settings change not allowed, a pending mount check and a re-arm
+  (#216); forwarded mount check results are ordered by arrival (#215).
+- A request process forwards its attach result on joining after it
+  sends its waiting requests; the hub handles them independently, so a
+  session may see a request before the failure.
+- A request's ack racing its limit can still report no session (#217).
+- The UI text "standing (until the daemon stops)"
+  (`internal/approval/approval.go`, `internal/protocol/protocol.go`,
+  README) is inaccurate in per-request mode.
+- `docs/specs/daemon-stop-restart.md` "Choosing the daemon", "Exit
+  codes" and "Tests" do not cover activation sockets and hubs.
+- `up --restart` over a hub prints no approvals line.
+- Relayed run output: the "earlier output not received" boundary of a
+  take over is best effort.
+- `--ask` gets 126 for about 2 s after a daemon is replaced (the
+  session polls); documented, predates the branch.
+- Lock order (`approvals.takeovers`, then the mount hold, …, then `mu`;
+  `markStopping` takes takeovers then `mu`): check for deadlocks.
+- The hub listens on the socket spelled by `--dir`, request processes
+  on `servePlace(cfg).RuntimeDir`; a symlinked spelling is untested.
+- Tests kept in daemon mode, as they need what per-request cannot
+  give: `TestARunCancelledForTheDaemonStoppingIsSummarised`,
+  `TestASessionFallingBehindLosesOutputNotItsConnection`, the arm
+  warning tests, `TestMountCheckFailureIsNotSentTwiceOrToAnOlderSession`
+  (its take over moves the hub),
+  `TestMountCheckFailureRefusesWaitingRequests`, the pending, re-arm
+  and earlier-arm tests. The rejoin of the attach result is tested only
+  in `internal/daemon` (user's choice). Several new tests rely on
+  timing (a 400 ms limit with a 300 ms ack, 5 s waits).
+- The fake `systemctl` and the live systemd path: as in #175 and #177.
+
+## Test and linter results
+
+- `gofmt -l .`: clean. `go vet -tags e2e ./...`: ok.
+- `go test -race -count=1 ./...`: 31 packages ok, exit 0, no data race
+  or panic.
+- During the work: the changed packages with `-race` after each step;
+  new and moved tests repeated (`-count` 30 to 600) where they touch
+  timing; flaky runs before fixes are recorded above and in #214.
+- Not run: the e2e tests (`-tags e2e`, they need a user service manager
+  and the devcontainer CLI; vet covers their build), `go mod tidy`
+  (go.mod and go.sum did not change), `goreleaser check` and
+  `bats scripts/` (their inputs did not change), a Markdown linter (the
+  repository has none).
+
+## Suggested skills for the next session
+
+`code-review`, `review-feedback`, `golang-how-to` (with
+`golang-concurrency`, `golang-testing`, `golang-error-handling`),
+`debugging` for any failure.

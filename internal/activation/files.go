@@ -82,11 +82,12 @@ func readFile(path string) ([]byte, error) {
 }
 
 // RemoveFiles removes the files beside the runtime directory dir that `up`
-// wrote: its environment file, arm record and copy of the allowed rules (see
-// EnvFile, RecordFile, RulesCopyFile). A missing file is no error; a
-// symbolic link in place of one is removed, not followed. A file it cannot
-// remove is an error naming its path, and the others are removed all the
-// same.
+// wrote: its environment file, arm record, copy of the allowed rules, and
+// standing approvals with their lock file (see EnvFile, RecordFile,
+// RulesCopyFile, StandingFile, StandingLockFile). A missing file is no
+// error; a symbolic link in place of one is removed, not followed. A file it
+// cannot remove is an error naming its path, and the others are removed all
+// the same.
 func RemoveFiles(dir string) error {
-	return removeFiles(EnvFile(dir), RecordFile(dir), RulesCopyFile(dir))
+	return removeFiles(EnvFile(dir), RecordFile(dir), RulesCopyFile(dir), StandingFile(dir), StandingLockFile(dir))
 }

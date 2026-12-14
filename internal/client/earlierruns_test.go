@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -105,54 +106,125 @@ func answerWith(key string) func(*testing.T, *session) {
 // A session that takes a daemon over picks up the approved run going,
 // whichever answer approved it: it prints the run's start line, numbered
 // on its own counter, naming that answer and marked as started before
-// it, before the requests passed on to it; the run's end follows, its
-// summary saying the output before the take over was not received, its
-// tail the output since. The session taken over ends as it always has.
+// it, before the requests passed on to it, which keep their numbers; the
+// run's end follows, its summary saying the output before the take over
+// was not received, its tail the output since. The session taken over
+// ends as it always has. In perRequestMode the request processes move to
+// the new session's hub one by one, so the run's start line may come
+// after the request passed on, and be numbered after the run that
+// request's answer starts.
 func TestATakeOverPicksUpTheApprovedRunGoing(t *testing.T) {
-	for _, tt := range []struct {
-		name    string
-		answer  func(*testing.T, *session)
-		outcome string
-		want    string
-	}{
-		{"once", answerWith("o"), "approved once", "approved once"},
-		{"session", answerWith("s"), "approved for this session (until it ends)", "approved for a session"},
-		{"standing", answerWith("d"), "approved as standing (until the daemon stops)", "approved as standing"},
-		{"add a rule", func(t *testing.T, s *session) { s.addRule(t) }, "approved under the new rule", "approved under a new rule"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			h := startRulesDaemon(t, slog.New(slog.DiscardHandler), echoAlone, false)
-			first := h.startSession(t)
-			line, going := h.startGoing(t)
-			tt.answer(t, first)
-			first.waitFor(t, tt.outcome+" · run 1\n"+idlePromptText)
-			waitStarted(t, line)
-			first.waitForOutput(t, 1, "│ before\n")
-			waiting := h.ask(t, "touch", "marker")
-			first.waitFor(t, answerPromptText)
+	forEachMode(t, func(t *testing.T, m mode) {
+		for _, tt := range []struct {
+			name    string
+			answer  func(*testing.T, *session)
+			outcome string
+			want    string
+		}{
+			{"once", answerWith("o"), "approved once", "approved once"},
+			{"session", answerWith("s"), "approved for this session (until it ends)", "approved for a session"},
+			{"standing", answerWith("d"), "approved as standing (until the daemon stops)", "approved as standing"},
+			{"add a rule", func(t *testing.T, s *session) { s.addRule(t) }, "approved under the new rule", "approved under a new rule"},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				h := m.startRulesDaemon(t, slog.New(slog.DiscardHandler), echoAlone, false)
+				first := h.startSession(t)
+				line, going := h.startGoing(t)
+				tt.answer(t, first)
+				first.waitFor(t, tt.outcome+" · run 1\n"+idlePromptText)
+				waitStarted(t, line)
+				first.waitForOutput(t, 1, "│ before\n")
+				waiting := h.ask(t, "touch", "marker")
+				first.waitFor(t, answerPromptText)
 
-			second := launchSession(t, approval.Config{Socket: h.approvalSocket, TailLines: settings.DefaultApproveTailLines})
-			second.waitFor(t, takeOverPromptText)
-			second.answer(t, "y")
-			first.waitFor(t, "taken over by another session\n")
-			waitEnded(t, first)
-			if first.err != nil {
-				t.Fatalf("the session taken over ended with %v, want none", first.err)
+				second := launchSession(t, approval.Config{Socket: h.approvalSocket, TailLines: settings.DefaultApproveTailLines, Hub: h.hub})
+				second.waitFor(t, takeOverPromptText)
+				second.answer(t, "y")
+				first.waitFor(t, "taken over by another session\n")
+				waitEnded(t, first)
+				if first.err != nil {
+					t.Fatalf("the session taken over ended with %v, want none", first.err)
+				}
+				startLine := goingLine + " · " + tt.want + " · started before this session\n"
+				if m == daemonMode {
+					second.waitFor(t, "\nrun 1 · "+startLine)
+					second.waitFor(t, "── request 2 ──")
+					second.waitFor(t, answerPromptText)
+					h.letGo(t)
+					awaitGoing(t, going)
+					// The summary waits while request 2 is shown.
+					second.answer(t, "o")
+					second.waitFor(t, "approved once · run 2\n")
+					second.waitForMatch(t, earlierReport(1))
+				} else {
+					from := second.seen
+					second.waitFor(t, "── request 2 ──")
+					second.waitFor(t, answerPromptText)
+					second.answer(t, "o")
+					approved := second.waitForMatch(t, `approved once · run \d\n`)
+					// The run is let go once its request process moved:
+					// its end reaches the session then.
+					n := second.waitForRun(t, from, startLine)
+					if want := fmt.Sprintf("approved once · run %d\n", 3-n); !strings.HasSuffix(approved, want) {
+						t.Fatalf("the session printed %q for request 2's run, want %q beside run %d picked up", approved, want, n)
+					}
+					h.letGo(t)
+					awaitGoing(t, going)
+					second.waitForMatch(t, earlierReport(n))
+				}
+				if got := awaitResult(t, waiting); got.code != 0 {
+					t.Fatalf("got %+v, want it approved by the new session", got)
+				}
+			})
+		}
+	})
+}
+
+// waitForRun waits until the session prints, after the first from bytes
+// of its output, the start line of a run, `run N · ` then rest, and
+// returns N; it reads that output again, whatever the test read since.
+func (s *session) waitForRun(t *testing.T, from int, rest string) int {
+	t.Helper()
+	re := regexp.MustCompile(`\nrun (\d+) · ` + regexp.QuoteMeta(rest))
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		out := s.out.String()
+		if m := re.FindStringSubmatch(out[from:]); m != nil {
+			n, err := strconv.Atoi(m[1])
+			if err != nil {
+				t.Fatal(err)
 			}
-			second.waitFor(t, "\nrun 1 · "+goingLine+" · "+tt.want+" · started before this session\n")
-			second.waitFor(t, "── request 2 ──")
-			second.waitFor(t, answerPromptText)
-			h.letGo(t)
-			awaitGoing(t, going)
-			// The summary waits while request 2 is shown.
-			second.answer(t, "o")
-			second.waitFor(t, "approved once · run 2\n")
-			second.waitForMatch(t, earlierReport(1))
-			if got := awaitResult(t, waiting); got.code != 0 {
-				t.Fatalf("got %+v, want it approved by the new session", got)
-			}
-		})
+			return n
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the session did not print the start line %q; it printed %q", rest, out[from:])
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+// With an activation socket, a session that takes over the hub of another
+// picks up the approved run going all the same: the run's request process
+// announces it to the session's own hub, marked as started before the
+// session and naming the answer that approved it, and its end follows.
+func TestATakeOverOfAHubPicksUpTheApprovedRunGoing(t *testing.T) {
+	h := perRequestMode.startDaemon(t, policy(t, echoAlone))
+	first := h.startSession(t)
+	line, going := h.startGoing(t)
+	first.waitFor(t, answerPromptText)
+	first.answer(t, "o")
+	first.waitFor(t, "approved once · run 1\n"+idlePromptText)
+	waitStarted(t, line)
+	first.waitForOutput(t, 1, "│ before\n")
+
+	second := launchSession(t, approval.Config{Socket: h.approvalSocket, TailLines: settings.DefaultApproveTailLines, Hub: h.hub})
+	second.waitFor(t, takeOverPromptText)
+	second.answer(t, "y")
+	first.waitFor(t, "taken over by another session\n")
+	second.waitFor(t, "\nrun 1 · "+goingLine+" · approved once · started before this session\n")
+	h.letGo(t)
+	awaitGoing(t, going)
+	second.waitForMatch(t, earlierReport(1))
 }
 
 // A session that starts serving a daemon nobody serves, or serves it

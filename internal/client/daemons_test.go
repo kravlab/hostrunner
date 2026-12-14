@@ -2,14 +2,17 @@ package client_test
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/kravlab/hostrunner/internal/activation"
 	"github.com/kravlab/hostrunner/internal/approval"
 	"github.com/kravlab/hostrunner/internal/daemon"
 	"github.com/kravlab/hostrunner/internal/launch"
@@ -26,6 +29,14 @@ const listWait = 5 * time.Second
 func startEchoDaemon(t *testing.T, log *slog.Logger, base string) harness {
 	t.Helper()
 	return daemonMode.startHarnessAt(t, log, base, func(string) (daemon.Policy, []daemon.Option) {
+		return policy(t, echoOnly), nil
+	})
+}
+
+// startEcho is startEchoDaemon in mode m.
+func (m mode) startEcho(t *testing.T, log *slog.Logger, base string) harness {
+	t.Helper()
+	return m.startHarnessAt(t, log, base, func(string) (daemon.Policy, []daemon.Option) {
 		return policy(t, echoOnly), nil
 	})
 }
@@ -83,6 +94,31 @@ func TestSessionListsTheDaemons(t *testing.T) {
 	s.answer(t, "")
 	s.waitFor(t, "serving "+h2.hostRoot)
 	ch := h2.ask(t, "touch", "marker")
+	s.waitFor(t, answerPromptText)
+	s.answer(t, "o")
+	if got := awaitResult(t, ch); got.code != 0 {
+		t.Fatalf("got %+v, want it approved by the listing session", got)
+	}
+}
+
+// The session lists an activation socket nothing listens for yet beside
+// the daemons, as per-request; chosen, the session serves a hub of its own
+// there, which takes the requests of its request processes.
+func TestSessionListsAnActivationSocketBesideTheDaemons(t *testing.T) {
+	base1, root := newBase(t)
+	base2, _ := newBase(t)
+	d := startEchoDaemon(t, slog.New(slog.DiscardHandler), base1)
+	a := perRequestMode.startEcho(t, slog.New(slog.DiscardHandler), base2)
+	s := startSessionWith(t, approval.Config{Root: root, Hub: a.hub, UnitDir: a.unitDir})
+	list := s.waitForListed(t)
+	for _, want := range []string{"  1   " + d.hostRoot, "  2   " + a.hostRoot, "per-request", "choose [1-2, q quit] ? "} {
+		if !strings.Contains(list, want) {
+			t.Errorf("the list %q lacks %q", list, want)
+		}
+	}
+	s.answer(t, "2")
+	s.waitFor(t, "serving "+a.hostRoot)
+	ch := a.ask(t, "touch", "marker")
 	s.waitFor(t, answerPromptText)
 	s.answer(t, "o")
 	if got := awaitResult(t, ch); got.code != 0 {
@@ -164,17 +200,24 @@ func TestSessionWaitsForADaemon(t *testing.T) {
 
 // Choosing a daemon another session serves asks to take it over: declined,
 // the list comes back; accepted, the other session is told and ends, and
-// the requests waiting pass to this one with the rest of their limit.
+// the requests waiting pass to this one with the rest of their limit. In
+// perRequestMode the list shows the first session's hub, which moves to
+// the second.
 func TestSessionTakesOverADaemon(t *testing.T) {
+	forEachMode(t, func(t *testing.T, m mode) { testSessionTakesOverADaemon(t, m) })
+}
+
+// testSessionTakesOverADaemon is TestSessionTakesOverADaemon in mode m.
+func testSessionTakesOverADaemon(t *testing.T, m mode) {
 	var log lockedBuffer
 	base, root := newBase(t)
-	h := startEchoDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), base)
-	first := startSessionOn(t, h.approvalSocket)
+	h := m.startEcho(t, slog.New(slog.NewTextHandler(&log, nil)), base)
+	first := h.startSession(t)
 	ch := h.askFor(t, "10m", "touch", "marker")
 	first.waitFor(t, answerPromptText)
 	// Past a second, the rest of the limit shows under 10:00.
 	time.Sleep(1100 * time.Millisecond)
-	second := startSessionWith(t, approval.Config{Root: root})
+	second := startSessionWith(t, approval.Config{Root: root, Hub: h.hub, UnitDir: h.unitDir})
 	second.waitForListed(t)
 	second.answer(t, "1")
 	second.waitFor(t, "Take over? [y/N] ")
@@ -213,6 +256,200 @@ func TestSessionServesTheNextDaemon(t *testing.T) {
 	s.answer(t, "o")
 	if got := awaitResult(t, ch); got.code != 0 {
 		t.Fatalf("got %+v, want it approved", got)
+	}
+}
+
+// When its daemon ends and `up` leaves an activation socket in the same
+// runtime directory instead, the session waiting serves a hub of its own
+// there, which takes the requests of its request processes.
+func TestSessionServesTheNextActivationSocket(t *testing.T) {
+	base, _ := newBase(t)
+	h := startEchoDaemon(t, slog.New(slog.DiscardHandler), base)
+	var (
+		mu   sync.Mutex
+		next harness // the activation socket, once it comes
+	)
+	hub := func(ctx context.Context, socket string, after uint64) (func(context.Context) error, bool, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if next.hub == nil {
+			return nil, false, nil
+		}
+		return next.hub(ctx, socket, after)
+	}
+	s := startSessionWith(t, approval.Config{Socket: h.approvalSocket, Hub: hub, UnitDir: h.unitDir})
+	h.stop()
+	s.waitFor(t, "the daemon ended: waiting for the next one\n")
+	a := perRequestMode.startEcho(t, slog.New(slog.DiscardHandler), base)
+	mu.Lock()
+	next = a
+	mu.Unlock()
+	s.waitForWithin(t, "serving "+a.hostRoot, listWait)
+	ch := a.ask(t, "touch", "marker")
+	s.waitFor(t, answerPromptText)
+	s.answer(t, "o")
+	if got := awaitResult(t, ch); got.code != 0 {
+		t.Fatalf("got %+v, want it approved by the hub of the session", got)
+	}
+}
+
+// When `hostrunner stop` removes the activation socket and stops the
+// session's hub, and `up` leaves an activation socket in the same runtime
+// directory again, the session serves a new hub of its own there, which
+// takes the requests of its request processes.
+func TestSessionServesANewHubOnceItsHubStopped(t *testing.T) {
+	base, _ := newBase(t)
+	h := perRequestMode.startEcho(t, slog.New(slog.DiscardHandler), base)
+	s := startSessionWith(t, approval.Config{Socket: h.approvalSocket, Hub: h.hub, UnitDir: h.unitDir})
+	if err := activation.RemoveUnits(h.unitDir, base); err != nil {
+		t.Fatal(err)
+	}
+	if err := activation.RemoveFiles(base); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := h.stopper(t, protocol.ApprovalVersion)
+	c.stop(t, false, true)
+	c.expectClosed(t)
+	s.waitFor(t, "the daemon ended: waiting for the next one\n")
+	arm(t, base, h.hostRoot, h.unitDir)
+	s.waitForWithin(t, "serving "+h.hostRoot, listWait)
+	ch := h.ask(t, "touch", "marker")
+	s.waitFor(t, answerPromptText)
+	s.answer(t, "o")
+	if got := awaitResult(t, ch); got.code != 0 {
+		t.Fatalf("got %+v, want it approved by the session's new hub", got)
+	}
+}
+
+// failingFirstHub returns a Hub factory for approval.Config.Hub that wraps
+// the harness's factory h.hub. The first hub it makes successfully (ok and
+// no error) returns errors.Join(serve(ctx), err) from its serve function,
+// so err comes back once the hub stops; every later hub, and every call
+// that makes no hub, is passed through unchanged.
+func failingFirstHub(h harness, err error) func(ctx context.Context, socket string, after uint64) (func(context.Context) error, bool, error) {
+	var once sync.Once
+	return func(ctx context.Context, socket string, after uint64) (func(context.Context) error, bool, error) {
+		serve, ok, hubErr := h.hub(ctx, socket, after)
+		failing := false
+		once.Do(func() { failing = ok && hubErr == nil })
+		if !failing {
+			return serve, ok, hubErr
+		}
+		return func(ctx context.Context) error { return errors.Join(serve(ctx), err) }, true, nil
+	}
+}
+
+// A session whose hub `hostrunner stop` stopped, and which then serves a
+// new hub of its own, ends with the error of the hub stopped.
+func TestSessionEndsWithTheErrorOfAHubThatStopped(t *testing.T) {
+	base, _ := newBase(t)
+	h := perRequestMode.startEcho(t, slog.New(slog.DiscardHandler), base)
+	errHub := errors.New("the hub failed as it stopped")
+	hub := failingFirstHub(h, errHub)
+	s := startSessionWith(t, approval.Config{Socket: h.approvalSocket, Hub: hub, UnitDir: h.unitDir})
+	if err := activation.RemoveUnits(h.unitDir, base); err != nil {
+		t.Fatal(err)
+	}
+	if err := activation.RemoveFiles(base); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := h.stopper(t, protocol.ApprovalVersion)
+	c.stop(t, false, true)
+	c.expectClosed(t)
+	s.waitFor(t, "the daemon ended: waiting for the next one\n")
+	arm(t, base, h.hostRoot, h.unitDir)
+	s.waitForWithin(t, "serving "+h.hostRoot, listWait)
+	s.waitFor(t, "> ")
+	s.answer(t, "quit")
+	waitEnded(t, s)
+	if !errors.Is(s.err, errHub) {
+		t.Fatalf("the session ended with %v, want the error of the hub that stopped", s.err)
+	}
+}
+
+// A session that takes over its own hub, which another session served
+// once it left it for the list, stops that hub before it listens with a
+// new one: when the hub stopped returns an error, the session ends with
+// it, once.
+func TestATakeOverOfItsOwnHubEndsWithTheHubsErrorOnce(t *testing.T) {
+	base, root := newBase(t)
+	h := perRequestMode.startEcho(t, slog.New(slog.DiscardHandler), base)
+	errHub := errors.New("the hub failed as it stopped")
+	hub := failingFirstHub(h, errHub)
+	s := startSessionWith(t, approval.Config{Root: root, Hub: hub, UnitDir: h.unitDir})
+	s.waitForListed(t)
+	s.answer(t, "1")
+	s.waitFor(t, "serving "+h.hostRoot)
+	s.waitFor(t, "> ")
+	s.answer(t, "daemons")
+	s.waitForListed(t)
+	startSessionOn(t, h.approvalSocket) // serves the session's hub
+	s.waitForWithin(t, "served by another session", listWait)
+	s.waitForListed(t)
+	s.answer(t, "1")
+	s.waitFor(t, "Take over? [y/N] ")
+	s.answer(t, "y")
+	select {
+	case <-s.ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the session did not end once the hub it stopped failed")
+	}
+	if !errors.Is(s.err, errHub) || strings.Count(s.err.Error(), errHub.Error()) != 1 {
+		t.Fatalf("the session ended with %v, want the hub's error once", s.err)
+	}
+}
+
+// A session given its socket, whose daemon ended, that finds an activation
+// socket there it gets no hub for, says once that the daemon ended and
+// keeps waiting, rather than saying so again at every look.
+func TestSessionSaysOnceThatTheDaemonEndedBesideAnActivationSocketWithoutAHub(t *testing.T) {
+	base, _ := newBase(t)
+	h := startEchoDaemon(t, slog.New(slog.DiscardHandler), base)
+	noHub := func(context.Context, string, uint64) (func(context.Context) error, bool, error) {
+		return nil, false, nil
+	}
+	s := startSessionWith(t, approval.Config{Socket: h.approvalSocket, Hub: noHub, UnitDir: h.unitDir})
+	h.stop()
+	s.waitFor(t, "the daemon ended: waiting for the next one\n")
+	perRequestMode.startEcho(t, slog.New(slog.DiscardHandler), base)
+	time.Sleep(listWait)
+	if out := s.out.String()[s.seen:]; strings.Contains(out, "the daemon ended") {
+		t.Fatalf("the session said again that the daemon ended: %q", out)
+	}
+}
+
+// A listing session whose own hub serves one activation socket, chosen
+// from the list, serves another activation socket chosen after it, whose
+// request processes it then approves.
+func TestSessionServesASecondActivationSocketWhileItsHubServesTheFirst(t *testing.T) {
+	base1, root := newBase(t)
+	base2, _ := newBase(t)
+	a := perRequestMode.startEcho(t, slog.New(slog.DiscardHandler), base1)
+	b := perRequestMode.startEcho(t, slog.New(slog.DiscardHandler), base2)
+	hub := func(ctx context.Context, socket string, after uint64) (func(context.Context) error, bool, error) {
+		if socket == b.approvalSocket {
+			return b.hub(ctx, socket, after)
+		}
+		return a.hub(ctx, socket, after)
+	}
+	s := startSessionWith(t, approval.Config{Root: root, Hub: hub, UnitDir: a.unitDir, Cwd: a.hostRoot})
+	s.waitForListed(t)
+	s.answer(t, "")
+	s.waitFor(t, "serving "+a.hostRoot)
+	s.waitFor(t, "> ")
+	s.answer(t, "daemons")
+	list := s.waitForListed(t)
+	choice := "1"
+	if strings.Contains(list, "  2   "+b.hostRoot) {
+		choice = "2"
+	}
+	s.answer(t, choice)
+	s.waitFor(t, "serving "+b.hostRoot)
+	ch := b.ask(t, "touch", "marker")
+	s.waitFor(t, answerPromptText)
+	s.answer(t, "o")
+	if got := awaitResult(t, ch); got.code != 0 {
+		t.Fatalf("got %+v, want it approved by the session", got)
 	}
 }
 
@@ -293,13 +530,18 @@ func TestSessionListSkipsDeadSockets(t *testing.T) {
 }
 
 // Take-overs one after the other: the last wins, and each session replaced
-// is told.
+// is told. In perRequestMode the hub moves from session to session.
 func TestSessionTakeOversLastWins(t *testing.T) {
+	forEachMode(t, func(t *testing.T, m mode) { testSessionTakeOversLastWins(t, m) })
+}
+
+// testSessionTakeOversLastWins is TestSessionTakeOversLastWins in mode m.
+func testSessionTakeOversLastWins(t *testing.T, m mode) {
 	base, root := newBase(t)
-	h := startEchoDaemon(t, slog.New(slog.DiscardHandler), base)
-	startSessionOn(t, h.approvalSocket)
+	h := m.startEcho(t, slog.New(slog.DiscardHandler), base)
+	h.startSession(t)
 	takeOver := func() *session {
-		s := startSessionWith(t, approval.Config{Root: root})
+		s := startSessionWith(t, approval.Config{Root: root, Hub: h.hub, UnitDir: h.unitDir})
 		s.waitForListed(t)
 		s.answer(t, "1")
 		s.waitFor(t, "Take over? [y/N] ")

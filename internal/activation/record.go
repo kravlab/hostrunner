@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/kravlab/hostrunner/internal/hostterm"
+	"github.com/kravlab/hostrunner/internal/protocol"
+	"github.com/kravlab/hostrunner/internal/settings"
 )
 
 // RecordVersion is the version of the arm record format WriteRecord
@@ -78,4 +80,24 @@ func ReadRecord(path string) (Record, error) {
 		return Record{}, fmt.Errorf("arm record %s has version %d, want %d", hostterm.Display(path), r.Version, RecordVersion)
 	}
 	return r, nil
+}
+
+// DaemonInfo is what r says of its activation socket, as a daemon says it
+// of itself (see protocol.DaemonInfo): the approval protocol version of
+// this hostrunner, its workspaces, its build version, the process
+// per-request, and the rules file, the rereading and the daemon settings
+// it armed with (by their key names, which carry the container selector a
+// restart keeps).
+func (r Record) DaemonInfo() protocol.DaemonInfo {
+	return protocol.DaemonInfo{
+		Version:            protocol.ApprovalVersion,
+		Workspace:          r.Workspace,
+		ContainerWorkspace: r.ContainerWorkspace,
+		BuildVersion:       r.BuildVersion,
+		Process:            string(settings.ProcessPerRequest),
+		RulesFile:          r.Settings[settings.RulesFileKey],
+		Rereads:            r.Settings[settings.RereadKey] == "true",
+		NoReread:           r.Settings[settings.RereadKey] == "false",
+		Settings:           r.Settings,
+	}
 }

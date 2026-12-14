@@ -306,8 +306,28 @@ func TestParseUpBuildsLaunchConfig(t *testing.T) {
 		WorkspaceSettings:  "/home/u/app/.devcontainer/hostrunner.yaml",
 		Settings:           tuned("/home/u/app/.devcontainer/hostrunner-rules.yaml", 30*time.Minute, 15*time.Second, true),
 	}
+	want.Settings.StopTimeout = settings.DefaultStopTimeout
 	if !reflect.DeepEqual(got.launch, want) || got.restart || got.answer != stop.Ask {
 		t.Fatalf("got %+v, want %+v without --restart", got, want)
+	}
+}
+
+// up passes its stop timeout, the default unless --stop-timeout gives
+// one, in the launch config: what it stops before it starts a daemon
+// (an activation socket, the daemon of --restart) has as long to end.
+func TestParseUpTakesTheStopTimeout(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		flags []string
+		want  time.Duration
+	}{
+		{"default", nil, settings.DefaultStopTimeout},
+		{"--stop-timeout", []string{"--stop-timeout", "3m"}, 3 * time.Minute},
+	} {
+		got, err := resolveUp(tt.flags, noEnv)
+		if err != nil || got.StopTimeout != tt.want {
+			t.Errorf("%s: got %v, %v; want %v", tt.name, got.StopTimeout, err, tt.want)
+		}
 	}
 }
 
@@ -433,7 +453,8 @@ var commands = map[string]func([]string, func(string) string) (settings.Settings
 
 // up and serve take each setting from the highest source that sets it:
 // the flag, the HOSTRUNNER_* variable, the host settings file, then the
-// default.
+// default; up also holds the default stop timeout, which serve does not
+// take.
 func TestUpAndServeResolveEachSettingFromTheHighestSource(t *testing.T) {
 	file := "startup_timeout: 1h\ngrace: 1m\nreread: false\n"
 	defaultRules := filepath.Join("/w", ".devcontainer", "hostrunner-rules.yaml")
@@ -460,8 +481,12 @@ func TestUpAndServeResolveEachSettingFromTheHighestSource(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if !reflect.DeepEqual(got, tt.want) {
-					t.Fatalf("got %+v, want %+v", got, tt.want)
+				want := tt.want
+				if name == "up" {
+					want.StopTimeout = settings.DefaultStopTimeout
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("got %+v, want %+v", got, want)
 				}
 			})
 		}
@@ -746,7 +771,8 @@ func TestUsagesNameTheSettingsFlags(t *testing.T) {
 
 // up and serve take the poll interval, the ask timeout and the request
 // timeout from the settings file, their variables and their flags; up
-// also takes its ready timeout, which serve neither reads nor checks.
+// also takes its ready timeout, which serve neither reads nor checks,
+// and holds the default stop timeout.
 func TestUpAndServeResolveTheTimings(t *testing.T) {
 	file := "poll_interval: 3s\nask_timeout: 3m\nrequest_timeout: 3s\nready_timeout: 3s\n"
 	vars := map[string]string{"HOSTRUNNER_POLL_INTERVAL": "4s", "HOSTRUNNER_ASK_TIMEOUT": "4m", "HOSTRUNNER_REQUEST_TIMEOUT": "4s", "HOSTRUNNER_READY_TIMEOUT": "4s"}
@@ -772,6 +798,8 @@ func TestUpAndServeResolveTheTimings(t *testing.T) {
 			want := tt.want
 			if name == "serve" {
 				want.ReadyTimeout = 10 * time.Second
+			} else {
+				want.StopTimeout = settings.DefaultStopTimeout
 			}
 			if got, err := resolve(tt.flags, envOf(env)); err != nil || !reflect.DeepEqual(got, want) {
 				t.Errorf("%s, %s: got %+v, %v; want %+v", name, tt.name, got, err, want)
@@ -785,7 +813,7 @@ func TestUpAndServeResolveTheTimings(t *testing.T) {
 	if got, err := resolveServe(flags, envOf(env)); err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("serve, flags over the variables: got %+v, %v; want %+v", got, err, want)
 	}
-	want.ReadyTimeout = 5 * time.Second
+	want.ReadyTimeout, want.StopTimeout = 5*time.Second, settings.DefaultStopTimeout
 	if got, err := resolveUp(append(flags, "--ready-timeout", "5s"), envOf(env)); err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("up, flags over the variables: got %+v, %v; want %+v", got, err, want)
 	}
@@ -2120,6 +2148,28 @@ func TestParseUpRestart(t *testing.T) {
 		if _, err := parseUp(append(base, flags...), "/bin/hostrunner", noEnv, io.Discard); err == nil {
 			t.Errorf("%q: expected a usage error", flags)
 		}
+	}
+}
+
+// `up --restart` gives the daemon it replaces up's stop timeout to close
+// its sockets: one that never does fails the restart once that timeout,
+// not the default, is over.
+func TestUpRestartWaitsUpsStopTimeout(t *testing.T) {
+	isolate(t)
+	emptyStdin(t)
+	ws, _ := devcontainerWith(t, allowRules, "hostrunner-rules.yaml")
+	refuseUp(t, ws)
+	if _, _, err := runAllowCmd(t, "allow", ws); err != nil {
+		t.Fatal(err)
+	}
+	rd := runtimeDir(t, "a")
+	if err := os.MkdirAll(rd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fakedaemon.ServeStuck(t, rd)
+	err := run([]string{"up", "--restart", "--stop-timeout", "200ms", "--dir", rd, "--workspace", ws, "--container-workspace", "/w"}, io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "the daemon did not stop within 200ms") {
+		t.Fatalf("got %v, want the error of up's stop timeout, 200ms", err)
 	}
 }
 

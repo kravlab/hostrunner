@@ -216,7 +216,7 @@ func TestARepeatsMountChecksGetItsRulesRequirements(t *testing.T) {
 	var check requirementsSeen
 	s, _ := mountCheckServer(t, check.check)
 	req := echoRequest("echo", "hi")
-	if _, ok := s.approvals.grant(req, false, pathPasses{}, nil); !ok {
+	if _, ok, _ := s.approvals.grant(req, false, pathPasses{}, nil); !ok {
 		t.Fatal("the standing approval was not granted")
 	}
 
