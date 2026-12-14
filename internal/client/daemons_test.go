@@ -269,13 +269,13 @@ func TestSessionServesTheNextActivationSocket(t *testing.T) {
 		mu   sync.Mutex
 		next harness // the activation socket, once it comes
 	)
-	hub := func(ctx context.Context, socket string, after uint64) (func(context.Context) error, bool, error) {
+	hub := func(ctx context.Context, socket string, after uint64, inherited net.Listener) (func(context.Context) error, bool, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if next.hub == nil {
 			return nil, false, nil
 		}
-		return next.hub(ctx, socket, after)
+		return next.hub(ctx, socket, after, inherited)
 	}
 	s := startSessionWith(t, approval.Config{Socket: h.approvalSocket, Hub: hub, UnitDir: h.unitDir})
 	h.stop()
@@ -326,10 +326,10 @@ func TestSessionServesANewHubOnceItsHubStopped(t *testing.T) {
 // no error) returns errors.Join(serve(ctx), err) from its serve function,
 // so err comes back once the hub stops; every later hub, and every call
 // that makes no hub, is passed through unchanged.
-func failingFirstHub(h harness, err error) func(ctx context.Context, socket string, after uint64) (func(context.Context) error, bool, error) {
+func failingFirstHub(h harness, err error) func(ctx context.Context, socket string, after uint64, inherited net.Listener) (func(context.Context) error, bool, error) {
 	var once sync.Once
-	return func(ctx context.Context, socket string, after uint64) (func(context.Context) error, bool, error) {
-		serve, ok, hubErr := h.hub(ctx, socket, after)
+	return func(ctx context.Context, socket string, after uint64, inherited net.Listener) (func(context.Context) error, bool, error) {
+		serve, ok, hubErr := h.hub(ctx, socket, after, inherited)
 		failing := false
 		once.Do(func() { failing = ok && hubErr == nil })
 		if !failing {
@@ -405,7 +405,7 @@ func TestATakeOverOfItsOwnHubEndsWithTheHubsErrorOnce(t *testing.T) {
 func TestSessionSaysOnceThatTheDaemonEndedBesideAnActivationSocketWithoutAHub(t *testing.T) {
 	base, _ := newBase(t)
 	h := startEchoDaemon(t, slog.New(slog.DiscardHandler), base)
-	noHub := func(context.Context, string, uint64) (func(context.Context) error, bool, error) {
+	noHub := func(context.Context, string, uint64, net.Listener) (func(context.Context) error, bool, error) {
 		return nil, false, nil
 	}
 	s := startSessionWith(t, approval.Config{Socket: h.approvalSocket, Hub: noHub, UnitDir: h.unitDir})
@@ -426,11 +426,11 @@ func TestSessionServesASecondActivationSocketWhileItsHubServesTheFirst(t *testin
 	base2, _ := newBase(t)
 	a := perRequestMode.startEcho(t, slog.New(slog.DiscardHandler), base1)
 	b := perRequestMode.startEcho(t, slog.New(slog.DiscardHandler), base2)
-	hub := func(ctx context.Context, socket string, after uint64) (func(context.Context) error, bool, error) {
+	hub := func(ctx context.Context, socket string, after uint64, inherited net.Listener) (func(context.Context) error, bool, error) {
 		if socket == b.approvalSocket {
-			return b.hub(ctx, socket, after)
+			return b.hub(ctx, socket, after, inherited)
 		}
-		return a.hub(ctx, socket, after)
+		return a.hub(ctx, socket, after, inherited)
 	}
 	s := startSessionWith(t, approval.Config{Root: root, Hub: hub, UnitDir: a.unitDir, Cwd: a.hostRoot})
 	s.waitForListed(t)

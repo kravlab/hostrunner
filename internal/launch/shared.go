@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -123,21 +124,34 @@ func requestStop(ctx context.Context, socket string) error {
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = c.SetDeadline(deadline)
 	}
-	if _, err := daemonlist.Hello(c); err != nil {
+	if err := stopExchange(c); err != nil {
 		return err
 	}
-	if err := protocol.WriteJSON(c, protocol.FrameStop, protocol.Stop{}); err != nil {
+	_, err = io.Copy(io.Discard, c)
+	return err
+}
+
+// stopExchange is the stop exchange `hostrunner stop` has with a daemon or
+// a hub on conn: the hello, then FrameStop, which kills what it runs, and
+// its FrameStopping, which confirms the stop; any other answer is the error
+// it carries (see daemonlist.ErrorOf). It sets no deadline: each caller
+// bounds the exchange on conn as it bounds its stop (see requestStop,
+// confirmStop), and decides what to wait for once the stop is confirmed.
+func stopExchange(conn net.Conn) error {
+	if _, err := daemonlist.Hello(conn); err != nil {
 		return err
 	}
-	f, err := protocol.ReadFrame(c)
+	if err := protocol.WriteJSON(conn, protocol.FrameStop, protocol.Stop{}); err != nil {
+		return err
+	}
+	f, err := protocol.ReadFrame(conn)
 	if err != nil {
 		return err
 	}
 	if f.Type != protocol.FrameStopping {
 		return daemonlist.ErrorOf(f)
 	}
-	_, err = io.Copy(io.Discard, c)
-	return err
+	return nil
 }
 
 // endingRetry is how long addLocked waits before it adds again after the

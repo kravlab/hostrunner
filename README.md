@@ -877,8 +877,8 @@ it arrives, with the container directory, the argv (`cmd` line) and why
 the rules refused it, rings the terminal bell, and takes the answer, a
 letter and Enter: `r` refuses it (then an optional note for the agent,
 at most 4096 bytes), `o` approves this request only, `s` grants a
-session approval (until it ends), `d` a standing approval (until the
-daemon stops), `a` adds a rule (all below), `c` shows every argument
+session approval (until it ends), `d` a standing approval (until hostrunner
+stops for this devcontainer), `a` adds a rule (all below), `c` shows every argument
 whole (see below), `h` prints what each answer offered does, then asks
 again. Input typed before the prompt is discarded. Each argument is
 quoted so that bash reads it back unchanged, and none can steer the
@@ -919,13 +919,16 @@ expired`) and the next is shown; a queued one drops out silently.
 Leaving the session (Ctrl+C, end of input) refuses the requests still
 waiting and says how many.
 
-A standing approval (`d`, "standing (until the daemon stops)") lets the
-same argv, byte for byte, from the same container directory through from
-then on, with or without `--ask`, printing nothing of hostrun's own; it
-runs as the approved request did. A guarded request gets one after one
-`yes`, when it is granted. Standing approvals live in the daemon's
-memory: they work without a session, survive a container restart or
-rebuild that keeps the daemon, and end with it. A session approval (`s`,
+A standing approval (`d`, "standing (until hostrunner stops for this
+devcontainer)") lets the same argv, byte for byte, from the same
+container directory through from then on, with or without `--ask`,
+printing nothing of hostrun's own; it runs as the approved request did.
+A guarded request gets one after one `yes`, when it is granted. Standing
+approvals work without a session. With `process: shared` or `own` they
+live in the daemon's memory: they survive a container restart or rebuild
+that keeps the daemon, and end with it. With `process: per-request` they
+live in a standing file beside the runtime directory: `hostrunner stop`
+removes it, and `up` removes one a stop left behind. A session approval (`s`,
 "session (until the approval session ends)") is the same, but ends when
 the session that granted it stops serving the daemon: it quits, goes to
 `daemons`, is interrupted, its input ends or its connection fails, it is

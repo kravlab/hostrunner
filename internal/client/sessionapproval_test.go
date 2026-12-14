@@ -192,7 +192,9 @@ func TestSessionApprovalEndsWhenTheSessionLeaves(t *testing.T) {
 
 // `daemons` leaves the daemon: the session approvals end, and serving it
 // again starts with none.
-// Daemon mode only: a --dir session and its list of daemons are a later step.
+// Daemon mode only: the list of daemons and activation sockets, and serving
+// the next one, are covered by TestSessionListsAnActivationSocketBesideTheDaemons
+// and TestSessionServesTheNextActivationSocket in daemons_test.go.
 func TestSessionApprovalEndsWithDaemons(t *testing.T) {
 	var log lockedBuffer
 	base, root := newBase(t)

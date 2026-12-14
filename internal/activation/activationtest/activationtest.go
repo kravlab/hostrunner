@@ -1,7 +1,8 @@
 // Package activationtest is for tests only: a fake `systemctl --user`
 // that stands in for the user service manager `hostrunner up` drives with
 // process: per-request, and the activator it starts for an activation socket.
-// It starts and stops activation sockets, lists and stops the instances
+// It starts and stops activation sockets, tells whether one is active, lists
+// and stops the instances
 // (request processes) they started, and keeps, in a state directory the
 // fake and its activators share, which activator serves which socket and
 // which instances are live. As systemd does for Accept=yes, a stop of a
@@ -295,9 +296,10 @@ func (s *Systemctl) killActivators() {
 // runSystemctl is the fake systemctl run with args: it records them, then
 // does what `systemctl --user daemon-reload`, `systemctl --user start
 // <name>.socket`, `systemctl --user stop <name>.socket`, `systemctl --user
-// stop <name>@<n>.service...` and `systemctl --user list-units --plain
-// --no-legend --full <pattern>...` (the three flags in any order) would,
-// as the environment of the fake says, and returns the exit code.
+// stop <name>@<n>.service...`, `systemctl --user is-active <name>.socket`
+// and `systemctl --user list-units --plain --no-legend --full <pattern>...`
+// (the three flags in any order) would, as the environment of the fake
+// says, and returns the exit code.
 // Anything else is a usage error, exit 2.
 func runSystemctl(args []string) int {
 	if err := appendLine(os.Getenv(logEnv), args); err != nil {
@@ -339,9 +341,30 @@ func runSystemctl(args []string) int {
 			return 1
 		}
 		return 0
+	case len(args) == 3 && args[0] == "--user" && args[1] == "is-active" && strings.HasSuffix(args[2], ".socket"):
+		return isActive(args[2])
 	}
 	fmt.Fprintf(os.Stderr, "fake systemctl: unsupported arguments %q\n", args)
 	return 2
+}
+
+// isActive says whether the .socket unit named unit is active, as
+// `systemctl --user is-active` does, and returns the exit code: it prints
+// active and returns 0 while an activator listens for the unit; otherwise,
+// also for a unit never started, or stopped while an instance it started
+// still runs, it prints inactive and returns 3.
+func isActive(unit string) int {
+	_, err := os.Lstat(listeningFile(os.Getenv(stateEnv), unit))
+	if errors.Is(err, os.ErrNotExist) {
+		fmt.Println("inactive")
+		return 3
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fake systemctl:", err)
+		return 1
+	}
+	fmt.Println("active")
+	return 0
 }
 
 // allServices reports whether every one of units names a .service unit.

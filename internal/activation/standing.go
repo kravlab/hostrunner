@@ -12,6 +12,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/kravlab/hostrunner/internal/hostterm"
+	"github.com/kravlab/hostrunner/internal/protocol"
 )
 
 // StandingVersion is the version of the standing approvals file.
@@ -33,21 +34,11 @@ type Standing struct {
 	// Last is the last approval number given, standing or session, so that
 	// numbers never repeat.
 	Last uint64 `json:"last"`
-	// Approvals are the standing approvals, oldest first.
-	Approvals []StandingApproval `json:"approvals"`
-}
-
-// StandingApproval is one standing approval of a command.
-type StandingApproval struct {
-	// N is the approval number.
-	N    uint64   `json:"n"`
-	Argv []string `json:"argv"`
-	// Cwd is the container directory the command runs in.
-	Cwd     string `json:"cwd"`
-	Guarded bool   `json:"guarded"`
-	// Passes maps an argv index to the path-check failure message the human
-	// saw and approved.
-	Passes map[int]string `json:"passes,omitempty"`
+	// Approvals are the standing approvals, oldest first, each with the
+	// path-check failures the human saw and approved, as a hub tells a
+	// request process of them (protocol.Held), so that the file and the
+	// wire hold one shape; none is a session approval.
+	Approvals []protocol.HeldApproval `json:"approvals"`
 }
 
 // ReadStanding returns the standing approvals at path. A file that is not
@@ -71,34 +62,31 @@ func ReadStanding(path string) (Standing, error) {
 }
 
 // UpdateStanding reads the standing approvals at path, calls update on
-// them, and writes the result atomically, owner-only (see writeFile),
-// returning what it wrote. An error of update is returned and nothing is
-// written. It holds an exclusive lock on the file at lockPath, created
-// owner-only, from the read to the write, so that updates of different
-// processes lose none of each other.
-func UpdateStanding(lockPath, path string, update func(*Standing) error) (Standing, error) {
+// them, and writes the result atomically, owner-only (see writeFile); what
+// it wrote is what ReadStanding returns next. An error of update is
+// returned and nothing is written. It holds an exclusive lock on the file
+// at lockPath, created owner-only, from the read to the write, so that
+// updates of different processes lose none of each other.
+func UpdateStanding(lockPath, path string, update func(*Standing) error) error {
 	lock, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
 	if err != nil {
-		return Standing{}, fmt.Errorf("lock %s: %w", hostterm.Display(lockPath), err)
+		return fmt.Errorf("lock %s: %w", hostterm.Display(lockPath), err)
 	}
 	defer lock.Close()
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
-		return Standing{}, fmt.Errorf("lock %s: %w", hostterm.Display(lockPath), err)
+		return fmt.Errorf("lock %s: %w", hostterm.Display(lockPath), err)
 	}
 	s, err := ReadStanding(path)
 	if err != nil {
-		return Standing{}, err
+		return err
 	}
 	if err := update(&s); err != nil {
-		return Standing{}, err
+		return err
 	}
 	s.Version = StandingVersion
 	data, err := json.Marshal(s)
 	if err != nil {
-		return Standing{}, fmt.Errorf("the standing approvals %s: %w", hostterm.Display(path), err)
+		return fmt.Errorf("the standing approvals %s: %w", hostterm.Display(path), err)
 	}
-	if err := writeFile(path, data); err != nil {
-		return Standing{}, err
-	}
-	return s, nil
+	return writeFile(path, data)
 }

@@ -164,16 +164,6 @@ type ending struct {
 	changes []string
 }
 
-// exchangeTimeout bounds one question to a daemon (its hello, what it
-// runs, the confirmation of a stop), connecting included: that of up
-// stopping a hub too (see launch.StopHub).
-const exchangeTimeout = launch.ExchangeTimeout
-
-// goneTimeout bounds how long a daemon that failed an exchange may take
-// to close its sockets for the stop to count it stopped by itself, as for
-// up (see launch.StopHub).
-const goneTimeout = launch.GoneTimeout
-
 // lockPoll is how often a stop waiting for the runtime directory's lock
 // tries it again.
 const lockPoll = 100 * time.Millisecond
@@ -365,7 +355,7 @@ func (t *term) stopDaemon(ctx context.Context, cfg Config, socket string) error 
 		return fmt.Errorf("%w on %s: %v", errGone, hostterm.Display(socket), err)
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(exchangeTimeout))
+	_ = conn.SetDeadline(time.Now().Add(launch.ExchangeTimeout))
 	info, err := daemonlist.Hello(conn)
 	if err != nil {
 		return t.stoppedAnyway(ctx, cfg, dir, err)
@@ -402,11 +392,11 @@ func (t *term) stopDaemon(ctx context.Context, cfg Config, socket string) error 
 			return err
 		}
 	}
-	_ = conn.SetWriteDeadline(time.Now().Add(exchangeTimeout))
+	_ = conn.SetWriteDeadline(time.Now().Add(launch.ExchangeTimeout))
 	if err := protocol.WriteJSON(conn, protocol.FrameStop, protocol.Stop{Drain: drain}); err != nil {
 		return t.stoppedAnyway(ctx, cfg, dir, err)
 	}
-	f, err := c.next(exchangeTimeout)
+	f, err := c.next(launch.ExchangeTimeout)
 	if err != nil {
 		return t.stoppedAnyway(ctx, cfg, dir, err)
 	}
@@ -629,9 +619,9 @@ func (t *term) lock(ctx context.Context, dir string) (func(), error) {
 	}
 }
 
-// dial connects to socket, for exchangeTimeout at most.
+// dial connects to socket, for launch.ExchangeTimeout at most.
 func dial(ctx context.Context, socket string) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(ctx, exchangeTimeout)
+	ctx, cancel := context.WithTimeout(ctx, launch.ExchangeTimeout)
 	defer cancel()
 	return transport.Unix{Path: socket}.Dial(ctx)
 }
@@ -789,10 +779,10 @@ func (t *term) waitDrained(ctx context.Context, cfg Config, c *daemonConn, name 
 
 // stoppedAnyway answers err, the daemon of dir failing before it
 // confirmed a stop: the daemon stopped by itself if its approval socket
-// stops accepting within goneTimeout; a restart starts no new one then,
-// `up --restart` does.
+// stops accepting within launch.GoneTimeout; a restart starts no new one
+// then, `up --restart` does.
 func (t *term) stoppedAnyway(ctx context.Context, cfg Config, dir string, err error) error {
-	if launch.WaitStopped(ctx, launch.ApprovalSocket(dir), goneTimeout) != nil {
+	if launch.WaitStopped(ctx, launch.ApprovalSocket(dir), launch.GoneTimeout) != nil {
 		return fmt.Errorf("%s: %w", hostterm.Display(dir), err)
 	}
 	e := ending{kind: justStop}

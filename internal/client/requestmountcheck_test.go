@@ -172,7 +172,7 @@ func TestRequestMountCheckFailureAfterTheAnswerGrantsNothing(t *testing.T) {
 	ch := h.ask(t, "touch", "marker")
 	s.waitFor(t, answerPromptText)
 	s.answer(t, standingAnswer.key)
-	if got, want := awaitResult(t, ch), (result{code: protocol.ExitRejected, stderr: waitingNoRule + "hostrun: approved on the host: standing (until the daemon stops)\n" + mountCheckWritableText}); got != want {
+	if got, want := awaitResult(t, ch), (result{code: protocol.ExitRejected, stderr: waitingNoRule + "hostrun: approved on the host: standing (until hostrunner stops for this devcontainer)\n" + mountCheckWritableText}); got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 	if calls := check.count(); calls != 2 {

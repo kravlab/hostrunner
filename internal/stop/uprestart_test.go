@@ -357,7 +357,7 @@ func TestUpRestartWithContentNotAllowedLeavesTheActivationSocket(t *testing.T) {
 	if out != "" {
 		t.Errorf("printed %q, want nothing: nothing was stopped", out)
 	}
-	if calls := a.systemctl.Calls(); len(calls) != 2 {
+	if calls := a.systemctl.Calls(); len(calls) != 3 {
 		t.Errorf("systemctl calls %q, want only those of the up", calls)
 	}
 	if after, err := os.ReadFile(activation.RecordFile(a.dir)); err != nil || string(after) != string(record) {
@@ -386,7 +386,7 @@ func TestUpRestartReplacesADaemonBesideAnActivationSocket(t *testing.T) {
 	if args := newDaemonArgs(t, d.dir); args == nil {
 		t.Fatal("no new daemon started")
 	}
-	if calls := a.systemctl.Calls(); len(calls) != 2 {
+	if calls := a.systemctl.Calls(); len(calls) != 3 {
 		t.Errorf("systemctl calls %q, want only those of the up of the activation socket", calls)
 	}
 	a.assertKept(t)

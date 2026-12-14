@@ -191,7 +191,8 @@ func TestAskSessionHelpDescribesTheAnswersOffered(t *testing.T) {
 				"  s  session: run this command from this directory now and\n" +
 				"     whenever asked again, until this session ends\n" +
 				"  d  standing: run this command from this directory now and\n" +
-				"     whenever asked again, until the daemon stops\n" +
+				"     whenever asked again, until hostrunner stops for this\n" +
+				"     devcontainer\n" +
 				"  a  add a rule to the rules file that allows it, then run it\n" +
 				"  c  show every argument of the command whole\n" +
 				"  h  this help\n",
@@ -204,8 +205,8 @@ func TestAskSessionHelpDescribesTheAnswersOffered(t *testing.T) {
 				"     whenever asked again, until this session ends; after a\n" +
 				"     warning, asks you to type yes\n" +
 				"  d  standing: run this command from this directory now and\n" +
-				"     whenever asked again, until the daemon stops; after a\n" +
-				"     warning, asks you to type yes\n" +
+				"     whenever asked again, until hostrunner stops for this\n" +
+				"     devcontainer; after a warning, asks you to type yes\n" +
 				"  c  show every argument of the command whole\n" +
 				"  h  this help\n",
 		},

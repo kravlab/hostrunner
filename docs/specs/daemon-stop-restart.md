@@ -62,6 +62,21 @@ unless `runtime_root` says), each answering a hello with its
 - `XDG_RUNTIME_DIR` unset and no runtime root from a setting: an error
   naming `--runtime-root`, `HOSTRUNNER_RUNTIME_ROOT`, `runtime_root` and
   `--dir`, as `approve` does.
+- With `process: per-request` the target is the activation socket of a
+  runtime directory, not a daemon: a request process is no target, and the
+  hub of an approval session answering on the approval socket is stopped
+  with its activation socket, not chosen on its own. `--dir <runtime-dir>`
+  chooses the activation socket `up` installed for the directory, looked up
+  before the approval socket is asked and never dialled, which would start
+  a request process; with none installed, a daemon, as above. Under the
+  runtime root, `--all` and `--choose` list the daemons and the activation
+  sockets together, one entry for each runtime directory: its activation
+  socket, if it has one, rather than the daemon or hub answering on its
+  approval socket. Without a flag, the one activation socket or daemon whose
+  workspace holds the current directory; none or several is an error, as
+  above, naming "daemons or activation sockets". An activation socket whose
+  record cannot be read is printed (`hostrunner: <error>`) and left out;
+  with `--all` it counts as not stopped.
 
 ## Running commands
 
@@ -194,6 +209,23 @@ does not say what it serves (workspace, container workspace, rules file):
   container is not running`). A stop waiting for another `up` or stop on
   the runtime directory says so once: `waiting for another hostrunner up
   or stop on <runtime-dir>`.
+- An activation socket (`process: per-request`) gives the same codes and
+  lines: `hostrunner: stopped <runtime-dir>` or `restarted <runtime-dir>`,
+  which names a change of `process` as it names any other
+  (`restarted <runtime-dir>; process per-request → own`). With requests
+  running, a terminal is asked `<runtime-dir> runs N requests` (`k` kills
+  them, `w` waits for them to finish, `q` leaves it running: exit 1); the
+  wait prints `<runtime-dir>: waiting for the running requests to finish`
+  and Ctrl+C asks `k`/`w` again. Without a terminal and without `--kill` or
+  `--wait` it is an error (`<runtime-dir> runs requests: give --kill or
+  --wait to stop it`) and the activation socket is left running. A wait
+  that ends early (Ctrl+C without a terminal) is exit 1 (`… stopped,
+  interrupted: its requests finish on their own`), with the activation
+  socket removed and the hub kept. A restart whose arm record names no
+  workspace, or whose rules are not allowed, is an error saying the
+  activation socket keeps running. If a concurrent `up` replaced the
+  activation socket while the stop waited for the lock, the daemon now
+  there is stopped instead.
 
 ## Edge cases
 
@@ -248,5 +280,40 @@ does not say what it serves (workspace, container workspace, rules file):
 - `up --restart` (`internal/stop`): with no daemon starts one; with an
   idle daemon replaces it; with a busy daemon and no flag fails and leaves
   it; with `--kill` replaces it.
+- Activation socket and hub (`internal/stop/activation_test.go`):
+  `TestStopOfAnIdleActivationSocketRemovesIt`,
+  `TestStopDirStopsAnActivationSocketWithAHub`,
+  `TestStopAllStopsADaemonAndAnActivationSocket`,
+  `TestStopAllStopsAnActivationSocketWithAHubOnce`,
+  `TestStopAllReportsAnActivationSocketWithAnUnreadableRecordAndStopsTheOthers`,
+  `TestStopChooseListsAnActivationSocketBesideADaemon`,
+  `TestStopChooseListsAnActivationSocketWithAHubOnce`,
+  `TestStopPicksTheActivationSocketServingTheCurrentDirectory`,
+  `TestStopPicksTheActivationSocketWithAHubServingTheCurrentDirectory` and
+  `TestStopOfAnActivationSocketReplacedByADaemonWhileItWaitsForTheLockStopsTheDaemon`
+  cover choosing; `TestStopWithWaitOfABusyActivationSocketWaitsForItsRequests`,
+  `TestStopWithKillOfABusyActivationSocketEndsItsRequests`,
+  `TestStopOfABusyActivationSocketNeedsKillOrWaitWithoutATerminal`,
+  `TestStopOfABusyActivationSocketAnsweredQLeavesItRunning`,
+  `TestStopOfABusyActivationSocketAnsweredWAsksAgainOnCtrlC` and
+  `TestStopWithWaitEndedByCtrlCWithoutATerminalStillRemovesTheActivationSocket`
+  the requests and the exit codes;
+  `TestStopOfAnActivationSocketWithAHubSaysTheApprovalsThatEnd`,
+  `TestStopWithWaitEndedByCtrlCOfAnActivationSocketWithAHubSaysTheApprovalsAndKeepsTheHub`
+  and `TestRestartOfAnActivationSocketWithAHubSaysTheApprovalsThatEnd` the
+  approvals line and the hub kept. Restart of an activation socket:
+  `TestRestartRecreatesTheActivationSocket`,
+  `TestRestartOfAnActivationSocketSaysAndStartsAProcessChange`,
+  `TestRestartOfAnActivationSocketWithRulesNotAllowedLeavesItRunning` and
+  `TestRestartOfAnActivationSocketWhoseArmRecordNamesNoWorkspaceLeavesItRunning`;
+  of a hub with no activation socket
+  (`internal/stop/restart_test.go`):
+  `TestRestartOfAHubWithoutARecordIsRefusedAndLeavesItRunning` and
+  `TestRestartAllRestartsTheDaemonAndRefusesTheHubBesideIt`.
+- Stopping the hub (`internal/launch/perrequest_test.go`):
+  `TestStopHubWaitsTheStopTimeout` (the wait is `stop_timeout`, not the
+  ready timeout),
+  `TestUpWithProcessSharedOverAnActivationSocketStopsTheHubAndStartsTheDaemon`
+  and `TestKillRequestProcessesStopsTheRunningRequestProcesses`.
 - e2e: restart picks up a hand-edited rules file in a running container,
   and an edited workspace settings file naming another rules file.

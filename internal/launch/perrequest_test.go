@@ -124,7 +124,7 @@ func TestUpWithProcessPerRequestStartsTheActivationSocketAndNoDaemon(t *testing.
 		names[1] != names[0][:len("hostrunner-")+16]+"@.service" {
 		t.Fatalf("unit files %q, want hostrunner-<hash>.socket and hostrunner-<hash>@.service", names)
 	}
-	want := [][]string{{"--user", "daemon-reload"}, {"--user", "start", names[0]}}
+	want := [][]string{{"--user", "daemon-reload"}, {"--user", "is-active", names[0]}, {"--user", "start", names[0]}}
 	if got := systemctl.Calls(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("systemctl calls %q, want %q", got, want)
 	}
@@ -277,7 +277,7 @@ func TestUpWithProcessPerRequestNamesTheUnitsByTheTargetOfALinkedRuntimeDir(t *t
 	if want := []string{wantSocket, wantService}; !slices.Equal(names, want) {
 		t.Errorf("unit files %q, want %q", names, want)
 	}
-	if got, want := systemctl.Calls(), [][]string{{"--user", "daemon-reload"}, {"--user", "start", wantSocket}}; !reflect.DeepEqual(got, want) {
+	if got, want := systemctl.Calls(), [][]string{{"--user", "daemon-reload"}, {"--user", "is-active", wantSocket}, {"--user", "start", wantSocket}}; !reflect.DeepEqual(got, want) {
 		t.Errorf("systemctl calls %q, want %q", got, want)
 	}
 	socketUnit, err := os.ReadFile(filepath.Join(unitDir, wantSocket))
@@ -386,10 +386,10 @@ func TestUpWithProcessPerRequestReportsEachFailingStepAndStartsNoDaemon(t *testi
 		}, 1, []string{"reload the user service manager", "systemctl --user daemon-reload", "Failed to connect to bus: No medium found"}},
 		{"the start fails", func(t *testing.T, s *activationtest.Systemctl, _ string, _ Config) {
 			s.FailStart("Job failed. See journalctl --user -xe for details.")
-		}, 2, []string{"start the activation socket", "systemctl --user start hostrunner-", "Job failed. See journalctl --user -xe for details."}},
+		}, 3, []string{"start the activation socket", "systemctl --user start hostrunner-", "Job failed. See journalctl --user -xe for details."}},
 		{"the socket never appears", func(t *testing.T, s *activationtest.Systemctl, _ string, _ Config) {
 			s.NeverListen()
-		}, 2, []string{"the activation socket " + "SOCKET" + " did not appear within the ready timeout 500ms"}},
+		}, 3, []string{"the activation socket " + "SOCKET" + " did not appear within the ready timeout 500ms"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			cfg, systemctl, unitDir := perRequestConfig(t)
@@ -855,6 +855,77 @@ func TestUpWithProcessPerRequestKeepsTheRulesItArmedWith(t *testing.T) {
 	if string(copied) != content {
 		t.Errorf("the copy of the allowed rules %q, want %q", copied, content)
 	}
+}
+
+// grantStanding gives the runtime directory base one standing approval, as
+// the hub of an approval session or a request process does, which leaves the
+// standing approvals file and its lock file beside it.
+func grantStanding(t *testing.T, base string) {
+	t.Helper()
+	err := activation.UpdateStanding(activation.StandingLockFile(base), activation.StandingFile(base), func(s *activation.Standing) error {
+		s.Last++
+		s.Approvals = append(s.Approvals, protocol.HeldApproval{Standing: protocol.Standing{N: s.Last, Argv: []string{"touch", "a"}, Cwd: "/workspaces/new"}})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// assertStandingFiles fails unless the standing approvals file and its lock
+// file of the runtime directory base are both there (present) or both gone.
+func assertStandingFiles(t *testing.T, base string, present bool) {
+	t.Helper()
+	for _, path := range []string{activation.StandingFile(base), activation.StandingLockFile(base)} {
+		if _, err := os.Lstat(path); present != (err == nil) {
+			t.Errorf("%s: %v; want it present: %t", path, err, present)
+		}
+	}
+}
+
+// An activation socket stopped outside hostrunner (a `systemctl --user stop`
+// of its unit, no stop of hostrunner, which removes the files) leaves its
+// standing approvals behind. They end with the activation socket (ADR 0014),
+// so the next up, which starts it again, does not bring them back.
+func TestUpWithProcessPerRequestClearsTheStandingApprovalsOfAnActivationSocketStoppedOutsideHostrunner(t *testing.T) {
+	cfg, _, _ := perRequestConfig(t)
+	if err := Up(context.Background(), cfg); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	base, err := allow.Canonical(cfg.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grantStanding(t, base)
+	if out, err := exec.Command("systemctl", "--user", "stop", activation.SocketUnit(base)).CombinedOutput(); err != nil {
+		t.Fatalf("stop the activation socket outside hostrunner: %v: %s", err, out)
+	}
+
+	if err := Up(context.Background(), cfg); err != nil {
+		t.Fatalf("Up again: %v", err)
+	}
+
+	assertStandingFiles(t, base, false)
+}
+
+// A second up over an activation socket that still runs does not end it, so
+// its standing approvals are kept.
+func TestUpWithProcessPerRequestKeepsTheStandingApprovalsOfARunningActivationSocket(t *testing.T) {
+	cfg, _, _ := perRequestConfig(t)
+	if err := Up(context.Background(), cfg); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	base, err := allow.Canonical(cfg.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grantStanding(t, base)
+
+	if err := Up(context.Background(), cfg); err != nil {
+		t.Fatalf("Up again: %v", err)
+	}
+
+	assertStandingFiles(t, base, true)
 }
 
 // KillRequestProcesses stops the request processes a busy activation socket

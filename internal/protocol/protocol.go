@@ -70,11 +70,15 @@
 // FrameGrant, and, when the hub says it takes them (Held.MountChecks),
 // tells it the results of its mount checks with FrameMountCheckFailed and
 // FrameMountCheckPassed, which the hub tells its session of as a daemon
-// does of its own. A session that takes over the hub's session is told
-// FrameMoved, and so is each request process: the session then listens
-// on the approval socket with its own hub, where the request processes
-// open a relay again, with their waiting requests, which keep their
-// numbers there (Moved, ApprovalRequest.HubID), and the result of their
+// does of its own. The hub tells each request process relayed with
+// FrameHeldRevoked that its session revoked an approval it held as the
+// relay opened (HeldRevoked), so that it no longer lets anything through
+// there either. A session that takes over the hub's session is told
+// FrameMoved, and so is each request process: the session, handed the
+// approval socket itself, still listening, right after the frame
+// (Moved.Listener), then serves it with its own hub, where the request
+// processes open a relay again, with their waiting requests, which keep
+// their numbers there (Moved, ApprovalRequest.HubID), and the result of their
 // attach-time mount check again, as on every relay they open.
 //
 // The control socket of a shared process speaks its own frames, with its
@@ -90,6 +94,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -182,7 +187,10 @@ const (
 	// it says so in FrameHeld (Held.MountChecks).
 	FrameMountCheckPassed // request process → hub, JSON MountCheckPassed: a stage of a mount check of the request process passed
 
-	lastFrameType = FrameMountCheckPassed
+	// Frames of a relay added after FrameMountCheckPassed.
+	FrameHeldRevoked // hub → request process, JSON HeldRevoked: the hub's session revoked an approval the relay was answered with (Held), which lets nothing through any more
+
+	lastFrameType = FrameHeldRevoked
 )
 
 // Exit codes for failures of hostrun itself rather than of the command,
@@ -358,7 +366,7 @@ type Scope string
 const (
 	ScopeOnce     Scope = "once"     // this request only
 	ScopeSession  Scope = "session"  // a session approval: until the session that granted it stops serving
-	ScopeStanding Scope = "standing" // a standing approval: until the daemon stops
+	ScopeStanding Scope = "standing" // a standing approval: until hostrunner stops for this devcontainer
 	ScopeRule     Scope = "rule"     // a rule added to the rules file
 )
 
@@ -367,7 +375,7 @@ const (
 var scopeReach = map[Scope]string{
 	ScopeOnce:     "this request only",
 	ScopeSession:  "session (until the approval session ends)",
-	ScopeStanding: "standing (until the daemon stops)",
+	ScopeStanding: "standing (until hostrunner stops for this devcontainer)",
 	ScopeRule:     "rule added",
 }
 
@@ -406,9 +414,10 @@ const ApprovalVersion = 1
 // the session that serves it, which is told so (FrameTakenOver) and whose
 // waiting requests pass to the new one with the rest of their limit. A
 // hub (see Relay) answers a take over with FrameMoved (Moved) instead of
-// FrameServing: it stops listening on the approval socket, which the new
-// session is to listen on with a hub of its own, and tells its request
-// processes to move there with their waiting requests.
+// FrameServing: it stops accepting on the approval socket and hands the
+// socket, still listening, to the new session (Moved.Listener), which is
+// to serve it with a hub of its own, and tells its request processes to
+// move there with their waiting requests.
 // Notices says the session reads FrameRulesReread: an older session takes
 // a frame it does not know for an error, so a daemon sends it none. Runs
 // says, for the same reason, that it reads the frames of approved runs
@@ -820,15 +829,24 @@ const (
 // refuses it at once, and then sends back FrameAnswer once the human
 // answered, or FrameUnanswered once the request ended unanswered at the
 // hub. Version is ApprovalVersion; the hub refuses another with
-// FrameError.
+// FrameError. Deadline is when the request process stops waiting for
+// FrameHeld: a hub that no session has served yet holds its answer until
+// its first session serves it, but answers by then (see Held); a zero
+// Deadline is answered at once.
 type Relay struct {
-	Version int `json:"version"`
+	Version  int       `json:"version"`
+	Deadline time.Time `json:"deadline,omitzero"`
 }
 
 // Held answers Relay with the standing and session approvals the hub
 // holds, which let commands through in the request process as a daemon's
-// do, and whether a session serves the hub (Served): only then does a
-// refusal hint at --ask. MountChecks says that the hub takes the results
+// do until the hub tells it one is revoked (FrameHeldRevoked), the
+// session approvals until the hub moves (FrameMoved), and whether a session serves the hub (Served): only then does a refusal
+// hint at --ask. A hub that no session has served yet, as it
+// starts or takes the approval socket over, holds Held until its first
+// session serves it, then answers Served; should none serve it before
+// the request process stops waiting (Relay.Deadline), it answers in
+// time, not Served. Once a session has served it, a hub answers at once. MountChecks says that the hub takes the results
 // of the request process's mount checks (FrameMountCheckFailed, with its
 // relay fields, and FrameMountCheckPassed): a hub that predates it refuses
 // those frames and ends the relay, so a request process sends it none.
@@ -843,6 +861,18 @@ type Held struct {
 type HeldApproval struct {
 	Standing
 	Passes []PathPass `json:"passes,omitempty"`
+}
+
+// HeldRevoked tells a request process (FrameHeldRevoked) that the hub's
+// session revoked approval N, by the number the hub gave it in Held
+// (Standing.N): the request process holds it no more, so that no request
+// it decides from then on is let through by it, as none is in the hub. A
+// command it let through before keeps running. The hub tells every relay
+// it took, whether or not its Held carried N: a relay taken as N was
+// revoked may have been answered with it. A hub sends it on no relay
+// after FrameMoved.
+type HeldRevoked struct {
+	N uint64 `json:"n"`
 }
 
 // PathPass is a path failure an approval passes as given: the argument at
@@ -864,9 +894,16 @@ type Enqueued struct {
 // the last request number the hub gave, LastRequest: the session's own
 // hub numbers its new requests after it, and keeps the numbers of the
 // requests the request processes send it again (ApprovalRequest.HubID),
-// so a request keeps its number across the move.
+// so a request keeps its number across the move. Listener says that the
+// hub hands its approval socket over, still listening, so that the
+// session's hub serves it rather than listening anew: right after the
+// frame the hub sends one byte carrying the socket's descriptor
+// (SCM_RIGHTS), which the session reads with transport.ReceiveListener
+// before anything else on the connection. Without it the hub has closed
+// and removed the socket, and the session listens there anew.
 type Moved struct {
 	LastRequest uint64 `json:"last_request"`
+	Listener    bool   `json:"listener,omitempty"`
 }
 
 // Grant asks the hub to grant a standing or session approval, as Kind

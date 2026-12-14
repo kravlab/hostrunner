@@ -155,6 +155,7 @@ func TestStandingApprovalLetsTheSameCommandThroughInLaterRequestProcessesUntilAS
 	ranAgain("once the session quit")
 
 	p.stop()
+	p.checkRemoved()
 	p.up()
 
 	if code, _, stderr := p.run("touch", "marker"); code != 126 || !strings.Contains(stderr, `no rule allows "touch marker"`) {

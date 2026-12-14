@@ -184,6 +184,7 @@ func (a *activationSocket) assertRemoved(t *testing.T) {
 		filepath.Join(a.unitDir, activation.SocketUnit(a.dir)),
 		filepath.Join(a.unitDir, activation.ServiceUnit(a.dir)),
 		activation.EnvFile(a.dir), activation.RecordFile(a.dir), activation.RulesCopyFile(a.dir),
+		activation.StandingFile(a.dir), activation.StandingLockFile(a.dir),
 	} {
 		if _, err := os.Lstat(path); !os.IsNotExist(err) {
 			t.Errorf("%s is left (%v)", path, err)
@@ -242,6 +243,7 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 
 func TestStopOfAnIdleActivationSocketRemovesIt(t *testing.T) {
 	a := startActivationSocket(t)
+	a.writeStanding(t, "touch", "a")
 	out, err := runStop(t, stop.Config{Dir: a.dir, UnitDir: a.unitDir})
 	if err != nil {
 		t.Fatalf("stop: %v; printed %q", err, out)
@@ -457,6 +459,50 @@ func TestStopWithWaitEndedByCtrlCOfAnActivationSocketWithAHubSaysTheApprovalsAnd
 	}
 }
 
+// The hub kept by an interrupted wait, or a request process still running,
+// may write a standing approval after the stop removed the files beside the
+// runtime directory, which brings the standing file and its lock back. The
+// next up, which starts the activation socket again, does not honour it:
+// standing approvals end with the activation socket.
+func TestUpAfterAStopWithWaitEndedByCtrlCRemovesAStandingApprovalWrittenAfterTheStop(t *testing.T) {
+	a := startActivationSocket(t)
+	a.startHub(t)
+	a.holdApprovals(t, "touch", "a")
+	a.startRequest(t)
+	interrupts := make(chan os.Signal, 1)
+	go func() {
+		for deadline := time.Now().Add(stepTimeout); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if _, err := os.Lstat(launch.Socket(a.dir)); os.IsNotExist(err) {
+				interrupts <- os.Interrupt
+				return
+			}
+		}
+	}()
+	out, err := runStop(t, stop.Config{Dir: a.dir, UnitDir: a.unitDir, Commands: stop.Commands{Answer: stop.Wait, Interrupts: interrupts}})
+	if err == nil || !strings.Contains(err.Error(), "finish on their own") {
+		t.Fatalf("got %v, want an error saying the requests finish on their own; printed %q", err, out)
+	}
+	// What the hub does when a human approves for good after the stop.
+	err = activation.UpdateStanding(activation.StandingLockFile(a.dir), activation.StandingFile(a.dir), func(st *activation.Standing) error {
+		st.Last++
+		st.Approvals = append(st.Approvals, protocol.HeldApproval{Standing: protocol.Standing{N: st.Last, Argv: []string{"touch", "b"}, Cwd: "/workspaces/new"}})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := launch.Up(context.Background(), a.upConfig(t, settings.ProcessPerRequest)); err != nil {
+		t.Fatalf("up: %v", err)
+	}
+
+	for _, path := range []string{activation.StandingFile(a.dir), activation.StandingLockFile(a.dir)} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Errorf("%s after the up: %v; want it removed", path, err)
+		}
+	}
+}
+
 // A failing systemctl stop fails the stop, naming the step, and leaves
 // the units and the files beside the runtime directory.
 func TestStopOfAnActivationSocketWhoseSystemctlStopFailsKeepsItsFiles(t *testing.T) {
@@ -525,6 +571,20 @@ func startHubAt(t *testing.T, dir, ws string) chan error {
 	return served
 }
 
+// writeStanding records a standing approval for argv in the standing file of
+// a, which creates the file and its lock file.
+func (a *activationSocket) writeStanding(t *testing.T, argv ...string) {
+	t.Helper()
+	err := activation.UpdateStanding(activation.StandingLockFile(a.dir), activation.StandingFile(a.dir), func(st *activation.Standing) error {
+		st.Last++
+		st.Approvals = append(st.Approvals, protocol.HeldApproval{Standing: protocol.Standing{N: st.Last, Argv: argv, Cwd: "/workspaces/new"}})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 // holdApprovals makes the hub on the approval socket of a hold a standing
 // approval for argv, in its standing file, and a session approval for the
 // same argv with another last word, which a session serving the hub is given
@@ -532,14 +592,7 @@ func startHubAt(t *testing.T, dir, ws string) chan error {
 // protocol.Grant); the session serves the hub until the test ends.
 func (a *activationSocket) holdApprovals(t *testing.T, argv ...string) {
 	t.Helper()
-	_, err := activation.UpdateStanding(activation.StandingLockFile(a.dir), activation.StandingFile(a.dir), func(st *activation.Standing) error {
-		st.Last++
-		st.Approvals = append(st.Approvals, activation.StandingApproval{N: st.Last, Argv: argv, Cwd: "/workspaces/new"})
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	a.writeStanding(t, argv...)
 	session := dialHub(t, a.dir)
 	if _, err := daemonlist.Hello(session); err != nil {
 		t.Fatal(err)
@@ -941,7 +994,7 @@ func TestRestartOfAnActivationSocketWithRulesNotAllowedLeavesItRunning(t *testin
 		t.Errorf("arm record %q (%v) after the restart, want it untouched: %q", after, err, record)
 	}
 	a.assertKept(t)
-	if calls := a.systemctl.Calls(); len(calls) != 2 {
+	if calls := a.systemctl.Calls(); len(calls) != 3 {
 		t.Errorf("systemctl calls %q, want only those of the up", calls)
 	}
 }
@@ -964,7 +1017,7 @@ func TestRestartOfAnActivationSocketWhoseArmRecordNamesNoWorkspaceLeavesItRunnin
 		t.Fatalf("got %v, want an error naming %s and saying its arm record names no workspace; printed %q", err, a.dir, out)
 	}
 	a.assertKept(t)
-	if calls := a.systemctl.Calls(); len(calls) != 2 {
+	if calls := a.systemctl.Calls(); len(calls) != 3 {
 		t.Errorf("systemctl calls %q, want only those of the up", calls)
 	}
 }

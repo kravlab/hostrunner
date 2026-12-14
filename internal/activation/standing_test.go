@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/kravlab/hostrunner/internal/activation"
+	"github.com/kravlab/hostrunner/internal/protocol"
 )
 
 // A standing approvals file that is not there reads as no approvals.
@@ -34,7 +35,7 @@ func TestUpdateStandingWritesNothingWhenTheUpdateFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	failure := errors.New("refused")
-	_, err := activation.UpdateStanding(lock, path, func(s *activation.Standing) error {
+	err := activation.UpdateStanding(lock, path, func(s *activation.Standing) error {
 		s.Last = 9
 		return failure
 	})
@@ -45,7 +46,7 @@ func TestUpdateStandingWritesNothingWhenTheUpdateFails(t *testing.T) {
 		t.Errorf("the standing file: %q, %v; want it unchanged", data, err)
 	}
 	other := filepath.Join(t.TempDir(), "rt.standing.json")
-	if _, err := activation.UpdateStanding(lock, other, func(*activation.Standing) error { return failure }); err == nil {
+	if err := activation.UpdateStanding(lock, other, func(*activation.Standing) error { return failure }); err == nil {
 		t.Error("UpdateStanding of a missing file with a failing update succeeded")
 	}
 	if _, err := os.Lstat(other); !errors.Is(err, os.ErrNotExist) {
@@ -106,9 +107,9 @@ func TestUpdateStandingLosesNoConcurrentUpdate(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := activation.UpdateStanding(lock, path, func(s *activation.Standing) error {
+			err := activation.UpdateStanding(lock, path, func(s *activation.Standing) error {
 				s.Last++
-				s.Approvals = append(s.Approvals, activation.StandingApproval{N: s.Last, Argv: []string{"date"}, Cwd: "/work"})
+				s.Approvals = append(s.Approvals, protocol.HeldApproval{Standing: protocol.Standing{N: s.Last, Argv: []string{"date"}, Cwd: "/work"}})
 				return nil
 			})
 			errs <- err
@@ -148,21 +149,21 @@ func TestUpdateStandingWritesApprovalsThatReadStandingReturns(t *testing.T) {
 	want := activation.Standing{
 		Version: 1,
 		Last:    7,
-		Approvals: []activation.StandingApproval{
-			{N: 3, Argv: []string{"git", "push"}, Cwd: "/work/app", Guarded: true, Passes: map[int]string{1: "outside the workspace"}},
-			{N: 7, Argv: []string{"date"}, Cwd: "/work"},
+		Approvals: []protocol.HeldApproval{
+			{
+				Standing: protocol.Standing{N: 3, Argv: []string{"git", "push"}, Cwd: "/work/app", Guarded: true},
+				Passes:   []protocol.PathPass{{Index: 1, Message: "outside the workspace"}},
+			},
+			{Standing: protocol.Standing{N: 7, Argv: []string{"date"}, Cwd: "/work"}},
 		},
 	}
-	written, err := activation.UpdateStanding(lock, path, func(s *activation.Standing) error {
+	err := activation.UpdateStanding(lock, path, func(s *activation.Standing) error {
 		s.Last = want.Last
 		s.Approvals = append(s.Approvals, want.Approvals...)
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(written, want) {
-		t.Errorf("UpdateStanding = %+v, want %+v", written, want)
 	}
 	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("the standing file: %v, %v; want mode 0600", info, err)

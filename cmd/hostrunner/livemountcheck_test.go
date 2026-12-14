@@ -619,7 +619,7 @@ func TestServeWatchChecksTheRepeatsOfAStandingApproval(t *testing.T) {
 	if got := awaitServed(t, ch); got.code != 0 {
 		t.Fatalf("got %d, %q; want the approved command to run", got.code, got.stderr)
 	}
-	s.waitFor(t, "approved as standing (until the daemon stops) · run ")
+	s.waitFor(t, "approved as standing (until hostrunner stops for this devcontainer) · run ")
 	s.waitFor(t, " ──\n")
 	requireMarker(t, cfg, "marker", true)
 	if err := os.Remove(filepath.Join(cfg.workspace, "marker")); err != nil {

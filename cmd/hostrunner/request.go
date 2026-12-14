@@ -343,13 +343,7 @@ func serveRequest(
 	srvOpts = append(srvOpts, daemon.WithSessionSocket(approvalSocket, standing))
 	// A request answered by a rule added, which the hub reread, runs under
 	// the rules the request process selects then.
-	reselect := func() (daemon.Policy, string, error) {
-		p, err := selectPolicy(cfg, record)
-		if err != nil {
-			return nil, "", err
-		}
-		return p, p.Digest(), nil
-	}
+	reselect := withDigest(func() (*rules.Policy, error) { return selectPolicy(cfg, record) })
 	srvOpts = append(srvOpts, daemon.WithReread(policy.Digest(), reselect))
 	if served.over != "" {
 		reportRulesNotAllowed(cfg, log, served.over)

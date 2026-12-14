@@ -46,7 +46,7 @@ type harness struct {
 	srv            *daemon.Server // the daemon, for what serve tells it besides its sockets (e.g. MountChecked); nil in perRequestMode
 	// hub makes a session's hub on the approval socket (approval.Config.Hub)
 	// in perRequestMode; nil in daemonMode, where the daemon listens there.
-	hub func(ctx context.Context, socket string, after uint64) (func(context.Context) error, bool, error)
+	hub func(ctx context.Context, socket string, after uint64, inherited net.Listener) (func(context.Context) error, bool, error)
 	// unitDir is where a session looks for activation sockets
 	// (approval.Config.UnitDir), shared by the runtime directories beside
 	// runtimeDir (see unitDirOf); in perRequestMode the .socket unit of
@@ -247,7 +247,7 @@ func (m mode) startHarnessGiving(t *testing.T, log *slog.Logger, base, given str
 	p, opts := setup(rulesFile)
 	var (
 		srv    *daemon.Server
-		hub    func(ctx context.Context, socket string, after uint64) (func(context.Context) error, bool, error)
+		hub    func(ctx context.Context, socket string, after uint64, inherited net.Listener) (func(context.Context) error, bool, error)
 		attach *attachResult
 	)
 	if m == daemonMode {
@@ -266,8 +266,8 @@ func (m mode) startHarnessGiving(t *testing.T, log *slog.Logger, base, given str
 			served.err = serveRequests(ctx, l, mapper, p, log, requestOpts, attach.give)
 			close(served.done)
 		}()
-		hub = func(_ context.Context, socket string, after uint64) (func(context.Context) error, bool, error) {
-			hl, err := transport.Unix{Path: socket}.Listen()
+		hub = func(_ context.Context, socket string, after uint64, inherited net.Listener) (func(context.Context) error, bool, error) {
+			hl, err := transport.Unix{Path: socket}.ListenOn(inherited)
 			if err != nil {
 				return nil, false, err
 			}
@@ -334,13 +334,16 @@ func serveRequests(ctx context.Context, l net.Listener, mapper *workspace.Mapper
 // listenApprovals makes h's approval socket listen without a session
 // serving it: a daemon's listens already; in perRequestMode it starts a
 // hub there with h.hub, as a session that finds nothing listening does
-// (see approval.Config.Hub), which listens until the test ends.
+// (see approval.Config.Hub), which listens until the test ends. A session
+// serves that hub once and leaves it, as a session whose hub listens
+// while it serves another daemon: a hub no session served yet holds its
+// answer to a relay until one does.
 func (h harness) listenApprovals(t *testing.T) {
 	t.Helper()
 	if h.hub == nil {
 		return
 	}
-	serve, _, err := h.hub(t.Context(), h.approvalSocket, 0)
+	serve, _, err := h.hub(t.Context(), h.approvalSocket, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -353,6 +356,38 @@ func (h harness) listenApprovals(t *testing.T) {
 			t.Errorf("the hub: %v", err)
 		}
 	})
+	helloThenServe(t, h, func() {}, protocol.Serve{}).Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for helloInfo(t, h.approvalSocket).Served {
+		if time.Now().After(deadline) {
+			t.Fatal("the hub is still served after its session left")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// helloInfo says Hello on the approval socket at socket and returns the
+// DaemonInfo it is answered with.
+func helloInfo(t *testing.T, socket string) protocol.DaemonInfo {
+	t.Helper()
+	conn, err := transport.Unix{Path: socket}.Dial(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := protocol.WriteJSON(conn, protocol.FrameHello, protocol.Hello{Version: protocol.ApprovalVersion}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := protocol.ReadFrame(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info protocol.DaemonInfo
+	if err := protocol.DecodeJSON(f, &info); err != nil {
+		t.Fatal(err)
+	}
+	return info
 }
 
 // serveResult is what the harness's Serve, or serveRequests in

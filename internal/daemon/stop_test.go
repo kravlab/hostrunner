@@ -22,10 +22,10 @@ func serveHubWithStandingFile(t *testing.T, log *slog.Logger, argvs ...[]string)
 	al, socket := approvalListener(t)
 	dir := t.TempDir()
 	files = daemon.StandingFiles{Path: filepath.Join(dir, "standing"), Lock: filepath.Join(dir, "standing.lock")}
-	_, err := activation.UpdateStanding(files.Lock, files.Path, func(st *activation.Standing) error {
+	err := activation.UpdateStanding(files.Lock, files.Path, func(st *activation.Standing) error {
 		for _, argv := range argvs {
 			st.Last++
-			st.Approvals = append(st.Approvals, activation.StandingApproval{N: st.Last, Argv: argv, Cwd: containerRoot})
+			st.Approvals = append(st.Approvals, protocol.HeldApproval{Standing: protocol.Standing{N: st.Last, Argv: argv, Cwd: containerRoot}})
 		}
 		return nil
 	})

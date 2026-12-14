@@ -1,4 +1,4 @@
-//go:build unix
+//go:build linux
 
 // Package procgrouptest provides helpers for tests of code that runs
 // commands with package procgroup: a command that leaves a child behind,
@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // Margin is the slack over procgroup.WaitDelay that a test allows a command
@@ -50,36 +52,30 @@ func WaitPID(t *testing.T, path string) int {
 	return 0
 }
 
-// Gone reports whether the process pid ends within five seconds. A zombie
-// has ended: kill with signal 0 still succeeds on one, and where nothing
+// Gone reports whether the whole process pid, every thread of it, exits
+// within five seconds, reaped or not. It waits on a pidfd, which turns
+// readable only then: a zombie thread-group leader is no such sign, as the
+// main thread of a multithreaded process can exit alone while the others
+// still run, and an unreaped zombie does count as ended, as where nothing
 // reaps orphans (a container whose PID 1 does not) a killed process stays
-// one.
+// one. Gone is false when the pidfd cannot be opened or polled.
 func Gone(pid int) bool {
-	deadline := time.Now().Add(wait)
-	for time.Now().Before(deadline) {
-		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) || isZombie(pid) {
-			return true
-		}
-		time.Sleep(10 * time.Millisecond)
+	fd, err := unix.PidfdOpen(pid, 0)
+	if errors.Is(err, unix.ESRCH) {
+		return true
 	}
-	return false
-}
-
-// isZombie reports whether /proc shows the process pid as a zombie, which is
-// the field after the last ')' of its stat file (the command name, in
-// parentheses, may itself hold one).
-func isZombie(pid int) bool {
-	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
 	if err != nil {
 		return false
 	}
-	stat := string(raw)
-	end := strings.LastIndexByte(stat, ')')
-	if end < 0 {
-		return false
+	defer unix.Close(fd)
+	deadline := time.Now().Add(wait)
+	for {
+		n, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, int(max(time.Until(deadline), 0).Milliseconds()))
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		return err == nil && n > 0
 	}
-	fields := strings.Fields(stat[end+1:])
-	return len(fields) > 0 && fields[0] == "Z"
 }
 
 // LeakyCommand writes an executable shell script into a directory of the

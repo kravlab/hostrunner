@@ -496,9 +496,12 @@ func waitForHubMountFailure(t *testing.T, socket, want string) {
 
 // An attach-time check that passes in a later request process reaches the
 // hub too, as a daemon's later attach that passes: the hub's DaemonInfo
-// carries no failure any more.
+// carries no failure any more. A session serves the hub, as one does once
+// it starts: until then the hub holds its answer to a relay.
 func TestAHubForgetsAnAttachFailureOnceALaterAttachPasses(t *testing.T) {
 	socket := serveAsHubOrDaemon(t, true)
+	c, _ := helloKept(t, socket)
+	serveReadingMountCheck(t, c)
 	failure := writableConfigFailure(containerRoot + "/.devcontainer")
 	serveOneRequest(t, attachedRequestProcess(t, socket, failure), "true")
 	waitForHubMountFailure(t, socket, failure.Error())

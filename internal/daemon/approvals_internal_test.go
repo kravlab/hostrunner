@@ -1,18 +1,23 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/kravlab/hostrunner/internal/activation"
 	"github.com/kravlab/hostrunner/internal/protocol"
 	"github.com/kravlab/hostrunner/internal/rules"
 	"github.com/kravlab/hostrunner/internal/transport"
@@ -106,6 +111,12 @@ func readFrom[T any](t *testing.T, conn net.Conn, typ protocol.FrameType) T {
 // so `echo hi` needs an approval. opts come after the options it sets.
 func requestProcess(t *testing.T, socket string, opts ...Option) *Server {
 	t.Helper()
+	return requestProcessLogging(t, socket, slog.New(slog.DiscardHandler), opts...)
+}
+
+// requestProcessLogging is requestProcess logging to log.
+func requestProcessLogging(t *testing.T, socket string, log *slog.Logger, opts ...Option) *Server {
+	t.Helper()
 	mapper, err := workspace.NewMapper(t.TempDir(), "/workspaces/app")
 	if err != nil {
 		t.Fatal(err)
@@ -116,7 +127,96 @@ func requestProcess(t *testing.T, socket string, opts ...Option) *Server {
 	}
 	dir := t.TempDir()
 	standing := StandingFiles{Path: filepath.Join(dir, "standing"), Lock: filepath.Join(dir, "standing.lock")}
-	return New(mapper, p, slog.New(slog.DiscardHandler), append([]Option{WithSessionSocket(socket, standing)}, opts...)...)
+	return New(mapper, p, log, append([]Option{WithSessionSocket(socket, standing)}, opts...)...)
+}
+
+// loggedLines is a log destination that a logger and a test may use at
+// once.
+type loggedLines struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+// Write appends p to the lines.
+func (l *loggedLines) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+// String returns what has been logged so far.
+func (l *loggedLines) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+// hubIDOfGrant is the id the fake hub gives the request grantAfterRelayBreaks
+// sends it.
+const hubIDOfGrant = 7
+
+// grantAfterRelayBreaks serves a request process whose approved command is
+// answered with scope (standing or session), through a fake hub that stops
+// taking frames from it once the answer came and the run was announced, so
+// that the request process's grant is the first write to fail: the hub's
+// connection still serves the request process then, as it does until its
+// read side sees the hub gone. It returns the request process and its log
+// once the request ended.
+func grantAfterRelayBreaks(t *testing.T, scope protocol.Scope) (*Server, *loggedLines) {
+	t.Helper()
+	socket, relays := fakeHub(t)
+	var log loggedLines
+	var answered atomic.Bool
+	checking, checked := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	s := requestProcessLogging(t, socket, slog.New(slog.NewTextHandler(&log, nil)), WithMountCheck("turn it off", protectedStage(func(context.Context) error {
+		if answered.Load() {
+			// The check right before the approved command starts.
+			once.Do(func() {
+				close(checking)
+				<-checked
+			})
+		}
+		return nil
+	})))
+	s.MountChecked(time.Time{}, nil)
+
+	frames := served(t, s, protocol.FrameAsk, protocol.Ask{Request: echoRequest("echo", "hi")})
+	hub := nextRelay(t, relays)
+	req := readFrom[protocol.ApprovalRequest](t, hub, protocol.FrameApprovalRequest)
+	answered.Store(true)
+	for _, f := range []struct {
+		typ protocol.FrameType
+		v   any
+	}{
+		{protocol.FrameEnqueued, protocol.Enqueued{ID: req.ID, HubID: hubIDOfGrant}},
+		{protocol.FrameAnswer, protocol.Answer{ID: req.ID, Scope: scope}},
+	} {
+		if err := protocol.WriteJSON(hub, f.typ, f.v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case <-checking:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the approved command's last mount check did not run; the log is %q", log.String())
+	}
+	readFrom[protocol.RunStarted](t, hub, protocol.FrameRunStarted)
+	// The hub stops reading: what the request process writes to it from now
+	// on fails with a broken pipe, while the hub can still write to it.
+	closeRead, ok := hub.(interface{ CloseRead() error })
+	if !ok {
+		t.Fatalf("the hub's connection is a %T, which cannot stop reading", hub)
+	}
+	if err := closeRead.CloseRead(); err != nil {
+		t.Fatal(err)
+	}
+	close(checked)
+
+	if got := receivedWithin(t, frames); len(got) == 0 || got[len(got)-1].Type != protocol.FrameExit {
+		t.Fatalf("the client got frames %v, want them to end with its exit", frameTypes(got))
+	}
+	return s, &log
 }
 
 // receivedWithin returns the frames of frames (see served) once they
@@ -189,6 +289,84 @@ func TestARequestAcknowledgedLateExpiresAtItsLimit(t *testing.T) {
 	}
 	if want := []protocol.FrameType{protocol.FrameWaiting, protocol.FrameError}; !slices.Equal(frameTypes(got), want) {
 		t.Fatalf("the client got frames %v, want %v", frameTypes(got), want)
+	}
+}
+
+// hubAnsweringAtOnce is a request process's connection to a hub that
+// acknowledges and answers each request as the request process sends it:
+// Write, given the request's frame, delivers the hub's FrameEnqueued and
+// then its FrameAnswer as readHub does (approvals.enqueued, then
+// approvals.answer), so that both wait for the request when its sender
+// looks for the acknowledgement.
+type hubAnsweringAtOnce struct {
+	net.Conn
+	a      *approvals
+	c      *sessionConn
+	answer protocol.Answer // the answer to each request, its ID set by Write
+	hubID  uint64          // the hub's id for the last request it took
+}
+
+// Write takes p, one FrameApprovalRequest, numbers the request it carries
+// anew as the hub's (hubID), and delivers the hub's acknowledgement of it
+// and answer to it. A frame of another type, or an answer the request
+// process does not take, fails the write.
+func (h *hubAnsweringAtOnce) Write(p []byte) (int, error) {
+	f, err := protocol.ReadFrame(bytes.NewReader(p))
+	if err != nil {
+		return 0, err
+	}
+	if f.Type != protocol.FrameApprovalRequest {
+		return 0, fmt.Errorf("the hub got frame type %d, want a request", f.Type)
+	}
+	var req protocol.ApprovalRequest
+	if err := protocol.DecodeJSON(f, &req); err != nil {
+		return 0, err
+	}
+	h.hubID++
+	h.a.enqueued(h.c, protocol.Enqueued{ID: req.ID, HubID: h.hubID})
+	ans := h.answer
+	ans.ID = req.ID
+	if why, _ := h.a.answer(h.c, ans); why != "" {
+		return 0, errors.New(why)
+	}
+	return len(p), nil
+}
+
+// A request whose hub's acknowledgement and answer have both come when its
+// sender looks for the acknowledgement is answered, as one whose answer
+// comes later is: the hub answers only after it acknowledged (see
+// relay.forward), so the request ended after the hub showed it, whichever
+// of the two is taken first. Every try has both waiting at once, and the
+// two are taken in either order at random, so each try is a fresh chance
+// to take the answer first.
+func TestARequestTheHubAnswersAsItAcknowledgesItIsAnswered(t *testing.T) {
+	s := newApprovalsServer(t)
+	conn, peer := net.Pipe()
+	t.Cleanup(func() {
+		conn.Close()
+		peer.Close()
+	})
+	hub := &hubAnsweringAtOnce{Conn: conn, a: s.approvals, answer: protocol.Answer{Scope: protocol.ScopeOnce}}
+	c := &sessionConn{conn: hub, out: &frameWriter{conn: hub}, relay: true}
+	hub.c = c
+	s.approvals.serving = c
+
+	for try := range 64 {
+		_, r, err := s.approvals.enqueue(protocol.ApprovalRequest{Argv: []string{"echo", "hi"}, Cwd: "/workspaces/app", TimeoutMs: time.Hour.Milliseconds()})
+		if err != nil {
+			t.Fatalf("try %d: the request was refused with %v, want it answered", try, err)
+		}
+		if r.logID != hub.hubID {
+			t.Fatalf("try %d: the request is logged as %d, want the hub's id %d", try, r.logID, hub.hubID)
+		}
+		select {
+		case o := <-r.done:
+			if o.ended != "" || o.answer.Scope != protocol.ScopeOnce || o.by != c {
+				t.Fatalf("try %d: the request ended with %+v, want the hub's answer %q", try, o, protocol.ScopeOnce)
+			}
+		default:
+			t.Fatalf("try %d: the request holds no outcome, want the hub's answer", try)
+		}
 	}
 }
 
@@ -325,5 +503,50 @@ func TestASessionApprovalGivenThroughAHubThatMovedIsNotGranted(t *testing.T) {
 	rest := receivedWithin(t, collectFrames(next))
 	if slices.ContainsFunc(rest, func(f protocol.Frame) bool { return f.Type == protocol.FrameGrant }) {
 		t.Fatalf("the next hub got frames %v, want no FrameGrant", frameTypes(rest))
+	}
+}
+
+// A standing approval that the hub does not take (the write of its grant
+// to the hub fails) is not lost: the request process logs that it could not
+// give it to the hub, and grants it itself, in the standing approvals file,
+// as it does with no hub.
+func TestAStandingApprovalWhoseGrantTheHubDoesNotTakeIsGrantedInTheFile(t *testing.T) {
+	s, log := grantAfterRelayBreaks(t, protocol.ScopeStanding)
+
+	st, err := activation.ReadStanding(s.standingFiles.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Approvals) != 1 || !slices.Equal(st.Approvals[0].Argv, []string{"echo", "hi"}) || st.Approvals[0].Cwd != "/workspaces/app" {
+		t.Fatalf("the standing approvals file holds %+v, want the one for `echo hi` from /workspaces/app", st.Approvals)
+	}
+	for _, want := range []string{"standing approval not given to the hub", fmt.Sprintf("approval_id=%d", hubIDOfGrant), "error=", "standing approval granted"} {
+		if !strings.Contains(log.String(), want) {
+			t.Errorf("the log is %q, want it to hold %q", log.String(), want)
+		}
+	}
+}
+
+// A session approval that the hub does not take (the write of its grant to
+// the hub fails) cannot be kept without its session: the request process
+// logs that it could not give it to the hub and that it is not granted, and
+// holds nothing, in memory or in the standing approvals file.
+func TestASessionApprovalWhoseGrantTheHubDoesNotTakeIsNotGranted(t *testing.T) {
+	s, log := grantAfterRelayBreaks(t, protocol.ScopeSession)
+
+	st, err := activation.ReadStanding(s.standingFiles.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Approvals) != 0 {
+		t.Errorf("the standing approvals file holds %+v, want none", st.Approvals)
+	}
+	if standing, session, err := s.approvals.counts(); err != nil || standing != 0 || session != 0 {
+		t.Errorf("the request process holds %d standing and %d session approvals (error %v), want none", standing, session, err)
+	}
+	for _, want := range []string{"session approval not given to the hub", fmt.Sprintf("approval_id=%d", hubIDOfGrant), "error=", "session approval not granted", "reason=" + strconv.Quote(approvalsEndedLeft)} {
+		if !strings.Contains(log.String(), want) {
+			t.Errorf("the log is %q, want it to hold %q", log.String(), want)
+		}
 	}
 }

@@ -13,8 +13,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/kravlab/hostrunner/internal/approval"
 	"github.com/kravlab/hostrunner/internal/client"
@@ -773,7 +776,9 @@ func TestATakeOverOfAHubWithoutAHubOfItsOwnEnds(t *testing.T) {
 // With an activation socket, a session whose hub, as the hub it took over
 // moves to it, finds another session's hub listening on the approval
 // socket first serves that hub as a daemon another session may serve:
-// the requests reach it.
+// the requests reach it. Another hub can listen there first only once the
+// socket handed over is lost (here closed as it arrives, which removes it),
+// the hand-over failing.
 func TestATakeOverServesTheHubThatListenedFirst(t *testing.T) {
 	h := perRequestMode.startDaemon(t, policy(t, echoOnly))
 	first := h.startSession(t)
@@ -782,15 +787,19 @@ func TestATakeOverServesTheHubThatListenedFirst(t *testing.T) {
 		moving    = make(chan struct{})
 		listening = make(chan struct{})
 	)
-	hub := func(ctx context.Context, socket string, after uint64) (func(context.Context) error, bool, error) {
+	hub := func(ctx context.Context, socket string, after uint64, inherited net.Listener) (func(context.Context) error, bool, error) {
 		once.Do(func() {
+			if inherited != nil {
+				inherited.Close()
+				inherited = nil
+			}
 			close(moving)
 			select {
 			case <-listening:
 			case <-ctx.Done():
 			}
 		})
-		return h.hub(ctx, socket, after)
+		return h.hub(ctx, socket, after, inherited)
 	}
 	second := launchSession(t, approval.Config{Socket: h.approvalSocket, Hub: hub})
 	second.waitFor(t, takeOverPromptText)
@@ -809,6 +818,87 @@ func TestATakeOverServesTheHubThatListenedFirst(t *testing.T) {
 	second.answer(t, "o")
 	if got := awaitResult(t, ch); got.code != 0 {
 		t.Fatalf("got %+v, want it approved by the session", got)
+	}
+}
+
+// With an activation socket, a take over hands the hub's approval socket
+// to the session taking over, still listening, so that the socket never
+// leaves its path: an --ask whose request process dials it before that
+// session's hub accepts waits there and reaches that session, rather than
+// finding no session (#178). The session's hub is held before its first
+// Accept until the request process's connection waits on the socket.
+func TestATakeOverOfAHubKeepsItsApprovalSocketListening(t *testing.T) {
+	h := perRequestMode.startDaemon(t, policy(t, echoOnly))
+	first := h.startSession(t)
+	var (
+		once    sync.Once
+		handed  = make(chan net.Listener, 1)
+		proceed = make(chan struct{})
+	)
+	hub := func(ctx context.Context, socket string, after uint64, inherited net.Listener) (func(context.Context) error, bool, error) {
+		once.Do(func() {
+			handed <- inherited
+			select {
+			case <-proceed:
+			case <-ctx.Done():
+			}
+		})
+		return h.hub(ctx, socket, after, inherited)
+	}
+	second := launchSession(t, approval.Config{Socket: h.approvalSocket, Hub: hub})
+	second.waitFor(t, takeOverPromptText)
+	second.answer(t, "y")
+	var l net.Listener
+	select {
+	case l = <-handed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the session did not make its hub as the hub it took over moved")
+	}
+	defer close(proceed)
+	if _, err := os.Lstat(h.approvalSocket); err != nil {
+		t.Fatalf("the approval socket while the session's hub starts: %v", err)
+	}
+	if l == nil {
+		t.Fatal("the session's hub was handed no approval socket")
+	}
+	ch := h.askFor(t, "1m", "touch", "marker")
+	waitPending(t, l)
+	proceed <- struct{}{}
+	first.waitFor(t, "taken over by another session\n")
+	second.waitFor(t, answerPromptText)
+	second.answer(t, "o")
+	if got := awaitResult(t, ch); got.code != 0 {
+		t.Fatalf("got %+v, want it approved by the session taking over", got)
+	}
+}
+
+// waitPending waits, up to 5 seconds, until a connection waits on l, a
+// Unix listener, to be accepted (POLLIN on the listening socket).
+func waitPending(t *testing.T, l net.Listener) {
+	t.Helper()
+	sc, ok := l.(syscall.Conn)
+	if !ok {
+		t.Fatalf("the listener %T has no descriptor", l)
+	}
+	raw, err := sc.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	var pollErr error
+	if err := raw.Control(func(fd uintptr) {
+		fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+		for {
+			n, pollErr = unix.Poll(fds, 5000)
+			if !errors.Is(pollErr, unix.EINTR) {
+				return
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if pollErr != nil || n != 1 {
+		t.Fatalf("no connection waits on the approval socket: %d ready, %v", n, pollErr)
 	}
 }
 
@@ -871,7 +961,7 @@ func TestTwoSessionsStartingAtOnceShareOneHub(t *testing.T) {
 		calls int
 		both  = make(chan struct{})
 	)
-	hub := func(ctx context.Context, socket string, after uint64) (func(context.Context) error, bool, error) {
+	hub := func(ctx context.Context, socket string, after uint64, inherited net.Listener) (func(context.Context) error, bool, error) {
 		mu.Lock()
 		calls++
 		if calls == 2 {
@@ -879,7 +969,7 @@ func TestTwoSessionsStartingAtOnceShareOneHub(t *testing.T) {
 		}
 		mu.Unlock()
 		<-both
-		return h.hub(ctx, socket, after)
+		return h.hub(ctx, socket, after, inherited)
 	}
 	cfg := approval.Config{Socket: h.approvalSocket, Hub: hub}
 	sessions := []*session{launchSession(t, cfg), launchSession(t, cfg)}
@@ -1945,4 +2035,91 @@ func TestSessionRefusesARereadResultItDidNotAskFor(t *testing.T) {
 	if s.err == nil || !strings.Contains(s.err.Error(), "did not ask for") {
 		t.Fatalf("got %v, want the session to refuse the reread result", s.err)
 	}
+}
+
+// In perRequestMode, an approval the session revokes once a request
+// process has relayed to its hub lets nothing through there: the hub tells
+// the request process of the revoke, and the request, which reaches the
+// request process only after it, is refused as the rules refuse it. The
+// hub logs that it answered the relay, which orders the revoke after it;
+// hostrun's request is held back until the request process logs the
+// revoke.
+func TestARevokedApprovalLetsNothingThroughARelayedRequest(t *testing.T) {
+	for _, tc := range []struct {
+		kind  protocol.Scope
+		grant func(h harness, t *testing.T, s *session, guarded bool, argv ...string) result
+	}{
+		{protocol.ScopeStanding, harness.grantStanding},
+		{protocol.ScopeSession, harness.grantSession},
+	} {
+		t.Run(string(tc.kind), func(t *testing.T) {
+			var log lockedBuffer
+			h := perRequestMode.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
+			s := h.startSession(t)
+			tc.grant(h, t, s, false, "touch", "marker")
+			s.waitFor(t, "> ")
+			if err := os.Remove(filepath.Join(h.hostRoot, "marker")); err != nil {
+				t.Fatal(err)
+			}
+			from := len(log.String())
+			release := make(chan struct{})
+			releaseOnce := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(releaseOnce)
+			ch := make(chan result, 1)
+			go func() {
+				var stdout, stderr strings.Builder
+				code := client.Run(context.Background(), heldDialer{h.transport, release}, []string{"touch", "marker"}, containerRoot, strings.NewReader(""), &stdout, &stderr)
+				ch <- result{code: code, stdout: stdout.String(), stderr: stderr.String()}
+			}()
+			waitForLogFrom(t, &log, from, fmt.Sprintf(`msg="relay answered" pid=%d`, os.Getpid()))
+			s.answer(t, "revoke 1")
+			s.waitFor(t, "revoked 1\n")
+			waitForLogFrom(t, &log, from, fmt.Sprintf(`msg="%s approval revoked by the hub" approval=1`, tc.kind))
+			releaseOnce()
+			if got := awaitResult(t, ch); got.code != protocol.ExitRejected {
+				t.Fatalf("got %+v, want it refused once revoked", got)
+			}
+			assertNotRun(t, h, "marker")
+		})
+	}
+}
+
+// waitForLogFrom waits until the daemon log holds text after its first
+// from bytes.
+func waitForLogFrom(t *testing.T, log *lockedBuffer, from int, text string) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(log.String()[from:], text); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the log lacks %q after its first %d bytes:\n%s", text, from, log.String())
+		}
+	}
+}
+
+// heldDialer dials d, and holds back what hostrun writes on the connection
+// until release is closed: the request reaches the request process only
+// then.
+type heldDialer struct {
+	d       client.Dialer
+	release <-chan struct{}
+}
+
+// Dial dials d and returns its connection, its writes held back.
+func (hd heldDialer) Dial(ctx context.Context) (net.Conn, error) {
+	conn, err := hd.d.Dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return heldConn{conn, hd.release}, nil
+}
+
+// heldConn is a connection whose writes wait until release is closed.
+type heldConn struct {
+	net.Conn
+	release <-chan struct{}
+}
+
+// Write writes b once release is closed.
+func (c heldConn) Write(b []byte) (int, error) {
+	<-c.release
+	return c.Conn.Write(b)
 }

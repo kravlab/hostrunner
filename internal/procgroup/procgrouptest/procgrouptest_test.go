@@ -1,17 +1,62 @@
-//go:build unix
+//go:build linux
 
 package procgrouptest_test
 
 import (
+	"bufio"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/kravlab/hostrunner/internal/procgroup/procgrouptest"
 )
+
+// leaderExitsEnv makes the test binary run runLeaderExits instead of the
+// tests.
+const leaderExitsEnv = "HOSTRUNNER_PROCGROUPTEST_LEADER_EXITS"
+
+// TestMain runs runLeaderExits when the test binary was started as that
+// helper, and otherwise the tests.
+func TestMain(m *testing.M) {
+	if os.Getenv(leaderExitsEnv) != "" {
+		runLeaderExits()
+		return
+	}
+	os.Exit(m.Run())
+}
+
+// runLeaderExits is the helper process of
+// TestGoneWaitsForEveryThreadOfAProcess. Another thread opens a TCP
+// listener and keeps it open until stdin closes, then ends the process with
+// os.Exit; the main thread prints the listener's address and exits alone,
+// so the thread-group leader is a zombie while the process still runs.
+func runLeaderExits() {
+	// A collection would stop the world and wait forever for the exited
+	// thread, which still holds the main goroutine.
+	debug.SetGCPercent(-1)
+	runtime.LockOSThread()
+	addr := make(chan string)
+	go func() {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			os.Exit(2)
+		}
+		addr <- ln.Addr().String()
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		os.Exit(0)
+	}()
+	os.Stdout.WriteString(<-addr + "\n")
+	syscall.RawSyscall(syscall.SYS_EXIT, 0, 0, 0)
+}
 
 func TestReadPID(t *testing.T) {
 	dir := t.TempDir()
@@ -79,6 +124,74 @@ func TestGoneCountsAZombieAsEnded(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("the zombie counted as ended after %v, only when its parent ended", elapsed)
+	}
+}
+
+// procState returns the state field of /proc/<pid>/stat, the field after
+// the last ')' (the command name, in parentheses, may itself hold one), or
+// "" when it cannot be read.
+func procState(pid int) string {
+	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return ""
+	}
+	stat := string(raw)
+	fields := strings.Fields(stat[strings.LastIndexByte(stat, ')')+1:])
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[0]
+}
+
+func TestGoneWaitsForEveryThreadOfAProcess(t *testing.T) {
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), leaderExitsEnv+"=1")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	addr, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil {
+		t.Fatalf("the helper %d did not report its listener: %v", pid, err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for procState(pid) != "Z" {
+		if time.Now().After(deadline) {
+			t.Fatalf("the leader of the helper %d is in state %q, not a zombie", pid, procState(pid))
+		}
+		time.Sleep(time.Millisecond)
+	}
+	conn, err := net.Dial("tcp", strings.TrimSpace(addr))
+	if err != nil {
+		t.Fatalf("the listener of the helper %d is gone while its leader is a zombie: %v", pid, err)
+	}
+	conn.Close()
+
+	gone := make(chan bool, 1)
+	go func() { gone <- procgrouptest.Gone(pid) }()
+	select {
+	case g := <-gone:
+		t.Fatalf("Gone reported %v while a thread of the helper %d still runs", g, pid)
+	case <-time.After(500 * time.Millisecond):
+	}
+	stdin.Close()
+	if !<-gone {
+		t.Fatalf("Gone did not report the helper %d ended after it exited", pid)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("the helper %d: %v", pid, err)
 	}
 }
 

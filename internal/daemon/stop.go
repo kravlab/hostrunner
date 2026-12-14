@@ -130,7 +130,7 @@ func (s *Server) stop(out *frameWriter, pid int, st protocol.Stop) {
 // closeListeners to use. A daemon that is no hub moves nothing on a take
 // over, so it takes no lock but mu.
 func (s *Server) markStopping() (first bool, stopServe context.CancelFunc, closeListeners func()) {
-	if s.hub {
+	if s.isHub() {
 		s.approvals.takeovers.Lock()
 		defer s.approvals.takeovers.Unlock()
 	}

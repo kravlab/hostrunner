@@ -105,11 +105,11 @@ func TestDecodeJSONRejectsMalformedPayload(t *testing.T) {
 }
 
 func TestReadFrameAcceptsUpToTheLastFrameType(t *testing.T) {
-	if _, err := ReadFrame(bytes.NewReader([]byte{byte(FrameMountCheckPassed), 0, 0, 0, 0})); err != nil {
-		t.Fatalf("FrameMountCheckPassed: %v", err)
+	if _, err := ReadFrame(bytes.NewReader([]byte{byte(FrameHeldRevoked), 0, 0, 0, 0})); err != nil {
+		t.Fatalf("FrameHeldRevoked: %v", err)
 	}
-	if _, err := ReadFrame(bytes.NewReader([]byte{byte(FrameMountCheckPassed) + 1, 0, 0, 0, 0})); !errors.Is(err, ErrUnknownFrameType) {
-		t.Fatalf("the type after FrameMountCheckPassed: got %v, want ErrUnknownFrameType", err)
+	if _, err := ReadFrame(bytes.NewReader([]byte{byte(FrameHeldRevoked) + 1, 0, 0, 0, 0})); !errors.Is(err, ErrUnknownFrameType) {
+		t.Fatalf("the type after FrameHeldRevoked: got %v, want ErrUnknownFrameType", err)
 	}
 }
 
@@ -122,7 +122,7 @@ func TestFrameTypesKeepTheirWireValues(t *testing.T) {
 		FrameRulesReread: 35, FrameRunStarted: 36, FrameRunOutput: 37, FrameRunEnded: 38,
 		FrameMountCheckFailed: 39, FrameRulesNotAllowed: 40, FrameAddDaemon: 41, FrameDaemonAdded: 42,
 		FrameEnding: 43, FrameDaemonWarning: 44, FrameRelay: 45, FrameHeld: 46, FrameUnanswered: 47, FrameEnqueued: 48, FrameGrant: 49,
-		FrameMoved: 50, FrameMountCheckPassed: 51,
+		FrameMoved: 50, FrameMountCheckPassed: 51, FrameHeldRevoked: 52,
 	} {
 		if byte(typ) != want {
 			t.Errorf("frame %v has value %d, want %d", typ, byte(typ), want)

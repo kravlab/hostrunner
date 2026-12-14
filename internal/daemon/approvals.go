@@ -96,6 +96,10 @@ type approvals struct {
 	going   map[uint64]*approvedRun
 	lastRun uint64
 	noRuns  chan struct{}
+
+	// firstServed is closed once a session first serves the daemon (see
+	// serve); made as it is first needed (see firstServeLocked).
+	firstServed chan struct{}
 }
 
 // heldApproval is a standing approval, or a session approval granted
@@ -105,6 +109,22 @@ type heldApproval struct {
 	protocol.Standing
 	passes pathPasses
 	by     *sessionConn // nil for a standing approval
+}
+
+// heldOf returns h, an approval as a hub tells of it and as the standing
+// file keeps it (protocol.HeldApproval), as the daemon holds one: it
+// passes as given the path failures h lists (see passesOf) and belongs to
+// no session; the caller sets by for a session approval. wire reverses it.
+func heldOf(h protocol.HeldApproval) heldApproval {
+	return heldApproval{Standing: h.Standing, passes: passesOf(h.Passes)}
+}
+
+// wire returns ha as a hub tells of it and as the standing file keeps it
+// (protocol.HeldApproval), its path passes by argv index (see
+// pathPasses.list), without the session that granted it; heldOf reverses
+// it.
+func (ha heldApproval) wire() protocol.HeldApproval {
+	return protocol.HeldApproval{Standing: ha.Standing, Passes: ha.passes.list()}
 }
 
 // kind returns ScopeSession for a session approval, ScopeStanding for a
@@ -325,7 +345,11 @@ func (a *approvals) enqueue(msg protocol.ApprovalRequest) (uint64, *approvalRequ
 // hub does, the hub told so (see end); and
 // errNoSession when no session serves the hub, the relay ended first, or
 // the limit ran out while its hub moved and no next one took it (see
-// rejoined).
+// rejoined). A request that ended once the hub showed it, its answer or
+// end having come with the acknowledgement before this looked for either,
+// is returned as shown, its outcome left on its done channel for the
+// caller, as if it had ended after this returned: which of the two ready
+// channels select takes says nothing of the order they came in.
 func (a *approvals) awaitEnqueued(id uint64, r *approvalRequest) (uint64, *approvalRequest, error) {
 	timer := time.NewTimer(time.Until(r.deadline))
 	defer timer.Stop()
@@ -334,6 +358,16 @@ func (a *approvals) awaitEnqueued(id uint64, r *approvalRequest) (uint64, *appro
 	case r.logID = <-r.acked:
 		return id, r, nil
 	case o = <-r.done:
+		// The acknowledgement, sent before the outcome when it came first
+		// (see enqueued), is waiting then.
+		select {
+		case r.logID = <-r.acked:
+			// Nothing else sends on r.done: the request left a.waiting as
+			// it ended.
+			r.done <- o
+			return id, r, nil
+		default:
+		}
 	case <-timer.C:
 		a.mu.Lock()
 		away := a.serving != r.session
@@ -476,7 +510,8 @@ type handover struct {
 // serve): their frames go to c from then on (see startRun and
 // approvedRun.end), none before; a chunk of output counts as of when the
 // container began taking it (see runTee.Write). A session already serving
-// starts nothing, and gets an empty handover.
+// starts nothing, and gets an empty handover. The first session to serve
+// the daemon releases the relays a hub holds until then (see firstServe).
 func (a *approvals) serve(c *sessionConn, takeOver bool) (string, handover) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -488,6 +523,9 @@ func (a *approvals) serve(c *sessionConn, takeOver bool) (string, handover) {
 		return protocol.ServedRefusal, handover{}
 	}
 	a.serving = c
+	if first := a.firstServeLocked(); old == nil && !isClosed(first) {
+		close(first)
+	}
 	h := handover{old: old, ended: a.endSessionApprovals(old)}
 	if c.runs.Load() != nil {
 		for _, r := range a.going {
@@ -543,6 +581,34 @@ func (a *approvals) servingConn() *sessionConn {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.serving
+}
+
+// firstServe returns a channel closed once a session first serves the
+// daemon (see serve), and stays closed whether or not one serves it
+// later.
+func (a *approvals) firstServe() <-chan struct{} {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.firstServeLocked()
+}
+
+// firstServeLocked returns firstServed, made if it is not yet. The caller
+// holds a.mu.
+func (a *approvals) firstServeLocked() chan struct{} {
+	if a.firstServed == nil {
+		a.firstServed = make(chan struct{})
+	}
+	return a.firstServed
+}
+
+// isClosed reports whether ch is closed; nothing is ever sent on it.
+func isClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
 }
 
 // served reports whether a session serves the daemon; for a request
@@ -648,8 +714,15 @@ func (a *approvals) grant(req protocol.Request, guarded bool, passes pathPasses,
 // -1. The caller holds a.mu.
 func (a *approvals) heldIndex(req protocol.Request) int {
 	return slices.IndexFunc(a.held, func(ha heldApproval) bool {
-		return ha.Cwd == req.Cwd && slices.Equal(ha.Argv, req.Argv)
+		return approves(ha.Standing, req)
 	})
+}
+
+// approves reports whether the standing or session approval st is one for
+// req: its argv byte for byte from the same container directory, the one
+// key approvals are matched by, held in memory or in the standing file.
+func approves(st protocol.Standing, req protocol.Request) bool {
+	return st.Cwd == req.Cwd && slices.Equal(st.Argv, req.Argv)
 }
 
 // notServing is why a session that does not serve the daemon is not
@@ -712,7 +785,8 @@ func (a *approvals) list(c *sessionConn) ([]protocol.Standing, string) {
 // revoke revokes standing or session approval n for session c and returns
 // why not, or "", and its kind: with a standing file, a standing approval
 // is revoked from the file (see revokeInFile). A command it let through
-// keeps running.
+// keeps running. A hub's caller then tells its relays (see
+// Server.tellRevoked), whose request processes hold n no more.
 func (a *approvals) revoke(c *sessionConn, n uint64) (why string, kind protocol.Scope) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -804,7 +878,7 @@ func (s *Server) handleSession(ctx context.Context, conn net.Conn) {
 		s.arm(out, f)
 		return
 	}
-	if err == nil && f.Type == protocol.FrameRelay && s.hub {
+	if err == nil && f.Type == protocol.FrameRelay && s.isHub() {
 		s.handleRelay(ctx, c, f)
 		return
 	}
@@ -828,7 +902,7 @@ func (s *Server) handleSession(ctx context.Context, conn net.Conn) {
 		Stops: true, ContainerStopped: s.containerStopped != nil && s.containerStopped(),
 		Rereads: s.rereadsByItself(), NoReread: !s.rereadsByItself(), BuildVersion: s.buildVersion,
 		Runs: true, Settings: s.settings, MountCheckFailed: mountFailed, Process: s.process,
-		Warnings: s.helloWarnings(c), Hub: s.hub,
+		Warnings: s.helloWarnings(c), Hub: s.isHub(),
 	})
 	defer func() {
 		// The daemon stopping closes the connection too: its requests end
@@ -896,6 +970,8 @@ func (s *Server) handleSession(ctx context.Context, conn net.Conn) {
 			why, kind := s.approvals.revoke(c, rv.N)
 			if why == "" {
 				s.log.Info(string(kind)+" approval revoked", "approval", rv.N, "pid", pid)
+				// A hub's request processes are told before the session.
+				s.tellRevoked(rv.N)
 			}
 			_ = out.writeJSON(protocol.FrameRevoked, protocol.Revoked{N: rv.N, Error: why})
 		case protocol.FrameReread:
@@ -1011,7 +1087,7 @@ func (a *approvals) waitingMsg(id uint64) (protocol.ApprovalRequest, bool) {
 func (s *Server) serveSession(c *sessionConn, takeOver bool) string {
 	s.approvals.takeovers.Lock()
 	defer s.approvals.takeovers.Unlock()
-	if s.hub && s.takeOverHub(c, takeOver) {
+	if s.isHub() && s.takeOverHub(c, takeOver) {
 		return ""
 	}
 	// A failed mount check reaches c either here or from MountChecked once
@@ -1302,6 +1378,11 @@ func (s *Server) ask(ctx context.Context, x exchange, f protocol.Frame) {
 		// check, the mount check right before its start included, so a
 		// request refused before it starts leaves nothing standing. A
 		// session approval belongs to the session that gave the answer.
+		// A request process gives either to its hub to grant; a hub that
+		// does not take it (the write fails, which is logged) is gone: a
+		// standing approval is then granted by the request process itself,
+		// in the standing approvals file, as with no hub, and a session
+		// approval is not granted, its session being gone with the hub.
 		var by *sessionConn
 		if scope == protocol.ScopeSession {
 			by = o.by
@@ -1310,9 +1391,21 @@ func (s *Server) ask(ctx context.Context, x exchange, f protocol.Frame) {
 			// A session approval given through a hub that moved since is
 			// not the next hub's session's: it is not granted (see grant).
 			if hub := s.approvals.servingConn(); hub != nil && hub.relay && (by == nil || by == hub) {
-				// The hub grants it, by its numbers (see grantRelayed).
-				hub.tellGrant(protocol.Grant{Request: logID, Argv: req.Argv, Cwd: req.Cwd, Guarded: guarded, Passes: seen.list(), Kind: scope})
-				return
+				// The hub grants it, by its numbers (see grantRelayed), once it
+				// takes the frame (see tellGrant).
+				err := hub.tellGrant(protocol.Grant{Request: logID, Argv: req.Argv, Cwd: req.Cwd, Guarded: guarded, Passes: seen.list(), Kind: scope})
+				if err == nil {
+					return
+				}
+				s.log.Warn(string(scope)+" approval not given to the hub", "approval_id", logID, "error", err)
+				if scope == protocol.ScopeSession {
+					// The hub is gone, and its session with it: nothing is
+					// held for a session approval but its session.
+					s.log.Info("session approval not granted", "approval_id", logID, "reason", approvalsEndedLeft)
+					return
+				}
+				// A standing approval outlives the hub: granted here, as with
+				// no hub.
 			}
 			n, ok, err := s.approvals.grant(req, guarded, seen, by)
 			switch {

@@ -11,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestUnixListenAndDialExchangeBytes(t *testing.T) {
@@ -226,4 +228,120 @@ func TestUnixListenRefusesSocketOfRunningDaemon(t *testing.T) {
 	}
 	c.Close()
 	<-accepted
+}
+
+// unixPair returns the two ends of a connected pair of Unix stream
+// sockets, closed when the test ends.
+func unixPair(t *testing.T) (a, b net.Conn) {
+	t.Helper()
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conns := make([]net.Conn, 2)
+	for i, fd := range fds {
+		f := os.NewFile(uintptr(fd), "pair")
+		c, err := net.FileConn(f)
+		f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		conns[i] = c
+	}
+	return conns[0], conns[1]
+}
+
+// A listener handed over through a Unix connection (Detach, Send) is
+// served by the receiver (ReceiveListener): a connection dialled after
+// the sender stopped accepting and before the receiver accepts waits and
+// is accepted, and the socket file stays in place throughout; the
+// receiver's Close removes it.
+func TestUnixListenerHandedOverKeepsTheSocket(t *testing.T) {
+	u := Unix{Path: filepath.Join(t.TempDir(), "h.sock")}
+	l, err := u.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	d, err := Detach(l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Accept(); err == nil {
+		t.Fatal("the detached listener still accepts")
+	}
+	c, err := u.Dial(context.Background())
+	if err != nil {
+		t.Fatalf("dial between the hand-over and the first Accept: %v", err)
+	}
+	defer c.Close()
+	from, to := unixPair(t)
+	if err := d.Send(from); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	if _, err := os.Lstat(u.Path); err != nil {
+		t.Fatalf("the socket file after the sender closed its copy: %v", err)
+	}
+	got, err := ReceiveListener(to, u.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted, err := got.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer accepted.Close()
+	if _, err := c.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(accepted, buf); err != nil || string(buf) != "ping" {
+		t.Fatalf("read %q, %v; want ping", buf, err)
+	}
+	if got.Addr().String() != u.Path {
+		t.Errorf("Addr = %q, want %q", got.Addr(), u.Path)
+	}
+	if err := got.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(u.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the socket file after the receiver closed: %v, want it removed", err)
+	}
+}
+
+// A hand-over whose receiver went first fails, and Close then removes the
+// socket file and stops it listening, as the listener's Close would.
+func TestUnixListenerNotHandedOverIsRemoved(t *testing.T) {
+	u := Unix{Path: filepath.Join(t.TempDir(), "h.sock")}
+	l, err := u.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	d, err := Detach(l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	from, to := unixPair(t)
+	to.Close()
+	if err := d.Send(from); err == nil {
+		t.Fatal("Send to a closed receiver succeeded")
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(u.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the socket file after a failed hand-over: %v, want it removed", err)
+	}
+	if c, err := (Unix{Path: u.Path}).Dial(context.Background()); !NothingListens(err) {
+		if err == nil {
+			c.Close()
+		}
+		t.Fatalf("dial after a failed hand-over: %v, want nothing listening", err)
+	}
 }

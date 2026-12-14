@@ -123,7 +123,7 @@ func TestATakeOverPicksUpTheApprovedRunGoing(t *testing.T) {
 		}{
 			{"once", answerWith("o"), "approved once", "approved once"},
 			{"session", answerWith("s"), "approved for this session (until it ends)", "approved for a session"},
-			{"standing", answerWith("d"), "approved as standing (until the daemon stops)", "approved as standing"},
+			{"standing", answerWith("d"), "approved as standing (until hostrunner stops for this devcontainer)", "approved as standing"},
 			{"add a rule", func(t *testing.T, s *session) { s.addRule(t) }, "approved under the new rule", "approved under a new rule"},
 		} {
 			t.Run(tt.name, func(t *testing.T) {

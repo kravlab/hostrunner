@@ -3,7 +3,6 @@ package daemon
 import (
 	"cmp"
 	"fmt"
-	"maps"
 	"slices"
 
 	"github.com/kravlab/hostrunner/internal/activation"
@@ -29,12 +28,12 @@ type StandingFiles struct {
 // holds a.mu.
 func (a *approvals) grantInFile(req protocol.Request, guarded bool, passes pathPasses, by *sessionConn) (uint64, error) {
 	j := slices.IndexFunc(a.held, func(ha heldApproval) bool {
-		return ha.Session && ha.Cwd == req.Cwd && slices.Equal(ha.Argv, req.Argv)
+		return ha.Session && approves(ha.Standing, req)
 	})
 	var n uint64
-	_, err := activation.UpdateStanding(a.standing.Lock, a.standing.Path, func(st *activation.Standing) error {
-		i := slices.IndexFunc(st.Approvals, func(sa activation.StandingApproval) bool {
-			return sa.Cwd == req.Cwd && slices.Equal(sa.Argv, req.Argv)
+	err := activation.UpdateStanding(a.standing.Lock, a.standing.Path, func(st *activation.Standing) error {
+		i := slices.IndexFunc(st.Approvals, func(sa protocol.HeldApproval) bool {
+			return approves(sa.Standing, req)
 		})
 		switch {
 		case i >= 0:
@@ -47,8 +46,12 @@ func (a *approvals) grantInFile(req protocol.Request, guarded bool, passes pathP
 			n = st.Last
 		}
 		if by == nil {
-			st.Approvals = append(st.Approvals, activation.StandingApproval{N: n, Argv: slices.Clone(req.Argv), Cwd: req.Cwd, Guarded: guarded, Passes: maps.Clone(passes.seen)})
-			slices.SortFunc(st.Approvals, func(x, y activation.StandingApproval) int { return cmp.Compare(x.N, y.N) })
+			granted := heldApproval{
+				Standing: protocol.Standing{N: n, Argv: slices.Clone(req.Argv), Cwd: req.Cwd, Guarded: guarded},
+				passes:   passes,
+			}
+			st.Approvals = append(st.Approvals, granted.wire())
+			slices.SortFunc(st.Approvals, func(x, y protocol.HeldApproval) int { return cmp.Compare(x.N, y.N) })
 		}
 		return nil
 	})
@@ -83,31 +86,18 @@ func (a *approvals) heldNow() ([]heldApproval, error) {
 	}
 	held := slices.Clone(a.held)
 	for _, sa := range st.Approvals {
-		held = append(held, heldOfStanding(sa))
+		held = append(held, heldOf(sa))
 	}
 	slices.SortFunc(held, func(x, y heldApproval) int { return cmp.Compare(x.N, y.N) })
 	return held, nil
-}
-
-// heldOfStanding returns the standing approval sa of the standing file as
-// the daemon holds one.
-func heldOfStanding(sa activation.StandingApproval) heldApproval {
-	pp := pathPasses{seen: sa.Passes}
-	if pp.seen == nil {
-		pp.seen = map[int]string{}
-	}
-	return heldApproval{
-		Standing: protocol.Standing{N: sa.N, Argv: sa.Argv, Cwd: sa.Cwd, Guarded: sa.Guarded},
-		passes:   pp,
-	}
 }
 
 // revokeInFile revokes standing approval n from the standing file and
 // reports whether the file held it. The caller holds a.mu.
 func (a *approvals) revokeInFile(n uint64) (bool, error) {
 	found := false
-	_, err := activation.UpdateStanding(a.standing.Lock, a.standing.Path, func(st *activation.Standing) error {
-		i := slices.IndexFunc(st.Approvals, func(sa activation.StandingApproval) bool { return sa.N == n })
+	err := activation.UpdateStanding(a.standing.Lock, a.standing.Path, func(st *activation.Standing) error {
+		i := slices.IndexFunc(st.Approvals, func(sa protocol.HeldApproval) bool { return sa.N == n })
 		if i < 0 {
 			return nil
 		}
@@ -137,6 +127,6 @@ func (s *Server) holdStanding() {
 	s.approvals.mu.Lock()
 	defer s.approvals.mu.Unlock()
 	for _, sa := range st.Approvals {
-		s.approvals.held = append(s.approvals.held, heldOfStanding(sa))
+		s.approvals.held = append(s.approvals.held, heldOf(sa))
 	}
 }

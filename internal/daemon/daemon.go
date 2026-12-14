@@ -19,7 +19,34 @@
 // (see reread.go). The session that asks for them learns how the runs a
 // human approved go (see runs.go). With an activation socket, a request
 // process's approvals go through the hub of the approval session, which
-// listens on the approval socket in a daemon's place (see relay.go).
+// listens on the approval socket in a daemon's place (see hub.go).
+//
+// # Approval hub
+//
+// With an activation socket there is no daemon to listen on the approval
+// socket: the approval session does, through its hub, a Server that
+// serves the session's approvals and no container (WithHub,
+// ServeApprovals).
+//
+// Each request process dials the approval socket as it starts serving its
+// connection (WithSessionSocket) and, finding a hub there, relays its
+// approvals through it: to the request process, the hub's connection is
+// the session that serves it, so it sends the hub what a daemon sends its
+// session, with the code a daemon uses; the hub forwards each request to
+// its own session as one of its own, and sends the answer back. A request
+// process that finds nothing listening serves as before, with no session.
+//
+// A session that takes over the hub's session gets the approval socket
+// instead, unless a stop request reached the hub (see takeOverHub): the
+// hub stops accepting and tells it and every request process relayed that
+// it moved (moveHub), handing the session the socket itself, still
+// listening, so that the socket never leaves its path and a request
+// process that dials it meanwhile waits in its backlog rather than finding
+// no session.
+//
+// The session serves the socket with a hub of its own (or, should the
+// hand-over fail, listens there anew), and each request process follows it
+// there with its waiting requests and approved run (hubLink.rejoin).
 package daemon
 
 import (
@@ -80,9 +107,8 @@ type Server struct {
 	mountOffHint     *string                                                  // nil: the mount check is off; see WithMountCheck
 	mountLiveCheck   MountCheck                                               // the mount check made before every request; see WithMountCheck
 	environment      *Environment                                             // what commands and secret sources run with; never nil, see WithEnvironment
-	hub              bool                                                     // it is the hub of an approval session; see WithHub
 	hubAfter         uint64                                                   // the request number a hub numbers its requests after; see WithHub
-	moves            *hubMoves                                                // a hub's relays, told when its session is taken over; see moveHub
+	moves            *hubMoves                                                // a hub's relays, told when its session is taken over; nil for no hub, see isHub, moveHub
 	hubMount         *mountState                                              // a hub's mount check, which keeps what its request processes forward; nil for no hub; see WithHub
 	sessionSocket    string                                                   // "": a request is served by no approval session through a hub; see WithSessionSocket
 	standingFiles    *StandingFiles                                           // nil: standing approvals live in memory; see WithHub, WithSessionSocket
@@ -290,7 +316,7 @@ func New(mapper *workspace.Mapper, policy Policy, log *slog.Logger, opts ...Opti
 	// WithWarnings work in any order. A hub checks no mounts itself: its
 	// mount check keeps the results its request processes forward (see
 	// handleRelay).
-	if s.hub {
+	if s.isHub() {
 		s.hubMount = &mountState{log: s.log, approvals: s.approvals, warnings: s.warnings}
 		s.mount = s.hubMount
 	} else if s.mountOffHint != nil {
@@ -300,7 +326,7 @@ func New(mapper *workspace.Mapper, policy Policy, log *slog.Logger, opts ...Opti
 	if s.standingFiles != nil && s.approvals != nil {
 		s.approvals.standing = s.standingFiles
 	}
-	if s.hub && s.approvals != nil {
+	if s.isHub() && s.approvals != nil {
 		s.approvals.lastID = s.hubAfter
 	}
 	return s
@@ -573,7 +599,7 @@ func (s *Server) arm(out *frameWriter, f protocol.Frame) {
 		s.reject(out, protocol.ExitHostrunError, err.Error(), err)
 		return
 	}
-	if s.hub {
+	if s.isHub() {
 		s.log.Info("armed by hostrunner up: a hub, nothing to arm")
 		_ = out.writeJSON(protocol.FrameArmed, protocol.Armed{Version: protocol.Version, Hub: true})
 		return

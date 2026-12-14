@@ -127,7 +127,7 @@ func (t *term) sayHubApprovals(ctx context.Context, name, dir string) {
 		return
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(exchangeTimeout))
+	_ = conn.SetDeadline(time.Now().Add(launch.ExchangeTimeout))
 	if _, err := daemonlist.Hello(conn); err != nil {
 		return
 	}

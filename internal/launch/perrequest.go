@@ -13,9 +13,7 @@ import (
 
 	"github.com/kravlab/hostrunner/internal/activation"
 	"github.com/kravlab/hostrunner/internal/allow"
-	"github.com/kravlab/hostrunner/internal/daemonlist"
 	"github.com/kravlab/hostrunner/internal/hostterm"
-	"github.com/kravlab/hostrunner/internal/protocol"
 	"github.com/kravlab/hostrunner/internal/transport"
 )
 
@@ -142,25 +140,12 @@ func StopHub(ctx context.Context, dir string) error {
 	return nil
 }
 
-// confirmStop sends FrameStop, killing what runs, to the daemon or hub on
-// conn past its hello, and returns once it confirmed the stop, each step
+// confirmStop has the stop exchange (see stopExchange) with the daemon or
+// hub on conn, and returns once it confirmed the stop, the whole exchange
 // within ExchangeTimeout.
 func confirmStop(conn net.Conn) error {
 	_ = conn.SetDeadline(time.Now().Add(ExchangeTimeout))
-	if _, err := daemonlist.Hello(conn); err != nil {
-		return err
-	}
-	if err := protocol.WriteJSON(conn, protocol.FrameStop, protocol.Stop{}); err != nil {
-		return err
-	}
-	f, err := protocol.ReadFrame(conn)
-	if err != nil {
-		return err
-	}
-	if f.Type != protocol.FrameStopping {
-		return daemonlist.ErrorOf(f)
-	}
-	return nil
+	return stopExchange(conn)
 }
 
 // installedActivationSocket returns the activation socket `up` installed
@@ -192,7 +177,14 @@ func (p *Prepared) installedActivationSocket() (ActivationSocket, bool, error) {
 // template service, named by that canonical path too so that every spelling
 // of the directory names the same units, into the unit directory of the user
 // service manager (see activation.InstallUnits); then
-// it reloads the manager, starts the activation socket and waits until the
+// it reloads the manager, asks it whether the activation socket is active
+// (see socketActive) and, when it is not, removes the standing approvals
+// file and its lock file beside cfg.Dir (see activation.RemoveStanding): they
+// end with the activation socket (ADR 0014), and one stopped outside
+// hostrunner, or whose stop was interrupted, may have left them, which a
+// stop of hostrunner removes (see activation.RemoveFiles) only when it
+// finishes; an activation socket that is active, which a second `up` finds,
+// keeps them. Then it starts the activation socket and waits until the
 // socket exists, all within one deadline, cfg.ReadyTimeout from when it
 // reloads. It does not look for a daemon serving cfg.Dir: UpLocked made one
 // step aside before (see stepAsideDaemon), and restart stopped it. It makes no
@@ -244,6 +236,15 @@ func (p *Prepared) upPerRequest(ctx context.Context) error {
 	if _, err := systemctl(ctx, ready, "daemon-reload"); err != nil {
 		return fmt.Errorf("reload the user service manager: %w", err)
 	}
+	active, err := socketActive(ctx, ready, activation.SocketUnit(base))
+	if err != nil {
+		return fmt.Errorf("check whether the activation socket is active: %w", err)
+	}
+	if !active {
+		if err := activation.RemoveStanding(base); err != nil {
+			return fmt.Errorf("remove the standing approvals of the stopped activation socket: %w", err)
+		}
+	}
 	if _, err := systemctl(ctx, ready, "start", activation.SocketUnit(base)); err != nil {
 		return fmt.Errorf("start the activation socket: %w", err)
 	}
@@ -277,10 +278,25 @@ func systemctlWithinStop(ctx context.Context, timeout time.Duration, args ...str
 	return systemctl(ctx, stopTimeoutOf(timeout), args...)
 }
 
+// socketActive says whether the activation socket unit named unit is active
+// for the user service manager (`systemctl --user is-active <unit>`), until
+// ctx ends, within timeout (see systemctl). systemctl exits non-zero and
+// prints the state, such as inactive or failed, for a unit that is not
+// active, which is an answer, not an error; a systemctl that cannot run or
+// that prints nothing as it fails is an error.
+func socketActive(ctx context.Context, timeout namedTimeout, unit string) (bool, error) {
+	out, err := systemctl(ctx, timeout, "is-active", unit)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && strings.TrimSpace(out) != "" {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // systemctl runs `systemctl --user args…` until ctx ends, killing it then,
-// and returns its stdout. When it fails, the error names the command line
-// and quotes its stderr, trimmed; when ctx's deadline ended it, the
-// timeout it ran within, timeout.
+// and returns its stdout, also when it fails with a non-zero exit status.
+// When it fails, the error names the command line and quotes its stderr,
+// trimmed; when ctx's deadline ended it, the timeout it ran within, timeout.
 func systemctl(ctx context.Context, timeout namedTimeout, args ...string) (string, error) {
 	argv := append([]string{"--user"}, args...)
 	cmd := exec.CommandContext(ctx, "systemctl", argv...)
@@ -298,7 +314,7 @@ func systemctl(ctx context.Context, timeout namedTimeout, args ...string) (strin
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
-	return "", fmt.Errorf("%s: %w: %s", name, err, hostterm.Display(strings.TrimSpace(stderr.String())))
+	return stdout.String(), fmt.Errorf("%s: %w: %s", name, err, hostterm.Display(strings.TrimSpace(stderr.String())))
 }
 
 // ActivationSocket is the activation socket `up` installed with process:

@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -34,19 +33,29 @@ import (
 	"github.com/kravlab/hostrunner/internal/transport"
 	"github.com/kravlab/hostrunner/internal/watch"
 	"github.com/kravlab/hostrunner/internal/workspace"
+	"golang.org/x/sys/unix"
 )
 
 // newDaemonEnv makes the test binary, started by a restart as
 // `<it> serve …`, act as the new daemon: it records its arguments in
-// new.args and its pid in new.pid beside its socket, listens on the
-// socket, and answers every arm request on its approval socket, where
-// `up` arms it. Started as `<it> shared --socket …`, it acts as the shared
-// process: it takes the daemon an AddDaemon request asks for, and acts as
-// that daemon, recording the arguments of the request.
+// new.args beside its socket, listens on the socket, and answers every
+// arm request on its approval socket, where `up` arms it. Started as
+// `<it> shared --socket …`, it acts as the shared process: it takes the
+// daemon an AddDaemon request asks for, and acts as that daemon, recording
+// the arguments of the request. Either way, the variable names a
+// directory of the test that started it, where it records its pid in a
+// file named after it, for the test to kill it when it ends (see
+// restartConfig): neither a fake daemon nor its shared process ends by
+// itself, as nothing stops the daemon and it watches no container.
 const newDaemonEnv = "HOSTRUNNER_STOP_TEST_NEW_DAEMON"
 
-// runNewDaemon is the process a newDaemonEnv test binary runs.
+// runNewDaemon is the process a newDaemonEnv test binary runs, once it has
+// recorded its pid in the directory the variable names.
 func runNewDaemon() {
+	pid := strconv.Itoa(os.Getpid())
+	if err := os.WriteFile(filepath.Join(os.Getenv(newDaemonEnv), pid), []byte(pid), 0o600); err != nil {
+		os.Exit(3)
+	}
 	if os.Args[1] == "shared" {
 		runSharedProcess()
 		return
@@ -96,7 +105,6 @@ func serveNewDaemon(ctx context.Context, args []string) {
 	}
 	dir := filepath.Dir(socket)
 	_ = os.WriteFile(filepath.Join(dir, "new.args"), []byte(strings.Join(args, "\n")), 0o600)
-	_ = os.WriteFile(filepath.Join(dir, "new.pid"), []byte(strconv.Itoa(os.Getpid())), 0o600)
 	l, err := transport.Unix{Path: socket}.Listen()
 	if err != nil {
 		os.Exit(3)
@@ -186,8 +194,11 @@ var besideRules = map[string]string{"HOSTRUNNER_RULES_FILE": "hostrun.yaml"}
 // restartConfig is how a test restarts: the test binary as the new
 // daemon, a static client, the settings resolved from besideRules,
 // runtimes asked for an older daemon's container, and an allow store of
-// the test's own, which allows nothing (see allowRestart). The new daemon
-// is killed when the test ends.
+// the test's own, which allows nothing (see allowRestart). Every process
+// of the test binary its restarts start, the new daemon or the shared
+// process that holds it, is killed when the test ends, before its
+// directories are removed, whether the test looks at it or not; the test
+// fails if one does not end.
 func restartConfig(t *testing.T, runtimes ...watch.Runtime) *stop.Restart {
 	t.Helper()
 	client, err := staticClient()
@@ -198,7 +209,9 @@ func restartConfig(t *testing.T, runtimes ...watch.Runtime) *stop.Restart {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv(newDaemonEnv, "1")
+	pids := t.TempDir()
+	t.Setenv(newDaemonEnv, pids)
+	t.Cleanup(func() { killNewDaemons(t, pids) })
 	return &stop.Restart{Daemon: exe, Client: client, Settings: resolving(t, besideRules), WorkspaceSettings: workspaceFile(t, besideRules), Runtimes: runtimes, Allows: allow.Store{Dir: filepath.Join(t.TempDir(), "allow")}}
 }
 
@@ -230,8 +243,63 @@ func allowRestartOf(t *testing.T, r *stop.Restart, workspace string, running map
 	}
 }
 
+// killNewDaemons kills each process of the test binary that recorded its
+// pid in the directory pids (see runNewDaemon), as killNewDaemon does.
+func killNewDaemons(t *testing.T, pids string) {
+	t.Helper()
+	entries, err := os.ReadDir(pids)
+	if err != nil {
+		t.Errorf("the pids of the new daemons: %v", err)
+		return
+	}
+	for _, e := range entries {
+		pid, ok := procgrouptest.ReadPID(filepath.Join(pids, e.Name()))
+		if !ok {
+			t.Errorf("no pid in %s", filepath.Join(pids, e.Name()))
+			continue
+		}
+		killNewDaemon(t, pid)
+	}
+}
+
+// killNewDaemon kills the process pid of the test binary with SIGKILL and
+// waits, five seconds at most, until every thread of it has exited,
+// failing the test otherwise. It waits on a pidfd, which turns readable
+// only then, and so only once the process has closed its sockets: a zombie
+// pid is no such sign, as the main thread of a Go process can be one while
+// its other threads still exit. A process already gone is not waited for.
+func killNewDaemon(t *testing.T, pid int) {
+	t.Helper()
+	fd, err := unix.PidfdOpen(pid, 0)
+	if errors.Is(err, unix.ESRCH) {
+		return
+	}
+	if err != nil {
+		t.Errorf("pidfd of the new daemon %d: %v", pid, err)
+		return
+	}
+	defer unix.Close(fd)
+	if err := unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {
+		t.Errorf("kill the new daemon %d: %v", pid, err)
+		return
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		n, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, int(max(time.Until(deadline), 0).Milliseconds()))
+		switch {
+		case errors.Is(err, unix.EINTR):
+			continue
+		case err != nil:
+			t.Errorf("wait for the new daemon %d: %v", pid, err)
+		case n == 0:
+			t.Errorf("the new daemon %d did not end on SIGKILL", pid)
+		}
+		return
+	}
+}
+
 // newDaemonArgs returns the arguments the new daemon of dir started
-// with, or nil if none started; it is killed when the test ends.
+// with, or nil if none started; restartConfig kills it when the test ends.
 func newDaemonArgs(t *testing.T, dir string) []string {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join(dir, "new.args"))
@@ -240,11 +308,6 @@ func newDaemonArgs(t *testing.T, dir string) []string {
 	}
 	if err != nil {
 		t.Fatal(err)
-	}
-	if p, err := os.ReadFile(filepath.Join(dir, "new.pid")); err == nil {
-		if pid, err := strconv.Atoi(string(p)); err == nil {
-			t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
-		}
 	}
 	return strings.Split(string(b), "\n")
 }
@@ -424,6 +487,64 @@ func TestRestartReplacesTheDaemon(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(d.dir, launch.ClientName)); err != nil {
 		t.Fatalf("the client was not installed: %v", err)
 	}
+}
+
+// The shared process of the test binary that a test's restart starts for
+// its new daemon ends with the test, though the test never looks at the
+// new daemon: no process of the test binary outlives the test that
+// started it. The runtime root is the parent test's, so that its control
+// socket is still there to dial once the test that restarted has ended.
+func TestRestartConfigEndsTheNewDaemonWithTheTest(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "daemon")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	control, _, err := shared.Files(root, exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dial := func() (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return transport.Unix{Path: control}.Dial(ctx)
+	}
+	t.Run("restart", func(t *testing.T) {
+		d := startCurrentDaemonAt(t, dir, ws, validRules, false, rereading...)
+		r := restartConfig(t)
+		allowRestart(t, r, d.workspace, d.dir)
+		if out, err := runStop(t, stop.Config{Dir: d.dir, Restart: r}); err != nil {
+			t.Fatalf("restart: %v; printed %q", err, out)
+		}
+		d.waitStopped(t)
+		c, err := dial()
+		if err != nil {
+			t.Fatalf("no shared process listens on %s after the restart: %v", control, err)
+		}
+		c.Close()
+	})
+	c, err := dial()
+	if err != nil {
+		return
+	}
+	defer c.Close()
+	_, pid, err := transport.PeerCred(c)
+	if err != nil {
+		t.Fatalf("a shared process still listens on %s; its pid: %v", control, err)
+	}
+	killNewDaemon(t, pid)
+	t.Errorf("the shared process %d outlived the test that started it", pid)
 }
 
 // A restart of the hub of an approval session that has no activation

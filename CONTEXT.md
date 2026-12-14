@@ -375,3 +375,9 @@ _Avoid_: message, event
 The socket for approval sessions beside a runtime directory,
 outside the container's reach: the daemon's, or, with an
 activation socket, the approval session's own.
+
+**Hub**:
+With `process: per-request`, the approval session's server on the
+approval socket. Request processes relay their approvals to it, and it
+forwards them to its session; when another approval session takes over,
+it moves to that session.

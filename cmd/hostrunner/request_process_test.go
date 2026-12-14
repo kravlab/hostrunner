@@ -858,6 +858,8 @@ func (p *perRequest) checkRemoved() {
 		activation.EnvFile(p.dir),
 		activation.RecordFile(p.dir),
 		activation.RulesCopyFile(p.dir),
+		activation.StandingFile(p.dir),
+		activation.StandingLockFile(p.dir),
 	} {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 			p.t.Errorf("%s is left after the stop (%v)", path, err)

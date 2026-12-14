@@ -20,7 +20,7 @@ type grantAnswer struct{ key, confirm, outcome string }
 
 // The answers granting a standing approval and a session approval.
 var (
-	standingAnswer = grantAnswer{"d", `Type "yes" to approve it as standing (until the daemon stops): `, "approved as standing (until the daemon stops) · run "}
+	standingAnswer = grantAnswer{"d", `Type "yes" to approve it as standing (until hostrunner stops for this devcontainer): `, "approved as standing (until hostrunner stops for this devcontainer) · run "}
 	sessionAnswer  = grantAnswer{"s", `Type "yes" to approve it for this session: `, "approved for this session (until it ends) · run "}
 )
 
@@ -63,7 +63,7 @@ func TestStandingApprovalLetsTheSameCommandThrough(t *testing.T) {
 		h := m.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
 		s := h.startSession(t)
 		got := h.grantStanding(t, s, false, "touch", "marker")
-		if want := (result{stderr: waitingNoRule + "hostrun: approved on the host: standing (until the daemon stops)\n"}); got != want {
+		if want := (result{stderr: waitingNoRule + "hostrun: approved on the host: standing (until hostrunner stops for this devcontainer)\n"}); got != want {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
 		waitForLog(t, &log, `msg="standing approval granted" approval=1 argv="[touch marker]"`)

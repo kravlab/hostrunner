@@ -535,11 +535,7 @@ func parseStop(name string, args []string, exe string, getenv func(string) strin
 		return stop.Config{}, err
 	}
 	cfg.StopTimeout = s.StopTimeout
-	// The unit directory up installed activation sockets in, if any (see
-	// activation.UserUnitDir).
-	if unitDir, ok := activation.UserUnitDir(getenv); ok {
-		cfg.UnitDir = unitDir
-	}
+	cfg.UnitDir = installedUnitDir(getenv)
 	if cfg.Dir == "" {
 		if s.RuntimeRoot == "" {
 			return stop.Config{}, errNoRuntimeRoot
@@ -755,11 +751,8 @@ func parseApprove(args []string, getenv func(string) string, output io.Writer) (
 		return approval.Config{}, err
 	}
 	c := approval.Config{Cwd: cwd, TailLines: s.ApproveTailLines}
-	// The unit directory up installed activation sockets in, if any (see
-	// activation.UserUnitDir), whose approvals the session's hub takes.
-	if unitDir, ok := activation.UserUnitDir(getenv); ok {
-		c.UnitDir = unitDir
-	}
+	// The session's hub takes the approvals of the activation sockets there.
+	c.UnitDir = installedUnitDir(getenv)
 	if dir != "" {
 		c.Socket = launch.ApprovalSocket(dir)
 		return c, nil
@@ -769,6 +762,17 @@ func parseApprove(args []string, getenv func(string) string, output io.Writer) (
 	}
 	c.Root = s.RuntimeRoot
 	return c, nil
+}
+
+// installedUnitDir returns the unit directory `up` installs activation
+// sockets in, in the environment getenv reads (see activation.UserUnitDir),
+// so that a stop, a restart and an approval session look for them where up
+// put them; with none there, it returns "": there is nothing to look for.
+func installedUnitDir(getenv func(string) string) string {
+	if unitDir, ok := activation.UserUnitDir(getenv); ok {
+		return unitDir
+	}
+	return ""
 }
 
 // hostSettings resolves the settings of stop, restart or approve that sf
@@ -1042,8 +1046,16 @@ func serve(ctx context.Context, cfg serveConfig, log *slog.Logger, runtimes []wa
 // are given (daemon.WithReread): it loads the file as `hostrunner up`
 // would, and returns the rules and their digest.
 func rereadRulesFile(cfg serveConfig) func() (daemon.Policy, string, error) {
+	return withDigest(func() (*rules.Policy, error) { return rules.Load(cfg.RulesFile) })
+}
+
+// withDigest turns load into the reread daemon.WithReread takes, which
+// returns the rules with their digest, so that every reread reports the
+// digest of the very rules it loaded; a load that fails returns no rules
+// and no digest.
+func withDigest(load func() (*rules.Policy, error)) func() (daemon.Policy, string, error) {
 	return func() (daemon.Policy, string, error) {
-		p, err := rules.Load(cfg.RulesFile)
+		p, err := load()
 		if err != nil {
 			return nil, "", err
 		}

@@ -377,3 +377,41 @@ func TestFailStopMakesEveryStopFailAndDoNothing(t *testing.T) {
 		t.Errorf("instances after the failed stops %q, want %q", got, instances)
 	}
 }
+
+// is-active of a socket whose activator listens prints active and exits 0,
+// as systemctl does for an active unit.
+func TestIsActiveOfARunningSocketPrintsActiveAndSucceeds(t *testing.T) {
+	startSocket(t, "/bin/sleep 300", true)
+
+	stdout, stderr, code := run(t, "--user", "is-active", testSocketUnit)
+	if want := "active\n"; stdout != want || code != 0 {
+		t.Fatalf("is-active: stdout %q, exit %d, stderr %q; want %q, 0", stdout, code, stderr, want)
+	}
+}
+
+// is-active of a socket that is stopped, even while an instance it started
+// still runs, or that never was started prints inactive and exits 3, as
+// systemctl does for an inactive unit.
+func TestIsActiveOfAStoppedOrNeverStartedSocketPrintsInactiveAndFails(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		setup func(t *testing.T)
+	}{
+		{"stopped, an instance still runs", func(t *testing.T) {
+			s, socket := startSocket(t, "/bin/sleep 300", true)
+			connect(t, socket)
+			eventually(t, "an instance", func() bool { return len(s.Instances(testSocketUnit)) == 1 })
+			mustRun(t, "--user", "stop", testSocketUnit)
+		}},
+		{"never started", func(t *testing.T) { installUnits(t, "/bin/sleep 300", true) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			c.setup(t)
+
+			stdout, stderr, code := run(t, "--user", "is-active", testSocketUnit)
+			if want := "inactive\n"; stdout != want || code != 3 {
+				t.Fatalf("is-active: stdout %q, exit %d, stderr %q; want %q, 3", stdout, code, stderr, want)
+			}
+		})
+	}
+}
