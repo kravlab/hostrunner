@@ -693,3 +693,10 @@ for any failure the live e2e shows.
 `code-review`, `review-feedback`, `golang-how-to` (with
 `golang-concurrency`, `golang-testing`, `golang-error-handling`),
 `debugging` for any failure.
+
+## Review
+- Branch: `feat/daemonless-mode`
+- Fixed point: `5d7abdf`
+- Reviewed commit: `bc2ed00`
+- Fix decision: Fix all confirmed findings
+- Fix commits: `9526dc5`
