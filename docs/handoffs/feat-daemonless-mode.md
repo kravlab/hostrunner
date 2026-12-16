@@ -700,3 +700,125 @@ for any failure the live e2e shows.
 - Reviewed commit: `bc2ed00`
 - Fix decision: Fix all confirmed findings
 - Fix commits: `9526dc5`
+
+# Handoff: #179 (README, end-to-end check, ADR accepted)
+
+- Branch: `feat/daemonless-mode`
+- Fixed point: `1cf033e` (docs(handoff): record the review of #178).
+- Spec: #174 and `docs/adr/0014-per-request-process.md`. Ticket: #179,
+  the last ticket of #174 (blockers #176, #177 and #178 done). The
+  ticket's body said "ADR 0011"; it was corrected to 0014 and its
+  acceptance criteria ticked.
+- Plan: agreed in the session (no plan file): the only test seam is
+  the e2e test `TestDevcontainerPerRequest`; no Go test reads the
+  README.
+
+## What was built
+
+- `e2e/devcontainer_test.go`, `testPerRequest`, new subtests:
+  - `--ask` with an approval session: the test runs `hostrunner
+    approve --dir <runtime dir>` (`startApproval`, `approvalSession`),
+    asks `hostrun --ask id -u`, answers `o` and checks the output;
+  - a rules edit: a rule added on the host (`addRule`, atomic rename)
+    is refused with 126 before the allow while `pwd` is served from the
+    copy of the allowed rules, and runs after `hostrunner allow`;
+  - a stop: `hostrunner stop --dir <runtime dir> --wait` removes both
+    units and the socket file, and a later `hostrun pwd` exits 125.
+- No hostrunner process remains (`hostrunnerProcesses`,
+  `expectNoHostrunnerProcess`): `/proc/*/exe` is compared with the
+  hostrunner the test built, within 5 s (`processExitWait`), after `up`,
+  after every command subtest and after the stop; only the pid of the
+  test's own approval session is excepted, and only while it runs
+  (user's decision).
+- The cleanup `removeActivation` (systemctl and file removal by hand)
+  became `stopActivation`: `hostrunner stop --dir … --kill`, skipped
+  once the socket unit is gone.
+- README: the `process` row names `per-request`; `startup_timeout`,
+  `grace` and `stopped_inspection_max_age` say "accepted and without
+  effect" for it; `ready_timeout` covers the activation socket; a new
+  section **Process per request** (after **Shared process**): the user
+  systemd need, the two units, the files beside the runtime
+  directory, what each request process does, approvals, the settings,
+  the mode change; a paragraph in **Stop and restart** on activation
+  sockets.
+- ADR 0014: `status: accepted`.
+
+## Problems found and what was decided
+
+- The live e2e path needed an environment: the session's container has
+  no user systemd, no running container engine and no devcontainer
+  CLI. By the user's decisions: a docker daemon and `systemd --user`
+  were started by hand (the latter needs `/run/systemd/system` to
+  exist), and the devcontainer CLI at the version `mise.toml` pins was
+  installed. Docker Hub refused the example's image with 429 and one
+  mirror refused too; an Alpine-based devcontainer image was tagged
+  locally in its place, later replaced by the real image once a pull
+  passed.
+- RCA of the full e2e failures (user: record as an environment
+  failure): `TestDevcontainerIntegration/docker/daemon survives a
+  rebuild slower than its grace period` fails because `devcontainer up
+  --build-no-cache` asks Docker Hub for the base image again and gets
+  429; the next two subtests (`daemon exits after the rebuilt container
+  stops at once`, `restart brings a new daemon`) fail as a consequence.
+  On the first full run the substitute image caused the same subtest to
+  fail on a missing `vscode` user. Daemon mode and its tests were not
+  changed by this ticket.
+
+## Deviations and decisions made during implementation
+
+- The ticket lists `poll_interval` among the settings without effect;
+  since #178 the approval session's hub rereads the rules file every
+  `poll_interval`, so the README says that it tunes only that.
+- `stopped_inspection_max_age` is also documented as without effect:
+  `watch.FindArmed` reads only the workspace, the selector and the query
+  timeout, and inspects afresh on each request.
+- The README lists `rules_file`, `reread`, `ask_timeout`,
+  `request_timeout`, `mount_check` and the selector keys as applying to
+  each request (checked in `serverOptions`, `selectRules` and
+  `wireRequestMountCheck`).
+- The e2e approval-session helpers repeat the shape of
+  `cmd/hostrunner/hub_test.go`'s (`approveSession`); the e2e package
+  cannot import them.
+- TDD: each subtest covers existing code; RED was shown by temporary
+  mutations, each removed before GREEN: a request process sleeping
+  10 s before exit (process check), `joinSession` never joining the hub
+  (`--ask`), `selectRules` ignoring the allowed copy (rules edit),
+  `ActivationSocket.Remove` returning before removing anything (stop;
+  a first mutation that still removed the units passed and was
+  corrected).
+
+## Risks: what the reviewer should check
+
+- The process check identifies hostrunner by `/proc/<pid>/exe` equal to
+  the binary the test built; a request process started from another
+  copy of hostrunner would not be seen.
+- The `--ask` subtest's goroutine runs `e.exec` with the subtest's `t`
+  (only `t.Helper`, no `Fatal`); a `Fatal` after `waitFor` fails leaves
+  the goroutine to finish into a buffered channel.
+- Only docker was run; podman is opt-in and was not installed.
+- Two unit files of an earlier run of this session (which run left them
+  was not established) stayed in the session container's user unit
+  directory; they are outside the repository.
+- The README text was checked against the code and the earlier
+  handoffs, not against a second reader.
+
+## Test and linter results
+
+- `gofmt -l e2e/devcontainer_test.go`: clean.
+- `go vet -tags e2e ./e2e/`: ok.
+- `go test -tags e2e -count=1 -run TestDevcontainerPerRequest -v ./e2e/`
+  with a live user systemd and docker: PASS (all 8 subtests; podman
+  skipped, not installed). The base test passed live before the change
+  too, the first live run of the per-request path.
+- `go test -tags e2e -count=1 -v ./e2e/` (the file every e2e test is in
+  changed): all PASS but the three `TestDevcontainerIntegration/docker`
+  subtests above (Docker Hub 429, environment).
+- Not run: `go test ./...` and the other Go packages (no file of theirs
+  changed; the mutations were reverted and `git diff` of `internal/` and
+  `cmd/` is empty), `bats scripts/`, `goreleaser check`, `go mod tidy`
+  (inputs unchanged); no Markdown linter exists.
+
+## Suggested skills for the next session
+
+`code-review`, `review-feedback`, `golang-how-to` (with
+`golang-testing`), `debugging` for any failure.

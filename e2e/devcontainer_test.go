@@ -27,6 +27,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -36,6 +37,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -682,8 +684,10 @@ func TestDevcontainerTwoConfigs(t *testing.T) {
 // TestDevcontainerPerRequest brings up the example with process: per-request
 // (HOSTRUNNER_PROCESS=per-request) through the real user systemd, which it
 // needs: the test skips where `systemctl --user` is unavailable. No daemon
-// runs; hostrun reaches the host through the activation socket, whose units
-// the test removes itself, as hostrunner has no command for that yet.
+// runs; hostrun reaches the host through the activation socket, and no
+// hostrunner process stays on the host between commands, across a full
+// session: commands, `--ask` with an approval session, a rules edit and a
+// stop.
 func TestDevcontainerPerRequest(t *testing.T) {
 	requireUserSystemd(t)
 	eachRuntime(t, func(t *testing.T) string { return newWorkspaceWith(t, false, nil) }, func(t *testing.T, e env) {
@@ -710,28 +714,19 @@ func requireUserSystemd(t *testing.T) {
 	}
 }
 
-// removeActivation undoes what a per-request `hostrunner up` left for the
-// runtime directory runtimeDir: it stops the activation socket, removes the unit
-// files from unitDir and the environment and arm record files beside the
-// runtime directory, and reloads the user service manager. Each failure is
-// reported, and the steps after it still run.
-func removeActivation(t *testing.T, unitDir, runtimeDir string) {
+// stopActivation ends what a per-request `hostrunner up` left for the
+// runtime directory runtimeDir as a human on the host does, with `hostrunner
+// stop --dir <runtimeDir> --kill`: the activation socket, its units in
+// unitDir, the files beside the runtime directory and any request process
+// still running. It does nothing once a stop has removed the socket unit,
+// and reports a stop that fails.
+func (e env) stopActivation(t *testing.T, unitDir, runtimeDir string) {
 	t.Helper()
-	if _, err := run(t, os.Environ(), "systemctl", "--user", "stop", activation.SocketUnit(runtimeDir)); err != nil {
-		t.Errorf("stop the activation socket: %v", err)
+	if _, err := os.Stat(filepath.Join(unitDir, activation.SocketUnit(runtimeDir))); os.IsNotExist(err) {
+		return
 	}
-	for _, file := range []string{
-		filepath.Join(unitDir, activation.SocketUnit(runtimeDir)),
-		filepath.Join(unitDir, activation.ServiceUnit(runtimeDir)),
-		activation.EnvFile(runtimeDir),
-		activation.RecordFile(runtimeDir),
-	} {
-		if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
-			t.Errorf("remove %s: %v", file, err)
-		}
-	}
-	if _, err := run(t, os.Environ(), "systemctl", "--user", "daemon-reload"); err != nil {
-		t.Errorf("reload the user service manager: %v", err)
+	if _, err := run(t, e.vars(), filepath.Join(e.bin, "hostrunner"), "stop", "--dir", runtimeDir, "--kill"); err != nil {
+		t.Errorf("hostrunner stop --dir %s --kill: %v", runtimeDir, err)
 	}
 }
 
@@ -1221,7 +1216,10 @@ func testTwoConfigs(t *testing.T, e env, refused bool) {
 // HOSTRUNNER_PROCESS=per-request and checks what the mode promises: hostrun
 // runs host commands, returning their output and exit code, with no daemon,
 // and `up` left the activation socket, active, and its template service in the
-// user unit directory.
+// user unit directory; `--ask` reaches an approval session; a rules edit is
+// served once allowed, the allowed rules until then; `hostrunner stop`
+// removes the activation socket and its units. No hostrunner process stays
+// on the host between commands but the test's approval session.
 func testPerRequest(t *testing.T, e env) {
 	t.Cleanup(func() { e.cleanUp(t) })
 	e.allowAfterRefusedUp(t)
@@ -1233,11 +1231,13 @@ func testPerRequest(t *testing.T, e env) {
 	}
 	// Registered once the runtime directory, which names the units, is
 	// known, and after cleanUp's, so it runs before the container is removed.
-	t.Cleanup(func() { removeActivation(t, unitDir, runtimeDir) })
+	t.Cleanup(func() { e.stopActivation(t, unitDir, runtimeDir) })
 	expectNoDaemon(t, runtimeDir)
+	e.expectNoHostrunnerProcess(t)
 
 	t.Run("hostrun runs in the host workspace", func(t *testing.T) {
 		e.expectHostrunWorks(t)
+		e.expectNoHostrunnerProcess(t)
 	})
 
 	t.Run("hostrun returns the output and exit code of a host command", func(t *testing.T) {
@@ -1249,6 +1249,7 @@ func testPerRequest(t *testing.T, e env) {
 		if got != "from-host\n" {
 			t.Fatalf("hostrun sh -c output = %q, want %q", got, "from-host\n")
 		}
+		e.expectNoHostrunnerProcess(t)
 	})
 
 	t.Run("up leaves the activation socket and the template service", func(t *testing.T) {
@@ -1262,9 +1263,263 @@ func testPerRequest(t *testing.T, e env) {
 		}
 	})
 
+	t.Run("hostrun --ask runs a command the approval session approves", func(t *testing.T) {
+		s := e.startApproval(t, runtimeDir)
+		s.waitFor(t, "waiting for requests")
+		type result struct {
+			out string
+			err error
+		}
+		done := make(chan result, 1)
+		go func() {
+			out, err := e.exec(t, "hostrun", "--ask", "id", "-u")
+			done <- result{out, err}
+		}()
+		s.waitFor(t, approvePrompt)
+		s.answer(t, "o")
+		r := <-done
+		if r.err != nil {
+			t.Fatalf("hostrun --ask id -u: %v", r.err)
+		}
+		if got, want := strings.TrimSpace(r.out), strconv.Itoa(os.Getuid()); got != want {
+			t.Fatalf("hostrun --ask id -u output = %q, want %q", got, want)
+		}
+		e.expectNoHostrunnerProcess(t, s.cmd.Process.Pid)
+		s.quit(t)
+		e.expectNoHostrunnerProcess(t)
+	})
+
+	t.Run("a rules edit is served once allowed, the allowed rules until then", func(t *testing.T) {
+		e.addRule(t, "  - command: uname\n    args: none\n")
+		_, err := e.exec(t, "hostrun", "uname")
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 126 {
+			t.Fatalf("hostrun uname before the allow = %v, want exit 126", err)
+		}
+		e.expectHostrunWorks(t)
+		e.allow(t)
+		got, err := e.exec(t, "hostrun", "uname")
+		if err != nil {
+			t.Fatalf("hostrun uname after the allow: %v", err)
+		}
+		want, err := exec.Command("uname").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != string(want) {
+			t.Fatalf("hostrun uname output = %q, want %q", got, want)
+		}
+		e.expectNoHostrunnerProcess(t)
+	})
+
 	t.Run("no daemon serves the runtime directory after the commands", func(t *testing.T) {
 		expectNoDaemon(t, runtimeDir)
 	})
+
+	t.Run("no hostrunner process remains after the commands", func(t *testing.T) {
+		e.expectNoHostrunnerProcess(t)
+	})
+
+	t.Run("a stop removes the activation socket and its units", func(t *testing.T) {
+		if _, err := run(t, e.vars(), filepath.Join(e.bin, "hostrunner"), "stop", "--dir", runtimeDir, "--wait"); err != nil {
+			t.Fatalf("hostrunner stop: %v", err)
+		}
+		for _, file := range []string{
+			filepath.Join(unitDir, activation.SocketUnit(runtimeDir)),
+			filepath.Join(unitDir, activation.ServiceUnit(runtimeDir)),
+			filepath.Join(runtimeDir, "hostrunner.sock"),
+		} {
+			if _, err := os.Stat(file); !os.IsNotExist(err) {
+				t.Errorf("%s after the stop: %v, want it gone", file, err)
+			}
+		}
+		_, err := e.exec(t, "hostrun", "pwd")
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 125 {
+			t.Fatalf("hostrun pwd after the stop = %v, want exit 125", err)
+		}
+		e.expectNoHostrunnerProcess(t)
+	})
+}
+
+// addRule appends rule, YAML lines of one entry of the rules list, to the
+// workspace's rules file, as a human edits it on the host. The new file
+// replaces the old one by a rename, so no request reads it half-written.
+func (e env) addRule(t *testing.T, rule string) {
+	t.Helper()
+	file := filepath.Join(e.ws, ".devcontainer", "hostrunner-rules.yaml")
+	data, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := file + ".tmp"
+	if err := os.WriteFile(tmp, append(data, rule...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, file); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const (
+	// approvePrompt ends the block of an approval request the approval
+	// session shows.
+	approvePrompt = "answer [r]efuse [o]nce [s]ession stan[d]ing [a]dd rule [c]md [h]elp ? "
+	// approveWait bounds each wait for the approval session: for it to
+	// print, and for it to exit.
+	approveWait = 30 * time.Second
+)
+
+// lockedBuffer is a bytes.Buffer that the approval session's process
+// writes and the test reads at the same time.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+// Write appends p, for the process's stdout and stderr.
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+// String returns all written so far.
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// approvalSession is a `hostrunner approve --dir` of a runtime directory,
+// run as a human on the host runs it: the test types on its stdin and
+// reads what it prints.
+type approvalSession struct {
+	cmd   *exec.Cmd
+	in    io.WriteCloser
+	out   *lockedBuffer
+	seen  int           // how much of out the test has read
+	ended chan struct{} // closed once the process has exited
+}
+
+// startApproval starts an approval session for runtimeDir in the host
+// workspace, with the environment of the commands the test runs on the
+// host, and returns at once. The end of the test closes its input, which
+// ends it, and kills it if it has not ended within approveWait.
+func (e env) startApproval(t *testing.T, runtimeDir string) *approvalSession {
+	t.Helper()
+	cmd := exec.Command(filepath.Join(e.bin, "hostrunner"), "approve", "--dir", runtimeDir)
+	cmd.Dir, cmd.Env = e.ws, e.vars()
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &approvalSession{cmd: cmd, in: in, out: &lockedBuffer{}, ended: make(chan struct{})}
+	cmd.Stdout, cmd.Stderr = s.out, s.out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		defer close(s.ended)
+		_ = cmd.Wait()
+	}()
+	t.Cleanup(func() {
+		in.Close()
+		select {
+		case <-s.ended:
+		case <-time.After(approveWait):
+			_ = cmd.Process.Kill()
+			<-s.ended
+			t.Errorf("the approval session did not end once its input did; it printed %q", s.out.String())
+		}
+	})
+	return s
+}
+
+// waitFor waits up to approveWait until the session prints text after
+// what the test has read, and marks it read; a session that exits without
+// printing it fails the test at once.
+func (s *approvalSession) waitFor(t *testing.T, text string) {
+	t.Helper()
+	deadline := time.Now().Add(approveWait)
+	for {
+		exited := false
+		select {
+		case <-s.ended:
+			exited = true // all it printed is in out
+		default:
+		}
+		out := s.out.String()
+		if i := strings.Index(out[s.seen:], text); i >= 0 {
+			s.seen += i + len(text)
+			return
+		}
+		if exited || time.Now().After(deadline) {
+			t.Fatalf("the approval session did not print %q; it printed %q", text, out[s.seen:])
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// answer types line, and Enter, in the session.
+func (s *approvalSession) answer(t *testing.T, line string) {
+	t.Helper()
+	if _, err := io.WriteString(s.in, line+"\n"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// quit types quit in the session and waits up to approveWait until it has
+// exited.
+func (s *approvalSession) quit(t *testing.T) {
+	t.Helper()
+	s.answer(t, "quit")
+	select {
+	case <-s.ended:
+	case <-time.After(approveWait):
+		t.Fatalf("the approval session did not end on quit; it printed %q", s.out.String())
+	}
+}
+
+// processExitWait bounds how long a request process may take to exit
+// once hostrun has: it ends with its command, a moment later.
+const processExitWait = 5 * time.Second
+
+// hostrunnerProcesses returns the pids of the running processes whose
+// executable is the hostrunner the test built, but for those in except. It
+// reads /proc, so it runs on Linux only, like the rest of e2e.
+func (e env) hostrunnerProcesses(t *testing.T, except ...int) []int {
+	t.Helper()
+	want, err := filepath.EvalSymlinks(filepath.Join(e.bin, "hostrunner"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	exes, _ := filepath.Glob("/proc/[0-9]*/exe")
+	var pids []int
+	for _, exe := range exes {
+		pid, err := strconv.Atoi(filepath.Base(filepath.Dir(exe)))
+		if err != nil || slices.Contains(except, pid) {
+			continue
+		}
+		if got, err := os.Readlink(exe); err == nil && got == want {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+// expectNoHostrunnerProcess fails the test unless, within processExitWait,
+// no process of the hostrunner the test built runs on the host, but for
+// those in except (the approval session the test runs): in per-request mode
+// neither a daemon nor a request process stays between commands.
+func (e env) expectNoHostrunnerProcess(t *testing.T, except ...int) {
+	t.Helper()
+	eventually(t, processExitWait,
+		func() bool { return len(e.hostrunnerProcesses(t, except...)) == 0 },
+		func() string {
+			return fmt.Sprintf("hostrunner processes %v still run %v after the last command; want none in per-request mode",
+				e.hostrunnerProcesses(t, except...), processExitWait)
+		})
 }
 
 // expectNoDaemon fails the test when anything accepts connections on the

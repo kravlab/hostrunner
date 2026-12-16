@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # A process per request behind an activation socket

@@ -698,19 +698,19 @@ Besides its rules, a daemon has settings:
 | Key | Variable | Flag | Default | What it sets |
 |---|---|---|---|---|
 | `rules_file` | `HOSTRUNNER_RULES_FILE` | `--rules-file`, `--config` | `.devcontainer/hostrunner-rules.yaml` in the workspace, else `hostrun.yaml` there | its rules file |
-| `startup_timeout` | `HOSTRUNNER_STARTUP_TIMEOUT` | `--startup-timeout` | `30m` | how long it waits for its container to start |
-| `grace` | `HOSTRUNNER_GRACE` | `--grace` | `15s` | how long its container may be gone before it exits |
+| `startup_timeout` | `HOSTRUNNER_STARTUP_TIMEOUT` | `--startup-timeout` | `30m` | how long it waits for its container to start; with `process: per-request`, accepted and without effect |
+| `grace` | `HOSTRUNNER_GRACE` | `--grace` | `15s` | how long its container may be gone before it exits; with `process: per-request`, accepted and without effect |
 | `reread` | `HOSTRUNNER_REREAD` | `--reread`, `--no-reread` | `true` | whether it rereads the rules file by itself once it changes |
 | `poll_interval` | `HOSTRUNNER_POLL_INTERVAL` | `--poll-interval` | `2s` | how often it asks the container runtimes about its container and looks at the rules file; with `process: per-request`, how often the hub of the approval session looks at the rules file |
-| `stopped_inspection_max_age` | `HOSTRUNNER_STOPPED_INSPECTION_MAX_AGE` | `--stopped-inspection-max-age` | `0` | with the mount check, how old an inspection that found its container stopped may be before the check of a request inspects it again; `0` (also unset) means `poll_interval` |
+| `stopped_inspection_max_age` | `HOSTRUNNER_STOPPED_INSPECTION_MAX_AGE` | `--stopped-inspection-max-age` | `0` | with the mount check, how old an inspection that found its container stopped may be before the check of a request inspects it again; `0` (also unset) means `poll_interval`; with `process: per-request`, accepted and without effect |
 | `ask_timeout` | `HOSTRUNNER_ASK_TIMEOUT` | `--ask-timeout` | `10m` | how long an `--ask` request waits for an answer when hostrun sets no limit |
 | `request_timeout` | `HOSTRUNNER_REQUEST_TIMEOUT` | `--request-timeout` | `10s` | how long a new connection may take to send its request |
 | `mount_check` | `HOSTRUNNER_MOUNT_CHECK` | `--mount-check`, `--no-mount-check` | `true` | whether it checks that its container cannot write its configuration (see [Mount check](#mount-check)); not in the workspace settings file |
 | `id_label` | `HOSTRUNNER_ID_LABEL` | `--id-label <name=value>`, repeatable (also `restart`) | none | a label its containers must carry, as the devcontainer tooling's `--id-label`; replaces the default `devcontainer.local_folder` label (see [Container selector](#container-selector)); a list: a YAML sequence of strings in a settings file, a YAML flow sequence in the variable (`[example.app=agent, "a=b,c"]`) |
 | `config_file` | `HOSTRUNNER_CONFIG_FILE` | `--config-file` (also `restart`) | none | the devcontainer config whose containers it follows: the label `devcontainer.config_file=<path>` its containers must carry; a relative path is read against the workspace (see [Container selector](#container-selector)) |
 | `devcontainer_id` | `HOSTRUNNER_DEVCONTAINER_ID` | `--devcontainer-id` (also `restart`) | none | the devcontainer id (`${devcontainerId}`) its containers must have (see [Container selector](#container-selector)) |
-| `ready_timeout` | `HOSTRUNNER_READY_TIMEOUT` | `--ready-timeout` (`up` only) | `10s` | how long `up` waits for the daemon it starts to listen; with `process: shared`, for the whole add to the shared process; a shared process `up` starts waits for its first daemon for what remains of it |
-| `process` | `HOSTRUNNER_PROCESS` | `--process` | `shared` | whether `up` adds the daemon to the shared process of its build (`shared`, see [Shared process](#shared-process)) or starts it in a process of its own (`own`); in the arm, outside the allow |
+| `ready_timeout` | `HOSTRUNNER_READY_TIMEOUT` | `--ready-timeout` (`up` only) | `10s` | how long `up` waits for the daemon it starts to listen; with `process: shared`, for the whole add to the shared process; a shared process `up` starts waits for its first daemon for what remains of it; with `process: per-request`, for the activation socket to listen, its `systemctl` calls included |
+| `process` | `HOSTRUNNER_PROCESS` | `--process` | `shared` | whether `up` adds the daemon to the shared process of its build (`shared`, see [Shared process](#shared-process)), starts it in a process of its own (`own`), or starts no daemon and has the user systemd start a process for each request (`per-request`, see [Process per request](#process-per-request)); in the arm, outside the allow |
 
 `hostrunner stop`, `restart` and `approve` have settings of their own:
 
@@ -1114,6 +1114,20 @@ a container start: in `initializeCommand` (no terminal), a daemon
 running commands makes it fail, and with it `devcontainer up`, unless
 `--kill` or `--wait` is given.
 
+With `process: per-request` (see [Process per
+request](#process-per-request)) there is no daemon: the activation socket
+stays until it is stopped or the login session ends, whether or not its
+container runs. `stop`, `restart`, `up --restart`, `--dir`, `--all` and
+`--choose` find it as they find a daemon. Requests running are listed
+(`<dir> runs N requests`) and asked about as a daemon's commands are:
+`w` lets them finish, `k` kills them. A stop stops the socket, so a new
+`hostrun` fails with 125 as with no daemon; it removes the units and the
+files beside the runtime directory, standing approvals included, and
+stops the hub of an approval session serving it, first printing how
+many standing and session approvals end. `restart` creates the
+activation socket again with the settings of its workspace as they are
+now; `up --restart` stops it as a stop does and runs `up` in its place.
+
 A daemon of an older hostrunner, which cannot be asked to stop, is
 stopped by SIGTERM, which kills what it runs (`k` or `--kill`; `--wait`
 is refused), once the process on its socket is the user's
@@ -1165,6 +1179,66 @@ process.
 
 The accepted risk of sharing one process is in
 [Limitations](#limitations).
+
+### Process per request
+
+`process: per-request` (in a settings file,
+`HOSTRUNNER_PROCESS=per-request`, or `--process per-request` on `up`)
+runs no daemon, so no hostrunner process stays on the host between
+commands: `hostrunner up` has the user systemd hold the devcontainer's
+socket, and each connection starts a request process of the same build
+as that `up`, which serves the one request as a daemon would, with the
+environment of that `up`, and ends with it.
+
+It needs a user systemd: `XDG_RUNTIME_DIR` set and `systemctl --user`
+answering. `up` fails when it cannot create the units or start the
+socket; it never falls back to a daemon. It writes two units into
+`$XDG_RUNTIME_DIR/systemd/user`, named by the first 16 hex digits of the
+SHA-256 of the runtime directory's path:
+
+- `hostrunner-<digest>.socket`, the activation socket: it listens on the
+  devcontainer's socket in the runtime directory, owner-only, accepts
+  each connection itself (`Accept=yes`) and removes the socket file when
+  it stops;
+- `hostrunner-<digest>@.service`, the template of the request process
+  (`hostrunner request --runtime-dir <dir>`), one instance per
+  connection.
+
+Then it reloads the user service manager and starts the socket, all
+within `ready_timeout`. The units end with the login session. Beside the
+runtime directory, out of the container's reach, `up` keeps the
+environment it ran with (`<dir>.env`), the arm record (`<dir>.arm.json`)
+and the copy of the last allowed rules (`<dir>.rules.yaml`, which
+`hostrunner allow` also writes); standing approvals go into
+`<dir>.standing.json`.
+
+Each request process reads the allow and, with `reread: true` (the
+default), the rules file; with `reread: false` it serves the rules `up`
+armed with. When the rules file holds an edit not allowed, it serves the
+copy of the last allowed rules, with the warning a daemon gives, and
+records the request for `hostrunner allow`; without an allowed copy it
+refuses with 126. It runs the [mount check](#mount-check) itself, looking
+for the armed container at each request; with none running, the request
+is refused as before a daemon attaches. It appends to `daemon.log` in the
+runtime directory, each line with its `request_pid`.
+
+`--ask` needs an approval session (see [Approvals on the
+host](#approvals-on-the-host)): `hostrunner approve` serves an activation
+socket as it serves a daemon, and the request processes ask it.
+
+Of the settings, `startup_timeout`, `grace` and
+`stopped_inspection_max_age` are accepted and have no effect (each request
+inspects the containers afresh); `poll_interval` sets only how often the
+approval session rereads the rules file; `ready_timeout` bounds the wait
+of `up` for the socket. `rules_file`, `reread`, `ask_timeout`,
+`request_timeout`, `mount_check` and the container selector (`id_label`,
+`config_file`, `devcontainer_id`) apply to each request as to a daemon.
+
+Changing `process` to `per-request` needs no new allow: on the next `up`
+a running daemon steps aside and `up` installs the activation socket in
+its place. Changing it back, `up` stops the activation socket as a drain
+(running requests finish), removes its units and files, then starts the
+daemon.
 
 ## Rules
 
