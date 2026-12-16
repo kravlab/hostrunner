@@ -822,3 +822,22 @@ for any failure the live e2e shows.
 
 `code-review`, `review-feedback`, `golang-how-to` (with
 `golang-testing`), `debugging` for any failure.
+
+## Review
+- Branch: `feat/daemonless-mode`
+- Fixed point: `1cf033e`
+- Reviewed commit: `ccc045a`
+- Fix decision: Fix all confirmed findings
+- Fix commits: `278e773`
+
+## Decided in the review
+
+- The e2e cleanup `stopActivation` (`hostrunner stop --dir … --kill`,
+  in place of removing the units and files by hand) was not asked for
+  by #179. It is kept: the comment of the code it replaced called the
+  hand removal a stand-in until hostrunner had a stop command.
+- The bodies of #179 and #174 said `poll_interval` has no effect with
+  `per-request`, and #174 named "ADR 0011 (proposed)". Both bodies now
+  say what the README says: `poll_interval` only sets how often an
+  approval session's hub rereads the rules file; the ADR is 0014,
+  accepted.
