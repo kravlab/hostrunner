@@ -27,7 +27,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -37,12 +36,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/kravlab/hostrunner/internal/activation"
+	"github.com/kravlab/hostrunner/internal/approval/approvaltest"
 	"github.com/kravlab/hostrunner/internal/launch"
 	"github.com/kravlab/hostrunner/internal/testbin"
 	"github.com/kravlab/hostrunner/internal/transport"
@@ -1217,8 +1216,9 @@ func testTwoConfigs(t *testing.T, e env, refused bool) {
 // runs host commands, returning their output and exit code, with no daemon,
 // and `up` left the activation socket, active, and its template service in the
 // user unit directory; `--ask` reaches an approval session; a rules edit is
-// served once allowed, the allowed rules until then; `hostrunner stop`
-// removes the activation socket and its units. No hostrunner process stays
+// served once allowed, the allowed rules until then; `hostrunner stop
+// --wait` lets a running command finish and removes the activation socket,
+// its units and the files beside the runtime directory. No hostrunner process stays
 // on the host between commands but the test's approval session.
 func testPerRequest(t *testing.T, e env) {
 	t.Cleanup(func() { e.cleanUp(t) })
@@ -1265,7 +1265,7 @@ func testPerRequest(t *testing.T, e env) {
 
 	t.Run("hostrun --ask runs a command the approval session approves", func(t *testing.T) {
 		s := e.startApproval(t, runtimeDir)
-		s.waitFor(t, "waiting for requests")
+		s.WaitFor("waiting for requests")
 		type result struct {
 			out string
 			err error
@@ -1275,8 +1275,8 @@ func testPerRequest(t *testing.T, e env) {
 			out, err := e.exec(t, "hostrun", "--ask", "id", "-u")
 			done <- result{out, err}
 		}()
-		s.waitFor(t, approvePrompt)
-		s.answer(t, "o")
+		s.WaitFor(approvaltest.Prompt)
+		s.Answer("o")
 		r := <-done
 		if r.err != nil {
 			t.Fatalf("hostrun --ask id -u: %v", r.err)
@@ -1284,8 +1284,8 @@ func testPerRequest(t *testing.T, e env) {
 		if got, want := strings.TrimSpace(r.out), strconv.Itoa(os.Getuid()); got != want {
 			t.Fatalf("hostrun --ask id -u output = %q, want %q", got, want)
 		}
-		e.expectNoHostrunnerProcess(t, s.cmd.Process.Pid)
-		s.quit(t)
+		e.expectNoHostrunnerProcess(t, s.Pid())
+		s.Quit()
 		e.expectNoHostrunnerProcess(t)
 	})
 
@@ -1320,15 +1320,48 @@ func testPerRequest(t *testing.T, e env) {
 		e.expectNoHostrunnerProcess(t)
 	})
 
-	t.Run("a stop removes the activation socket and its units", func(t *testing.T) {
+	t.Run("a stop drains a running command and removes the activation socket, its units and the files beside the runtime directory", func(t *testing.T) {
+		// up wrote these; the stop must remove them, as the README says.
+		upFiles := []string{activation.EnvFile(runtimeDir), activation.RecordFile(runtimeDir), activation.RulesCopyFile(runtimeDir)}
+		for _, file := range upFiles {
+			if _, err := os.Stat(file); err != nil {
+				t.Fatalf("%s before the stop: %v, want it written by up", file, err)
+			}
+		}
+		// A command still running when the stop comes: --wait returns only
+		// once its request process has ended, and the command finishes.
+		type result struct {
+			out string
+			err error
+		}
+		done := make(chan result, 1)
+		go func() {
+			out, err := e.exec(t, "hostrun", "sh", "-c", "sleep 5; echo drained")
+			done <- result{out, err}
+		}()
+		eventually(t, approveWait, func() bool { return len(e.hostrunnerProcesses(t)) > 0 },
+			func() string { return "no request process started for the running command" })
 		if _, err := run(t, e.vars(), filepath.Join(e.bin, "hostrunner"), "stop", "--dir", runtimeDir, "--wait"); err != nil {
 			t.Fatalf("hostrunner stop: %v", err)
 		}
-		for _, file := range []string{
+		if pids := e.hostrunnerProcesses(t); len(pids) > 0 {
+			t.Errorf("hostrunner stop --wait returned while hostrunner processes %v still ran; want it to wait for the running request", pids)
+		}
+		select {
+		case r := <-done:
+			if r.err != nil || r.out != "drained\n" {
+				t.Errorf("the command running during the stop = %q, %v; want %q and exit 0", r.out, r.err, "drained\n")
+			}
+		case <-time.After(approveWait):
+			t.Fatalf("the command running during the stop did not finish within %v", approveWait)
+		}
+		for _, file := range append([]string{
 			filepath.Join(unitDir, activation.SocketUnit(runtimeDir)),
 			filepath.Join(unitDir, activation.ServiceUnit(runtimeDir)),
 			filepath.Join(runtimeDir, "hostrunner.sock"),
-		} {
+			activation.StandingFile(runtimeDir),
+			activation.StandingLockFile(runtimeDir),
+		}, upFiles...) {
 			if _, err := os.Stat(file); !os.IsNotExist(err) {
 				t.Errorf("%s after the stop: %v, want it gone", file, err)
 			}
@@ -1361,124 +1394,19 @@ func (e env) addRule(t *testing.T, rule string) {
 	}
 }
 
-const (
-	// approvePrompt ends the block of an approval request the approval
-	// session shows.
-	approvePrompt = "answer [r]efuse [o]nce [s]ession stan[d]ing [a]dd rule [c]md [h]elp ? "
-	// approveWait bounds each wait for the approval session: for it to
-	// print, and for it to exit.
-	approveWait = 30 * time.Second
-)
-
-// lockedBuffer is a bytes.Buffer that the approval session's process
-// writes and the test reads at the same time.
-type lockedBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-// Write appends p, for the process's stdout and stderr.
-func (b *lockedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-// String returns all written so far.
-func (b *lockedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-// approvalSession is a `hostrunner approve --dir` of a runtime directory,
-// run as a human on the host runs it: the test types on its stdin and
-// reads what it prints.
-type approvalSession struct {
-	cmd   *exec.Cmd
-	in    io.WriteCloser
-	out   *lockedBuffer
-	seen  int           // how much of out the test has read
-	ended chan struct{} // closed once the process has exited
-}
+// approveWait bounds each wait for the approval session: for it to print,
+// and for it to exit.
+const approveWait = 30 * time.Second
 
 // startApproval starts an approval session for runtimeDir in the host
 // workspace, with the environment of the commands the test runs on the
 // host, and returns at once. The end of the test closes its input, which
 // ends it, and kills it if it has not ended within approveWait.
-func (e env) startApproval(t *testing.T, runtimeDir string) *approvalSession {
+func (e env) startApproval(t *testing.T, runtimeDir string) *approvaltest.Session {
 	t.Helper()
 	cmd := exec.Command(filepath.Join(e.bin, "hostrunner"), "approve", "--dir", runtimeDir)
 	cmd.Dir, cmd.Env = e.ws, e.vars()
-	in, err := cmd.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := &approvalSession{cmd: cmd, in: in, out: &lockedBuffer{}, ended: make(chan struct{})}
-	cmd.Stdout, cmd.Stderr = s.out, s.out
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	go func() {
-		defer close(s.ended)
-		_ = cmd.Wait()
-	}()
-	t.Cleanup(func() {
-		in.Close()
-		select {
-		case <-s.ended:
-		case <-time.After(approveWait):
-			_ = cmd.Process.Kill()
-			<-s.ended
-			t.Errorf("the approval session did not end once its input did; it printed %q", s.out.String())
-		}
-	})
-	return s
-}
-
-// waitFor waits up to approveWait until the session prints text after
-// what the test has read, and marks it read; a session that exits without
-// printing it fails the test at once.
-func (s *approvalSession) waitFor(t *testing.T, text string) {
-	t.Helper()
-	deadline := time.Now().Add(approveWait)
-	for {
-		exited := false
-		select {
-		case <-s.ended:
-			exited = true // all it printed is in out
-		default:
-		}
-		out := s.out.String()
-		if i := strings.Index(out[s.seen:], text); i >= 0 {
-			s.seen += i + len(text)
-			return
-		}
-		if exited || time.Now().After(deadline) {
-			t.Fatalf("the approval session did not print %q; it printed %q", text, out[s.seen:])
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-}
-
-// answer types line, and Enter, in the session.
-func (s *approvalSession) answer(t *testing.T, line string) {
-	t.Helper()
-	if _, err := io.WriteString(s.in, line+"\n"); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// quit types quit in the session and waits up to approveWait until it has
-// exited.
-func (s *approvalSession) quit(t *testing.T) {
-	t.Helper()
-	s.answer(t, "quit")
-	select {
-	case <-s.ended:
-	case <-time.After(approveWait):
-		t.Fatalf("the approval session did not end on quit; it printed %q", s.out.String())
-	}
+	return approvaltest.Start(t, cmd, approveWait)
 }
 
 // processExitWait bounds how long a request process may take to exit

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,115 +9,31 @@ import (
 	"time"
 
 	"github.com/kravlab/hostrunner/internal/allow"
+	"github.com/kravlab/hostrunner/internal/approval/approvaltest"
 	"github.com/kravlab/hostrunner/internal/daemon"
 	"github.com/kravlab/hostrunner/internal/launch"
 	"github.com/kravlab/hostrunner/internal/protocol"
 	"github.com/kravlab/hostrunner/internal/rules"
 )
 
-// approveSession is a `hostrunner approve --dir` of the runtime directory
-// of a perRequest, run as a process of its own as a human on the host runs
-// it: the test types on its stdin and reads what it prints.
-type approveSession struct {
-	t     *testing.T
-	in    io.WriteCloser
-	out   *lockedBuffer
-	seen  int           // how much of out the test has read
-	ended chan struct{} // closed once the process has exited, err set
-	err   error         // what waiting for the process returned
-}
-
-// approvePrompt ends the block of an approval request the session shows.
-const approvePrompt = "answer [r]efuse [o]nce [s]ession stan[d]ing [a]dd rule [c]md [h]elp ? "
-
 // approve starts an approval session for the runtime directory of p (see
 // startApprove) and waits until it serves it.
-func (p *perRequest) approve() *approveSession {
+func (p *perRequest) approve() *approvaltest.Session {
 	p.t.Helper()
 	s := p.startApprove()
-	s.waitFor("waiting for requests")
+	s.WaitFor("waiting for requests")
 	return s
 }
 
-// startApprove starts an approval session for the runtime directory of p,
-// with the environment of up, and returns at once. The session ends once
-// its input does, which the end of the test closes.
-func (p *perRequest) startApprove() *approveSession {
+// startApprove starts a `hostrunner approve --dir` of the runtime
+// directory of p, with the environment of up, as a process of its own as a
+// human on the host runs it, and returns at once. The session ends once its
+// input does, which the end of the test closes.
+func (p *perRequest) startApprove() *approvaltest.Session {
 	p.t.Helper()
 	cmd := exec.Command(filepath.Join(p.bin, "hostrunner"), "approve", "--dir", p.dir)
 	cmd.Dir, cmd.Env = p.workspace, append(os.Environ(), p.upEnv...)
-	in, err := cmd.StdinPipe()
-	if err != nil {
-		p.t.Fatal(err)
-	}
-	s := &approveSession{t: p.t, in: in, out: &lockedBuffer{}, ended: make(chan struct{})}
-	cmd.Stdout, cmd.Stderr = s.out, s.out
-	if err := cmd.Start(); err != nil {
-		p.t.Fatal(err)
-	}
-	go func() {
-		defer close(s.ended)
-		s.err = cmd.Wait()
-	}()
-	p.t.Cleanup(func() {
-		in.Close()
-		select {
-		case <-s.ended:
-		case <-time.After(requestStepTimeout):
-			_ = cmd.Process.Kill()
-			<-s.ended
-			p.t.Errorf("the approval session did not end once its input did; it printed %q", s.out.String())
-		}
-	})
-	return s
-}
-
-// waitFor waits until the session prints text after what the test has
-// read, and returns what it printed up to the end of text; a session that
-// exits without printing it fails the test at once.
-func (s *approveSession) waitFor(text string) string {
-	s.t.Helper()
-	for deadline := time.Now().Add(requestStepTimeout); ; time.Sleep(10 * time.Millisecond) {
-		select {
-		case <-s.ended:
-			deadline = time.Time{} // all it printed is in out
-		default:
-		}
-		out := s.out.String()
-		if i := strings.Index(out[s.seen:], text); i >= 0 {
-			got := out[s.seen : s.seen+i+len(text)]
-			s.seen += i + len(text)
-			return got
-		}
-		if time.Now().After(deadline) {
-			s.t.Fatalf("the approval session did not print %q; it printed %q", text, out[s.seen:])
-		}
-	}
-}
-
-// answer types line, and Enter, in the session.
-func (s *approveSession) answer(line string) {
-	s.t.Helper()
-	if _, err := io.WriteString(s.in, line+"\n"); err != nil {
-		s.t.Fatal(err)
-	}
-}
-
-// quit ends the session, typing quit, and waits until it has exited.
-func (s *approveSession) quit() {
-	s.t.Helper()
-	s.answer("quit")
-	s.waitEnded()
-}
-
-// waitEnded waits until the session has exited.
-func (s *approveSession) waitEnded() {
-	s.t.Helper()
-	select {
-	case <-s.ended:
-	case <-time.After(requestStepTimeout):
-		s.t.Fatalf("the approval session did not end; it printed %q", s.out.String())
-	}
+	return approvaltest.Start(p.t, cmd, requestStepTimeout)
 }
 
 // A standing approval granted in the approval session of an activation
@@ -132,8 +47,8 @@ func TestStandingApprovalLetsTheSameCommandThroughInLaterRequestProcessesUntilAS
 	p.up()
 	s := p.approve()
 	asked := p.runInBackground("--ask", "touch", "marker")
-	s.waitFor(approvePrompt)
-	s.answer("d")
+	s.WaitFor(approvaltest.Prompt)
+	s.Answer("d")
 	if r := <-asked; r.code != 0 {
 		t.Fatalf("the request approved as standing: got %d, %q, %q; want 0", r.code, r.stdout, r.stderr)
 	}
@@ -151,7 +66,7 @@ func TestStandingApprovalLetsTheSameCommandThroughInLaterRequestProcessesUntilAS
 		}
 	}
 	ranAgain("while the session serves")
-	s.quit()
+	s.Quit()
 	ranAgain("once the session quit")
 
 	p.stop()
@@ -173,11 +88,11 @@ func TestASecondApprovalSessionTakesOverAndGetsTheRequests(t *testing.T) {
 	first := p.approve()
 	second := p.approveTakingOver()
 
-	first.waitFor("taken over by another session\n")
-	first.waitEnded()
+	first.WaitFor("taken over by another session\n")
+	first.WaitEnded()
 	asked := p.runInBackground("--ask", "touch", "marker")
-	second.waitFor(approvePrompt)
-	second.answer("o")
+	second.WaitFor(approvaltest.Prompt)
+	second.Answer("o")
 	if r := <-asked; r.code != 0 {
 		t.Fatalf("the request: got %d, %q, %q; want it approved by the second session", r.code, r.stdout, r.stderr)
 	}
@@ -198,10 +113,10 @@ func TestARuleAddedFromTheSessionIsServedByLaterRequestProcesses(t *testing.T) {
 	p.up()
 	s := p.approve()
 	asked := p.runInBackground("--ask", "touch", "marker")
-	s.waitFor(approvePrompt)
-	s.answer("a")
-	s.waitFor("[w]rite [e]dit in $EDITOR [c]ancel ? ")
-	s.answer("w")
+	s.WaitFor(approvaltest.Prompt)
+	s.Answer("a")
+	s.WaitFor("[w]rite [e]dit in $EDITOR [c]ancel ? ")
+	s.Answer("w")
 	if r := <-asked; r.code != 0 || !strings.Contains(r.stderr, "hostrun: approved on the host: rule added\n") {
 		t.Fatalf("the request answered by adding a rule: got %d, %q, %q; want it run under the rule added", r.code, r.stdout, r.stderr)
 	}
@@ -226,11 +141,11 @@ func TestARuleAddedWithoutRereadIsNotReread(t *testing.T) {
 	p.up()
 	s := p.approve()
 	asked := p.runInBackground("--ask", "touch", "marker")
-	s.waitFor(approvePrompt)
-	s.answer("a")
-	s.waitFor("[w]rite [e]dit in $EDITOR [c]ancel ? ")
-	s.answer("w")
-	s.waitFor("rule added, but the daemon kept its old rules: this daemon does not reread its rules")
+	s.WaitFor(approvaltest.Prompt)
+	s.Answer("a")
+	s.WaitFor("[w]rite [e]dit in $EDITOR [c]ancel ? ")
+	s.Answer("w")
+	s.WaitFor("rule added, but the daemon kept its old rules: this daemon does not reread its rules")
 	if r := <-asked; r.code != 0 || !strings.Contains(r.stderr, "hostrun: approved on the host: this request only\n") {
 		t.Fatalf("the request answered by adding a rule: got %d, %q, %q; want it run once", r.code, r.stdout, r.stderr)
 	}
@@ -253,10 +168,10 @@ func TestTheApprovalSessionIsToldOfEditsNotAllowed(t *testing.T) {
 		t.Fatalf("a request over the edit not allowed: got %d, %q; want it to run, with the warning of a change not allowed", code, stderr)
 	}
 	s := p.approve()
-	s.waitFor("the rules file changed (digest " + rules.ContentDigest([]byte(first)) + "), but the change is not allowed")
+	s.WaitFor("the rules file changed (digest " + rules.ContentDigest([]byte(first)) + "), but the change is not allowed")
 	second := first + "  - command: id\n    args: none\n"
 	p.writeRules(second)
-	s.waitFor("the rules file changed (digest " + rules.ContentDigest([]byte(second)) + "), but the change is not allowed")
+	s.WaitFor("the rules file changed (digest " + rules.ContentDigest([]byte(second)) + "), but the change is not allowed")
 	data, err := os.ReadFile(filepath.Join(p.dir, launch.LogName))
 	if err != nil {
 		t.Fatal(err)
@@ -314,8 +229,8 @@ func TestUpPerRequestAgainWhileAnApprovalSessionServesSucceeds(t *testing.T) {
 	}
 
 	asked := p.runInBackground("--ask", "touch", "marker")
-	s.waitFor(approvePrompt)
-	s.answer("o")
+	s.WaitFor(approvaltest.Prompt)
+	s.Answer("o")
 	if r := <-asked; r.code != 0 {
 		t.Fatalf("the request after the second up: got %d, %q, %q; want it approved by the session", r.code, r.stdout, r.stderr)
 	}
@@ -341,12 +256,12 @@ func TestUpOwnOverAnActivationSocketWhileAnApprovalSessionServesStartsTheDaemon(
 	p.waitMountChecked()
 	// The session finds the daemon on its next poll; a request before that
 	// is refused for want of a session serving it.
-	s.waitFor("the daemon ended: waiting for the next one")
-	s.waitFor("serving " + p.workspace)
+	s.WaitFor("the daemon ended: waiting for the next one")
+	s.WaitFor("serving " + p.workspace)
 
 	asked := p.runInBackground("--ask", "touch", "marker")
-	s.waitFor(approvePrompt)
-	s.answer("o")
+	s.WaitFor(approvaltest.Prompt)
+	s.Answer("o")
 	if r := <-asked; r.code != 0 {
 		t.Fatalf("the request to the daemon: got %d, %q, %q; want it approved by the session", r.code, r.stdout, r.stderr)
 	}
@@ -371,11 +286,11 @@ func (p *perRequest) waitMountChecked() {
 // approveTakingOver starts an approval session for the runtime directory
 // of p, which another session serves, as approve does, answers yes to
 // taking it over, and waits until it serves it.
-func (p *perRequest) approveTakingOver() *approveSession {
+func (p *perRequest) approveTakingOver() *approvaltest.Session {
 	p.t.Helper()
 	s := p.startApprove()
-	s.waitFor("Take over? [y/N] ")
-	s.answer("y")
-	s.waitFor("waiting for requests")
+	s.WaitFor("Take over? [y/N] ")
+	s.Answer("y")
+	s.WaitFor("waiting for requests")
 	return s
 }
