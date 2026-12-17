@@ -29,7 +29,8 @@ const (
 	mountUnreadableMessageForm  = "the daemon cannot read the mounts of %s to check them: every command is refused"
 	mountUncheckableMessageForm = "the daemon cannot check the mounts of %s: every command is refused"
 	mountWritableMessageForm    = "%s can write %s, so it could change the daemon's configuration: every command is refused until it is mounted read-only"
-	mountReachableMessageForm   = "%s can reach %s, which holds the files the request process runs with (its environment, arm record, rules copy): every command is refused until no mount reaches it"
+	mountReachableMessageForm   = "%s can reach %s, which holds the files the request process runs with " +
+		"(its environment, arm record, rules copy): every command is refused until no mount reaches it"
 	// Of a failed mount requirement: the container, the container path,
 	// then the rule.
 	mountNotMountedMessageForm  = "%s does not have %s as a mount point of its own, which rule %q requires: the command is refused until it is mounted"
@@ -260,7 +261,7 @@ type mountFailureKind string
 // Reasons a mount check fails.
 const (
 	mountWritable    mountFailureKind = "writable"      // a container can write a protected path (mountcheck.WritableError)
-	mountReachable   mountFailureKind = "reachable"     // a container can reach a path the request process reads from (mountcheck.ReachableError)
+	mountReachable   mountFailureKind = "reachable"     // a request process path is reachable (mountcheck.ReachableError)
 	mountUnreadable  mountFailureKind = "unreadable"    // a container's mounts cannot be read (mountcheck.UnreadableError)
 	mountNotMounted  mountFailureKind = "not mounted"   // a required path is not a mount of its own (mountcheck.NotMountedError)
 	mountNotReadOnly mountFailureKind = "not read-only" // a container can write a path required read-only (mountcheck.ReadOnlyRequirementError)
@@ -316,9 +317,9 @@ const (
 type mountFailureKey struct {
 	stage         mountStage
 	kind          mountFailureKind
-	container     string // the container ID, of a writable, reachable, unreadable or uncheckable container or one failing a mount requirement
+	container     string // the ID of the failing container
 	name          string // the name of that container; "" when it has none or the failure names no container
-	containerPath string // where in the container a protected path is writable or a path of the request process is reachable, or a mount requirement fails
+	containerPath string // the container path that is writable, reachable, or fails a mount requirement
 	// rule is the rule whose mount requirements failed, for a failure of
 	// the requirements stage; "" otherwise.
 	rule string
@@ -409,14 +410,25 @@ func failureKey(failure error, stage mountStage, rule string) mountFailureKey {
 // to its hub (protocol.MountCheckFailed.Key); its stage and rule go in
 // MountCheckFailed.Rule (see relayedKey).
 func (k mountFailureKey) wire() *protocol.MountFailureKey {
-	return &protocol.MountFailureKey{Reason: string(k.kind), Container: k.container, Name: k.name, ContainerPath: k.containerPath}
+	return &protocol.MountFailureKey{
+		Reason:        string(k.kind),
+		Container:     k.container,
+		Name:          k.name,
+		ContainerPath: k.containerPath,
+	}
 }
 
 // relayedKey returns the key of m, a failure a request process forwarded
 // to its hub with its key (see wire): of the requirements stage of m.Rule
 // when it names one, of the protected paths otherwise.
 func relayedKey(m protocol.MountCheckFailed) mountFailureKey {
-	key := mountFailureKey{kind: mountFailureKind(m.Key.Reason), container: m.Key.Container, name: m.Key.Name, containerPath: m.Key.ContainerPath, rule: m.Rule}
+	key := mountFailureKey{
+		kind:          mountFailureKind(m.Key.Reason),
+		container:     m.Key.Container,
+		name:          m.Key.Name,
+		containerPath: m.Key.ContainerPath,
+		rule:          m.Rule,
+	}
 	if m.Rule != "" {
 		key.stage = stageRequirements
 	}
@@ -747,7 +759,10 @@ func (m *mountState) record(f *recordedFailure, seq uint64, failure error, stage
 	switch {
 	case !m.recordKey(f, seq, key, failed):
 	case failure != nil:
-		m.approvals.tellHub(protocol.FrameMountCheckFailed, protocol.MountCheckFailed{Error: failed, Rule: key.rule, Key: key.wire()})
+		m.approvals.tellHub(
+			protocol.FrameMountCheckFailed,
+			protocol.MountCheckFailed{Error: failed, Rule: key.rule, Key: key.wire()},
+		)
 	default:
 		m.approvals.tellHub(protocol.FrameMountCheckPassed, protocol.MountCheckPassed{Rule: rule})
 	}
@@ -871,7 +886,10 @@ func (m *mountState) relayAttach() {
 	case !r.checked:
 	case r.failure != nil:
 		key := failureKey(r.failure, stageProtected, "")
-		m.approvals.tellHub(protocol.FrameMountCheckFailed, protocol.MountCheckFailed{Error: r.failure.Error(), Key: key.wire(), Attach: true})
+		m.approvals.tellHub(
+			protocol.FrameMountCheckFailed,
+			protocol.MountCheckFailed{Error: r.failure.Error(), Key: key.wire(), Attach: true},
+		)
 	default:
 		m.approvals.tellHub(protocol.FrameMountCheckPassed, protocol.MountCheckPassed{Attach: true})
 	}

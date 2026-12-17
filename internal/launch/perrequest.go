@@ -65,7 +65,10 @@ func (p *Prepared) stepAsideDaemon(ctx context.Context) error {
 	case armed.Hub:
 		return nil
 	case !armed.Restart:
-		return fmt.Errorf("the daemon on %s did not step aside for process: per-request; stop it and retry", hostterm.Display(socket))
+		return fmt.Errorf(
+			"the daemon on %s did not step aside for process: per-request; stop it and retry",
+			hostterm.Display(socket),
+		)
 	}
 	if err := WaitStopped(ctx, socket, cfg.ReadyTimeout); err != nil {
 		return fmt.Errorf("%w after stepping aside", err)
@@ -108,7 +111,11 @@ func (p *Prepared) stopHub(ctx context.Context) error {
 		return fmt.Errorf("stop the hub of the approval session on %s: %w", hostterm.Display(socket), err)
 	}
 	if WaitStopped(ctx, socket, cfg.StopTimeout) != nil {
-		return fmt.Errorf("the hub of the approval session on %s did not stop within the stop timeout, %v", hostterm.Display(socket), cfg.StopTimeout)
+		return fmt.Errorf(
+			"the hub of the approval session on %s did not stop within the stop timeout, %v",
+			hostterm.Display(socket),
+			cfg.StopTimeout,
+		)
 	}
 	return nil
 }
@@ -154,7 +161,7 @@ func confirmStop(conn net.Conn) error {
 // socket to look for). It connects to nothing. A lookup that fails is an
 // error.
 func (p *Prepared) installedActivationSocket() (ActivationSocket, bool, error) {
-	unitDir, ok := activation.UserUnitDir(os.Getenv)
+	unitDir, ok := activation.UserUnitDir(p.cfg.getenv())
 	if !ok {
 		return ActivationSocket{}, false, nil
 	}
@@ -166,30 +173,26 @@ func (p *Prepared) installedActivationSocket() (ActivationSocket, bool, error) {
 	return a, found, err
 }
 
-// upPerRequest is UpLocked with process: per-request (ADR 0014): no daemon
-// is started or armed. It installs the client, writes the environment file
-// (cfg.Environ, see Config), the arm record (see activation.Record), which
-// holds the content of the rules validated, and the copy of those rules as
-// the last allowed (see activation.RulesCopyFile) beside cfg.Dir as the
-// allow store keys it (allow.Canonical, so that a cfg.Dir reached through a
-// symbolic link has its files where the request processes and
-// `hostrunner allow` look for them), and the .socket unit file and its
-// template service, named by that canonical path too so that every spelling
-// of the directory names the same units, into the unit directory of the user
-// service manager (see activation.InstallUnits); then
-// it reloads the manager, asks it whether the activation socket is active
-// (see socketActive) and, when it is not, removes the standing approvals
-// file and its lock file beside cfg.Dir (see activation.RemoveStanding): they
-// end with the activation socket (ADR 0014), and one stopped outside
-// hostrunner, or whose stop was interrupted, may have left them, which a
-// stop of hostrunner removes (see activation.RemoveFiles) only when it
-// finishes; an activation socket that is active, which a second `up` finds,
-// keeps them. Then it starts the activation socket and waits until the
-// socket exists, all within one deadline, cfg.ReadyTimeout from when it
-// reloads. It does not look for a daemon serving cfg.Dir: UpLocked made one
-// step aside before (see stepAsideDaemon), and restart stopped it. It makes no
-// connection to the socket, which would start a request process. Each step
-// that fails fails it, named in the error; it never falls back to a daemon.
+// upPerRequest is UpLocked for process: per-request (ADR 0014): it starts
+// and arms no daemon. It installs the client and writes, beside cfg.Dir at
+// its canonical path (allow.Canonical), the environment file, the arm record
+// with the validated rules, and the copy of those rules as the last allowed;
+// it installs the .socket unit and its template service, named by the same
+// path, into the user service manager's unit directory. The canonical path
+// makes every spelling of the directory, symbolic links included, find the
+// same files and units.
+//
+// It then reloads the manager. When the activation socket is not active, it
+// removes the standing approvals and their lock file: they end with the
+// socket, and a socket stopped outside hostrunner, or whose stop was
+// interrupted, may have left them. An active socket, which a second `up`
+// finds, keeps them.
+//
+// Finally it starts the socket and waits until it exists, within
+// cfg.ReadyTimeout from the reload. It never connects to the socket, which
+// would start a request process, and never looks for a daemon: UpLocked
+// stepped one aside, or restart stopped it. A step that fails fails it,
+// named in the error; it never falls back to a daemon.
 func (p *Prepared) upPerRequest(ctx context.Context) error {
 	cfg, socket := p.cfg, p.socket
 	if err := installClient(cfg.Client, cfg.Dir); err != nil {
@@ -211,7 +214,7 @@ func (p *Prepared) upPerRequest(ctx context.Context) error {
 		RulesDigest: p.digest,
 		Rules:       p.content,
 		Settings:    cfg.Settings.ArmSettings(),
-		ServeArgs:   serveArgs(cfg, socket)[1:], // without the subcommand
+		ServeArgs:   ServeArgs(cfg, socket)[1:], // without the subcommand
 
 		Workspace:          cfg.Workspace,
 		ContainerWorkspace: cfg.ContainerWorkspace,
@@ -223,7 +226,7 @@ func (p *Prepared) upPerRequest(ctx context.Context) error {
 	if err := activation.WriteRulesCopy(activation.RulesCopyFile(base), p.digest, p.content); err != nil {
 		return fmt.Errorf("write the copy of the allowed rules: %w", err)
 	}
-	unitDir, err := activation.UnitDir(os.Getenv("XDG_RUNTIME_DIR"))
+	unitDir, err := activation.UnitDir(cfg.getenv()("XDG_RUNTIME_DIR"))
 	if err != nil {
 		return fmt.Errorf("write the units: %w", err)
 	}
@@ -232,7 +235,7 @@ func (p *Prepared) upPerRequest(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, cfg.ReadyTimeout)
 	defer cancel()
-	ready := readyTimeoutOf(cfg.ReadyTimeout)
+	ready := namedTimeout{name: "the ready timeout", d: cfg.ReadyTimeout}
 	if _, err := systemctl(ctx, ready, "daemon-reload"); err != nil {
 		return fmt.Errorf("reload the user service manager: %w", err)
 	}
@@ -258,24 +261,16 @@ type namedTimeout struct {
 	d    time.Duration
 }
 
-// readyTimeoutOf is the ready timeout of duration d, within which an up
-// makes its activation socket ready.
-func readyTimeoutOf(d time.Duration) namedTimeout {
-	return namedTimeout{name: "the ready timeout", d: d}
-}
-
-// stopTimeoutOf is the stop timeout of duration d, within which a stop of
-// an activation socket takes each step.
-func stopTimeoutOf(d time.Duration) namedTimeout {
-	return namedTimeout{name: "the stop timeout", d: d}
-}
+// stopTimeoutName is the name the errors of a stop of an activation socket
+// give the timeout within which it takes each step.
+const stopTimeoutName = "the stop timeout"
 
 // systemctlWithinStop is systemctl within the stop timeout of duration
 // timeout: it runs `systemctl --user args…`, killed once timeout has passed.
 func systemctlWithinStop(ctx context.Context, timeout time.Duration, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return systemctl(ctx, stopTimeoutOf(timeout), args...)
+	return systemctl(ctx, namedTimeout{name: stopTimeoutName, d: timeout}, args...)
 }
 
 // socketActive says whether the activation socket unit named unit is active
@@ -355,7 +350,12 @@ var liveStates = map[string]bool{"active": true, "activating": true, "deactivati
 // reloading), within timeout; none when none runs. A failed or inactive
 // instance, which the manager lists too, runs no request and is not one.
 func (a ActivationSocket) RequestProcesses(ctx context.Context, timeout time.Duration) ([]string, error) {
-	out, err := systemctlWithinStop(ctx, timeout, "list-units", "--plain", "--no-legend", "--full", activation.InstancePattern(a.canonical))
+	out, err := systemctlWithinStop(
+		ctx,
+		timeout,
+		"list-units", "--plain", "--no-legend", "--full",
+		activation.InstancePattern(a.canonical),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("list the running request processes: %w", err)
 	}
@@ -411,7 +411,7 @@ func (a ActivationSocket) Remove(ctx context.Context, timeout time.Duration) err
 	}
 	// One deadline for every step, waitSocketGone included, so systemctl
 	// is called with ctx as it is, not through systemctlWithinStop.
-	if _, err := systemctl(ctx, stopTimeoutOf(timeout), "daemon-reload"); err != nil {
+	if _, err := systemctl(ctx, namedTimeout{name: stopTimeoutName, d: timeout}, "daemon-reload"); err != nil {
 		return fmt.Errorf("reload the user service manager: %w", err)
 	}
 	if err := activation.RemoveFiles(a.canonical); err != nil {
@@ -433,7 +433,11 @@ func waitSocketGone(ctx context.Context, socket string, timeout time.Duration) e
 		select {
 		case <-ctx.Done():
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return fmt.Errorf("the activation socket %s is still there after the stop timeout %v", hostterm.Display(socket), timeout)
+				return fmt.Errorf(
+					"the activation socket %s is still there after the stop timeout %v",
+					hostterm.Display(socket),
+					timeout,
+				)
 			}
 			return ctx.Err()
 		case <-ticker.C:
@@ -453,7 +457,11 @@ func waitSocket(ctx context.Context, socket string, timeout time.Duration) error
 		select {
 		case <-ctx.Done():
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return fmt.Errorf("the activation socket %s did not appear within the ready timeout %v", hostterm.Display(socket), timeout)
+				return fmt.Errorf(
+					"the activation socket %s did not appear within the ready timeout %v",
+					hostterm.Display(socket),
+					timeout,
+				)
 			}
 			return ctx.Err()
 		case <-ticker.C:

@@ -43,12 +43,15 @@ func TestAnApprovedRunIsSummarised(t *testing.T) {
 		s.waitFor(t, answerPromptText)
 		s.answer(t, "o")
 		got := awaitResult(t, ch)
-		want := result{code: 3, stdout: "out42\nout42\n", stderr: "hostrun: waiting for approval on the host: no rule allows \"sh -c\"\nhostrun: approved on the host: this request only\nerr42\n"}
+		want := result{code: 3, stdout: "out42\nout42\n", stderr: "hostrun: waiting for approval on the host: " +
+			"no rule allows \"sh -c\"\nhostrun: approved on the host: this request only\nerr42\n"}
 		if got != want {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
 		s.waitFor(t, "approved once · run 1\n")
-		s.waitForMatch(t, regexp.QuoteMeta(`── run 1 · sh -c 'echo out$((6*7)); echo out$((6*7)); echo err$((6*7)) >&2; exit 3' · exit 3 · `)+durationPattern+` · 3 lines ──\n`)
+		s.waitForMatch(t, regexp.QuoteMeta(
+			`── run 1 · sh -c 'echo out$((6*7)); echo out$((6*7)); echo err$((6*7)) >&2; exit 3' · exit 3 · `)+
+			durationPattern+` · 3 lines ──\n`)
 		waitForLog(t, &log, `msg="command finished"`)
 		if strings.Contains(log.String(), "out42") || strings.Contains(log.String(), "err42") {
 			t.Fatalf("the daemon log holds the command's output:\n%s", log.String())
@@ -253,7 +256,9 @@ func TestOnlyApprovedRunsAreShown(t *testing.T) {
 	forEachMode(t, func(t *testing.T, m mode) {
 		h := m.startDaemon(t, policy(t, echoAlone))
 		s := h.startSession(t)
-		for _, argv := range [][]string{{"echo", "plain"}, {"--ask", "echo", "asked"}, {"--dry-run", "echo", "probed"}, {"--dry-run", "touch", "probed"}} {
+		for _, argv := range [][]string{
+			{"echo", "plain"}, {"--ask", "echo", "asked"}, {"--dry-run", "echo", "probed"}, {"--dry-run", "touch", "probed"},
+		} {
 			h.run(t, containerRoot, "", argv...)
 		}
 		ch := h.ask(t, "touch", "marker")

@@ -110,7 +110,14 @@ func newPerRequest(t *testing.T, rules string, upEnv ...string) *perRequest {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(base) })
-	p := &perRequest{t: t, bin: bin, base: base, workspace: filepath.Join(base, "ws"), dir: filepath.Join(base, "rt"), dockerDir: filepath.Join(base, "docker")}
+	p := &perRequest{
+		t:         t,
+		bin:       bin,
+		base:      base,
+		workspace: filepath.Join(base, "ws"),
+		dir:       filepath.Join(base, "rt"),
+		dockerDir: filepath.Join(base, "docker"),
+	}
 	p.rulesFile = filepath.Join(p.workspace, ".devcontainer", "hostrunner-rules.yaml")
 	for _, d := range []string{filepath.Dir(p.rulesFile), p.dockerDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
@@ -173,7 +180,10 @@ func (p *perRequest) hostrunner(args ...string) (stdout, stderr string, ok bool)
 // as a human on the host would.
 func (p *perRequest) up() {
 	p.t.Helper()
-	args := []string{"up", "--process", "per-request", "--dir", p.dir, "--workspace", p.workspace, "--container-workspace", requestContainerWorkspace}
+	args := []string{
+		"up", "--process", "per-request", "--dir", p.dir,
+		"--workspace", p.workspace, "--container-workspace", requestContainerWorkspace,
+	}
 	if _, stderr, ok := p.hostrunner(args...); ok {
 		return
 	} else if !strings.Contains(stderr, "are not allowed") {
@@ -211,18 +221,36 @@ type containerMount struct {
 // its live mount table is the test's (see writablePoint).
 func (p *perRequest) runContainer(mounts ...containerMount) {
 	p.t.Helper()
-	c := container{
-		ID: "c1", Name: "/c1", Running: true, Pid: os.Getpid(), StartedAt: time.Now(),
+	p.runContainers(p.newContainer("c1", mounts...))
+}
+
+// newContainer returns a container of p's workspace named id, running,
+// started now, with mounts; its init process is the test's, so its live
+// mount table is the test's (see writablePoint).
+func (p *perRequest) newContainer(id string, mounts ...containerMount) container {
+	return container{
+		ID: id, Name: "/" + id, Running: true, Pid: os.Getpid(), StartedAt: time.Now(),
 		Labels: map[string]string{selector.LocalFolderLabel: p.workspace}, Mounts: mounts,
 	}
-	line, err := json.Marshal(c)
-	if err != nil {
+}
+
+// runContainers has the fake docker report cs, in that order, as the
+// containers of p's workspace.
+func (p *perRequest) runContainers(cs ...container) {
+	p.t.Helper()
+	var lines, ids []byte
+	for _, c := range cs {
+		line, err := json.Marshal(c)
+		if err != nil {
+			p.t.Fatal(err)
+		}
+		lines = append(append(lines, line...), '\n')
+		ids = append(append(ids, c.ID...), '\n')
+	}
+	if err := os.WriteFile(filepath.Join(p.dockerDir, "containers.json"), lines, 0o600); err != nil {
 		p.t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(p.dockerDir, "containers.json"), append(line, '\n'), 0o600); err != nil {
-		p.t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(p.dockerDir, "ids"), []byte(c.ID+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(p.dockerDir, "ids"), ids, 0o600); err != nil {
 		p.t.Fatal(err)
 	}
 }
@@ -285,7 +313,15 @@ func (p *perRequest) run(argv ...string) (code int, stdout, stderr string) {
 	ctx, cancel := context.WithTimeout(context.Background(), requestStepTimeout)
 	defer cancel()
 	var out, errOut strings.Builder
-	code = client.Run(ctx, transport.Unix{Path: launch.Socket(p.dir)}, argv, requestContainerWorkspace, strings.NewReader(""), &out, &errOut)
+	code = client.Run(
+		ctx,
+		transport.Unix{Path: launch.Socket(p.dir)},
+		argv,
+		requestContainerWorkspace,
+		strings.NewReader(""),
+		&out,
+		&errOut,
+	)
 	return code, out.String(), errOut.String()
 }
 
@@ -302,7 +338,8 @@ func TestRequestProcessRunsACommandAndADryRun(t *testing.T) {
 	if code, stdout, stderr := p.run("sh", "-c", "echo on the host; exit 3"); code != 3 || stdout != "on the host\n" {
 		t.Errorf("run: got %d, %q, %q; want 3, the command's output", code, stdout, stderr)
 	}
-	if code, stdout, stderr := p.run("--dry-run", "sh", "-c", "exit 3"); code != 0 || stderr != "hostrun: dry run: allowed by rule \"sh\"\n" {
+	if code, stdout, stderr := p.run("--dry-run", "sh", "-c", "exit 3"); code != 0 ||
+		stderr != "hostrun: dry run: allowed by rule \"sh\"\n" {
 		t.Errorf("dry run: got %d, %q, %q; want 0 and the dry run's report", code, stdout, stderr)
 	}
 }
@@ -316,7 +353,8 @@ func TestRequestProcessesServeConcurrentRequestsInProcessesOfTheirOwn(t *testing
 	p.runContainer(p.safeMount())
 	p.up()
 
-	const waitForOther = `echo $PPID; : > "$1"; i=0; until [ -e "$2" ]; do i=$((i+1)); [ $i -gt 1000 ] && exit 9; sleep 0.01; done`
+	const waitForOther = `echo $PPID; : > "$1"; i=0; until [ -e "$2" ]; ` +
+		`do i=$((i+1)); [ $i -gt 1000 ] && exit 9; sleep 0.01; done`
 	type result struct {
 		code           int
 		stdout, stderr string
@@ -371,6 +409,47 @@ func TestRequestProcessRefusesAContainerThatCanWriteTheConfiguration(t *testing.
 	}
 }
 
+// A request process words the refusal of a mount check that another armed
+// container fails as a daemon does: it identifies the container the request
+// comes from, "app", whose init process is the client's, so the container
+// that can write the configuration is another container, "other".
+func TestRequestProcessRefusalNamesAnotherArmedContainer(t *testing.T) {
+	point := writablePoint(t)
+	p := newPerRequest(t, requestRules)
+	p.runContainers(p.newContainer("app", p.safeMount()), p.newContainer("other", p.writableWorkspace(point)))
+	p.up()
+
+	code, _, stderr := p.run("sh", "-c", ": > ran")
+
+	if want := `another container ("other") can write`; code != 126 || !strings.Contains(stderr, want) {
+		t.Errorf("got %d, %q; want 126 saying %q", code, stderr, want)
+	}
+}
+
+// A request process finds the armed containers of two devcontainer configs,
+// no container selector set, a warning, as a daemon's watcher does: the
+// refusal of a mount check that one of them fails says that another
+// devcontainer config's container is armed and how to select one config.
+func TestRequestProcessRefusalSaysAnotherConfigsContainerIsArmed(t *testing.T) {
+	point := writablePoint(t)
+	p := newPerRequest(t, requestRules)
+	app := p.newContainer("app", p.safeMount())
+	other := p.newContainer("other", p.writableWorkspace(point))
+	for _, c := range []container{app, other} {
+		c.Labels[selector.ConfigFileLabel] = filepath.Join(p.workspace, ".devcontainer", c.ID, "devcontainer.json")
+	}
+	p.runContainers(app, other)
+	p.up()
+
+	code, _, stderr := p.run("sh", "-c", ": > ran")
+
+	const want = "another devcontainer config's container is armed: " +
+		"--config-file or --devcontainer-id on hostrunner up selects one config"
+	if code != 126 || !strings.Contains(stderr, want) {
+		t.Errorf("got %d, %q; want 126 saying %q", code, stderr, want)
+	}
+}
+
 // The files beside the runtime directory a request process serves from are
 // protected as the workspace's configuration is: a container that can
 // write the copy of the allowed rules or the arm record, which holds the
@@ -414,7 +493,8 @@ func TestRequestProcessRefusesAContainerThatCanReadTheFilesItReadsFrom(t *testin
 	if code != 126 || !strings.Contains(stderr, "mount_check: false in the host settings file") {
 		t.Errorf("got %d, %q; want 126 from the mount check", code, stderr)
 	}
-	if !strings.Contains(stderr, "which holds the files the request process runs with") || strings.Contains(stderr, "cannot check the mounts") {
+	if !strings.Contains(stderr, "which holds the files the request process runs with") ||
+		strings.Contains(stderr, "cannot check the mounts") {
 		t.Errorf("got %q; want the refusal to say the container can reach the files", stderr)
 	}
 	if _, err := os.Stat(filepath.Join(p.workspace, "ran")); err == nil {
@@ -488,7 +568,8 @@ const envRules = requestRules + `  - command: date
     args: none
     secrets:
       tok:
-        command: [sh, -c, 'printenv HR_UP_ONLY HR_BOTH > "$HR_SEEN"; printenv HR_MANAGER_ONLY >> "$HR_SEEN"; echo ` + secretValue + `']
+        command: [sh, -c, 'printenv HR_UP_ONLY HR_BOTH > "$HR_SEEN"; ` +
+	`printenv HR_MANAGER_ONLY >> "$HR_SEEN"; echo ` + secretValue + `']
     inject:
       env: { HR_TOKEN: "${tok}" }
 `
@@ -553,10 +634,17 @@ func TestRequestProcessesServeAnEditOnceAllowedAndTheAllowedRulesUntilThen(t *te
 	p.writeRules(edited)
 	digest := rules.ContentDigest([]byte(edited))
 	warning := "hostrun: warning: the rules file changed (digest " + digest +
-		"), but the change is not allowed, so the daemon keeps the old rules; a human on the host runs hostrunner allow to allow it\n"
+		"), but the change is not allowed, so the daemon keeps the old rules; " +
+		"a human on the host runs hostrunner allow to allow it\n"
 
 	if code, stdout, stderr := p.run("sh", "-c", "echo old"); code != 0 || stdout != "old\n" || stderr != warning {
-		t.Errorf("a command of the allowed rules: got %d, %q, %q; want it to run, with the warning %q", code, stdout, stderr, warning)
+		t.Errorf(
+			"a command of the allowed rules: got %d, %q, %q; want it to run, with the warning %q",
+			code,
+			stdout,
+			stderr,
+			warning,
+		)
 	}
 	if code, _, _ := p.run("date"); code != 126 {
 		t.Errorf("a command only the edit allows: got %d, want 126", code)
@@ -588,7 +676,11 @@ func TestRequestProcessesServeTheRulesLastAllowedOverAFurtherEdit(t *testing.T) 
 	p.writeRules(allowedEdit + "  - command: id\n    args: none\n")
 
 	if code, _, stderr := p.run("date"); code != 0 || !strings.Contains(stderr, "the change is not allowed") {
-		t.Errorf("the command of the edit allowed: got %d, %q; want it to run, with the warning of a change not allowed", code, stderr)
+		t.Errorf(
+			"the command of the edit allowed: got %d, %q; want it to run, with the warning of a change not allowed",
+			code,
+			stderr,
+		)
 	}
 	if code, _, _ := p.run("id"); code != 126 {
 		t.Errorf("a command only the further edit allows: got %d, want 126", code)
@@ -630,7 +722,11 @@ func TestRequestProcessesServeTheRulesLastAllowedOverAFurtherEditThroughALinkedR
 	p.writeRules(allowedEdit + "  - command: id\n    args: none\n")
 
 	if code, _, stderr := p.run("date"); code != 0 || !strings.Contains(stderr, "the change is not allowed") {
-		t.Errorf("the command of the edit allowed: got %d, %q; want it to run, with the warning of a change not allowed", code, stderr)
+		t.Errorf(
+			"the command of the edit allowed: got %d, %q; want it to run, with the warning of a change not allowed",
+			code,
+			stderr,
+		)
 	}
 	if code, _, _ := p.run("id"); code != 126 {
 		t.Errorf("a command only the further edit allows: got %d, want 126", code)
@@ -675,7 +771,8 @@ func TestRequestProcessRefusesRulesNotAllowedAndRecordsTheRequest(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "hostrun: the rules file (digest " + policy.Digest() + ") and the daemon settings are not allowed for this workspace: a human on the host runs hostrunner allow to allow them\n"
+	want := "hostrun: the rules file (digest " + policy.Digest() + ") and the daemon settings are not allowed " +
+		"for this workspace: a human on the host runs hostrunner allow to allow them\n"
 
 	for _, argv := range [][]string{{"sh", "-c", "echo ran"}, {"--dry-run", "sh", "-c", "echo ran"}} {
 		code, stdout, stderr := p.run(argv...)
@@ -692,7 +789,9 @@ func TestRequestProcessRefusesRulesNotAllowedAndRecordsTheRequest(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if full := (&launch.NotAllowedError{Workspace: p.workspace, RulesFile: p.rulesFile, Digest: policy.Digest()}).Error(); !strings.Contains(string(data), strconv.Quote(full)) && !strings.Contains(string(data), full) {
+	notAllowed := &launch.NotAllowedError{Workspace: p.workspace, RulesFile: p.rulesFile, Digest: policy.Digest()}
+	if full := notAllowed.Error(); !strings.Contains(string(data), strconv.Quote(full)) &&
+		!strings.Contains(string(data), full) {
 		t.Errorf("the daemon log lacks the full error %q:\n%s", full, data)
 	}
 	pending, err := allow.Store{Dir: filepath.Join(p.base, "data", "hostrunner", "allow")}.PendingAll(p.workspace)
@@ -733,7 +832,11 @@ func TestRequestProcessesLogToTheDaemonLogWithoutSecretsOrTheEnvironment(t *test
 		pids[strings.Fields(pid)[0]] = true
 	}
 	if len(pids) != 3 {
-		t.Errorf("the log names the request processes %v, want 3, one per request:\n%s", slices.Collect(maps.Keys(pids)), data)
+		t.Errorf(
+			"the log names the request processes %v, want 3, one per request:\n%s",
+			slices.Collect(maps.Keys(pids)),
+			data,
+		)
 	}
 	for _, value := range []string{secretValue, upOnlyValue, bothUpValue} {
 		if strings.Contains(string(data), value) {
@@ -910,7 +1013,8 @@ func TestStopWaitLetsARunningCommandFinish(t *testing.T) {
 	p.runContainer(p.safeMount())
 	p.up()
 	started, ended := filepath.Join(p.base, "started"), filepath.Join(p.base, "ended")
-	const untilStopped = `: > "$1"; i=0; while [ -e "$2" ]; do i=$((i+1)); [ $i -gt 3000 ] && exit 9; sleep 0.01; done; sleep 0.5; echo finished; : > "$3"; exit 7`
+	const untilStopped = `: > "$1"; i=0; while [ -e "$2" ]; do i=$((i+1)); [ $i -gt 3000 ] && exit 9; sleep 0.01; done; ` +
+		`sleep 0.5; echo finished; : > "$3"; exit 7`
 	done := p.runInBackground("sh", "-c", untilStopped, "sh", started, launch.Socket(p.dir), ended)
 	waitForFile(t, started)
 

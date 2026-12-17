@@ -433,12 +433,17 @@ func TestRefuseRequestRefusesARunAndADryRunWithTheGivenRefusal(t *testing.T) {
 			close(done)
 		}()
 		client.SetDeadline(time.Now().Add(5 * time.Second))
-		if err := protocol.WriteJSON(client, ft, protocol.Request{Version: protocol.Version, Argv: []string{"true"}, Cwd: containerRoot}); err != nil {
+		if err := protocol.WriteJSON(
+			client,
+			ft,
+			protocol.Request{Version: protocol.Version, Argv: []string{"true"}, Cwd: containerRoot},
+		); err != nil {
 			t.Fatal(err)
 		}
 		f := statusFrame(t, client)
 		var e protocol.Error
-		if f.Type != protocol.FrameError || protocol.DecodeJSON(f, &e) != nil || e.Code != 126 || e.Message != "not allowed here" {
+		if f.Type != protocol.FrameError || protocol.DecodeJSON(f, &e) != nil || e.Code != 126 ||
+			e.Message != "not allowed here" {
 			t.Errorf("frame type %d: got frame %d %+v, want Error 126 %q", ft, f.Type, e, "not allowed here")
 		}
 		if _, err := protocol.ReadFrame(client); err == nil {
@@ -470,7 +475,8 @@ func TestRefuseRequestAnswersAFailedOpeningAsServeConnDoes(t *testing.T) {
 	client.SetDeadline(time.Now().Add(5 * time.Second))
 	f := statusFrame(t, client)
 	var e protocol.Error
-	if f.Type != protocol.FrameError || protocol.DecodeJSON(f, &e) != nil || e.Code != protocol.ExitHostrunError || !strings.Contains(e.Message, "read request") {
+	if f.Type != protocol.FrameError || protocol.DecodeJSON(f, &e) != nil || e.Code != protocol.ExitHostrunError ||
+		!strings.Contains(e.Message, "read request") {
 		t.Fatalf("got frame %d %+v, want Error %d reading the request", f.Type, e, protocol.ExitHostrunError)
 	}
 }

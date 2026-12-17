@@ -105,16 +105,48 @@ func (w *Watcher) Warnings() []Warning {
 // arm a after its armed set changed: when the container selector is the
 // default one and they belong to more than one devcontainer config.
 func (w *Watcher) warnOfArmed(a *arming, armed []tracked) {
-	if a.warned || !w.cfg.Selector.Default() || !severalConfigs(armed) {
+	if a.warned {
+		return
+	}
+	warning, ok := severalConfigsWarning(w.cfg.Selector, containersOf(armed))
+	if !ok {
 		return
 	}
 	a.warned = true
-	warning := Warning{Kind: WarningSeveralConfigs}
-	for _, t := range armed {
-		warning.Containers = append(warning.Containers,
-			WarnedContainer{ID: t.ID, Name: t.Name, ConfigFile: t.Labels[selector.ConfigFileLabel]})
-	}
 	w.warn(a.at, warning)
+}
+
+// ArmedWarnings returns the warnings that hold for armed, the armed
+// containers of the arm at armedAt that a one-shot lookup (see FindArmed)
+// found, as a Watcher attached to them would hold them (see
+// Watcher.Warnings), each with ArmedAt armedAt; nil when none does. It
+// reads only Selector of cfg and queries no runtime, so it gives only the
+// warning that rests on the armed containers alone, WarningSeveralConfigs:
+// WarningPicksNothing is about the containers an arm is still waiting for
+// (see warnOfPickingNothing), which a lookup that does not wait has none of.
+func ArmedWarnings(cfg Config, armed []Container, armedAt time.Time) []Warning {
+	warning, ok := severalConfigsWarning(cfg.withDefaultSelector().Selector, armed)
+	if !ok {
+		return nil
+	}
+	warning.ArmedAt = armedAt
+	return []Warning{warning}
+}
+
+// severalConfigsWarning returns the WarningSeveralConfigs, without ArmedAt,
+// for armed, the armed containers of an arm, and true when it holds: sel is
+// the default container selector (no selector setting) and armed belong to
+// more than one devcontainer config.
+func severalConfigsWarning(sel *selector.Selector, armed []Container) (Warning, bool) {
+	if !sel.Default() || !severalConfigs(armed) {
+		return Warning{}, false
+	}
+	warning := Warning{Kind: WarningSeveralConfigs}
+	for _, c := range armed {
+		warning.Containers = append(warning.Containers,
+			WarnedContainer{ID: c.ID, Name: c.Name, ConfigFile: c.Labels[selector.ConfigFileLabel]})
+	}
+	return warning, true
 }
 
 // warnOfPickingNothing warns, once per arm, that the selector of the arm
@@ -166,7 +198,7 @@ func (w *Watcher) workspaceContainers(ctx context.Context) []Container {
 // devcontainer config: their devcontainer.config_file labels name more
 // than one config (see selector.SameConfigFile), a container without the
 // label counting as a config of its own, unlike every labelled one.
-func severalConfigs(armed []tracked) bool {
+func severalConfigs(armed []Container) bool {
 	if len(armed) == 0 {
 		return false
 	}

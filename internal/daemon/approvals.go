@@ -245,8 +245,8 @@ const (
 	endedStopping    endReason = "daemon stopping"                       // the daemon stops or steps aside
 	endedDraining              = endReason(protocol.WithdrawnStopping)   // the daemon drains
 	endedMountCheck            = endReason(protocol.WithdrawnMountCheck) // the mount check failed (see MountChecked)
-	endedNoSession   endReason = "no session"                            // the hub it was relayed to has no session serving it (see relayOutcome)
-	endedTooLarge    endReason = "too large"                             // the hub it was relayed to could not show it (see relayOutcome)
+	endedNoSession   endReason = "no session"                            // its hub has no session (see relayOutcome)
+	endedTooLarge    endReason = "too large"                             // its hub could not show it (see relayOutcome)
 )
 
 // withdrawn returns the reason the session is told of the end with
@@ -303,7 +303,13 @@ func (a *approvals) enqueue(msg protocol.ApprovalRequest) (uint64, *approvalRequ
 		a.lastID++
 		msg.ID = a.lastID
 	}
-	r := &approvalRequest{session: c, done: make(chan outcome, 1), msg: msg, deadline: time.Now().Add(time.Duration(msg.TimeoutMs) * time.Millisecond), logID: msg.ID}
+	r := &approvalRequest{
+		session:  c,
+		done:     make(chan outcome, 1),
+		msg:      msg,
+		deadline: time.Now().Add(time.Duration(msg.TimeoutMs) * time.Millisecond),
+		logID:    msg.ID,
+	}
 	if c.relay {
 		r.acked = make(chan uint64, 1)
 	}
@@ -683,7 +689,12 @@ func (a *approvals) counts() (standing, session int, err error) {
 // granted: ok is false. With a standing file the numbers and standing
 // approvals are the file's (see grantInFile), and an error writing it is
 // returned, nothing granted.
-func (a *approvals) grant(req protocol.Request, guarded bool, passes pathPasses, by *sessionConn) (n uint64, ok bool, err error) {
+func (a *approvals) grant(
+	req protocol.Request,
+	guarded bool,
+	passes pathPasses,
+	by *sessionConn,
+) (n uint64, ok bool, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if by != nil && a.serving != by {
@@ -786,7 +797,7 @@ func (a *approvals) list(c *sessionConn) ([]protocol.Standing, string) {
 // why not, or "", and its kind: with a standing file, a standing approval
 // is revoked from the file (see revokeInFile). A command it let through
 // keeps running. A hub's caller then tells its relays (see
-// Server.tellRevoked), whose request processes hold n no more.
+// hub.tellRevoked), whose request processes hold n no more.
 func (a *approvals) revoke(c *sessionConn, n uint64) (why string, kind protocol.Scope) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -819,7 +830,7 @@ func (s *Server) serveApprovals(ctx context.Context, wg *sync.WaitGroup) error {
 	for {
 		conn, err := s.approvals.listener.Accept()
 		if err != nil {
-			if ctx.Err() != nil || s.isStopping() || s.moves.moved() {
+			if ctx.Err() != nil || s.isStopping() || s.role.moved() {
 				return nil
 			}
 			if transport.IsTemporary(err) {
@@ -878,8 +889,7 @@ func (s *Server) handleSession(ctx context.Context, conn net.Conn) {
 		s.arm(out, f)
 		return
 	}
-	if err == nil && f.Type == protocol.FrameRelay && s.isHub() {
-		s.handleRelay(ctx, c, f)
+	if err == nil && f.Type == protocol.FrameRelay && s.role.takeRelay(ctx, c, f) {
 		return
 	}
 	var hello protocol.Hello
@@ -902,7 +912,7 @@ func (s *Server) handleSession(ctx context.Context, conn net.Conn) {
 		Stops: true, ContainerStopped: s.containerStopped != nil && s.containerStopped(),
 		Rereads: s.rereadsByItself(), NoReread: !s.rereadsByItself(), BuildVersion: s.buildVersion,
 		Runs: true, Settings: s.settings, MountCheckFailed: mountFailed, Process: s.process,
-		Warnings: s.helloWarnings(c), Hub: s.isHub(),
+		Warnings: s.helloWarnings(c), Hub: s.role.isHub(),
 	})
 	defer func() {
 		// The daemon stopping closes the connection too: its requests end
@@ -971,7 +981,7 @@ func (s *Server) handleSession(ctx context.Context, conn net.Conn) {
 			if why == "" {
 				s.log.Info(string(kind)+" approval revoked", "approval", rv.N, "pid", pid)
 				// A hub's request processes are told before the session.
-				s.tellRevoked(rv.N)
+				s.role.tellRevoked(rv.N)
 			}
 			_ = out.writeJSON(protocol.FrameRevoked, protocol.Revoked{N: rv.N, Error: why})
 		case protocol.FrameReread:
@@ -1083,11 +1093,11 @@ func (a *approvals) waitingMsg(id uint64) (protocol.ApprovalRequest, bool) {
 // (protocol.Serve.Warnings) is told of each warning that holds now but
 // its DaemonInfo did not carry (see untoldWarnings). It then tells the
 // session it replaced, which it drops. Take-overs run one at a time. A
-// hub moves instead on a take over (see takeOverHub).
+// hub moves instead on a take over (see hub.takeOver).
 func (s *Server) serveSession(c *sessionConn, takeOver bool) string {
 	s.approvals.takeovers.Lock()
 	defer s.approvals.takeovers.Unlock()
-	if s.isHub() && s.takeOverHub(c, takeOver) {
+	if s.role.takeOver(c, takeOver) {
 		return ""
 	}
 	// A failed mount check reaches c either here or from MountChecked once
@@ -1287,7 +1297,15 @@ func (s *Server) ask(ctx context.Context, x exchange, f protocol.Frame) {
 	// The log names the request as the human sees it, which for a request
 	// relayed to a hub is the hub's number.
 	logID := request.logID
-	s.log.Info("approval requested", "approval_id", logID, "argv", req.Argv, "dir", need.hostDir, "reasons", waiting.Reasons, "guarded", guarded, "timeout", timeout)
+	s.log.Info(
+		"approval requested",
+		"approval_id", logID,
+		"argv", req.Argv,
+		"dir", need.hostDir,
+		"reasons", waiting.Reasons,
+		"guarded", guarded,
+		"timeout", timeout,
+	)
 	_ = x.out.writeJSON(protocol.FrameWaiting, waiting)
 
 	frames := readFrames(ctx, x.conn, x.reads)
@@ -1337,10 +1355,8 @@ func (s *Server) ask(ctx context.Context, x exchange, f protocol.Frame) {
 		// refuse it now all the same (the host changed meanwhile), it runs
 		// as approved once, and the agent and the log are told so.
 		// A request process rereads it first: the hub did (see
-		// rereadAdded).
-		if s.sessionSocket != "" {
-			s.rereadAdded()
-		}
+		// requestProcessRole.rereadAdded).
+		s.role.rereadAdded()
 		var r *refusal
 		if p, r = s.prepare(x.daemon, req, false); r != nil {
 			scope = protocol.ScopeOnce
@@ -1393,7 +1409,14 @@ func (s *Server) ask(ctx context.Context, x exchange, f protocol.Frame) {
 			if hub := s.approvals.servingConn(); hub != nil && hub.relay && (by == nil || by == hub) {
 				// The hub grants it, by its numbers (see grantRelayed), once it
 				// takes the frame (see tellGrant).
-				err := hub.tellGrant(protocol.Grant{Request: logID, Argv: req.Argv, Cwd: req.Cwd, Guarded: guarded, Passes: seen.list(), Kind: scope})
+				err := hub.tellGrant(protocol.Grant{
+					Request: logID,
+					Argv:    req.Argv,
+					Cwd:     req.Cwd,
+					Guarded: guarded,
+					Passes:  seen.list(),
+					Kind:    scope,
+				})
 				if err == nil {
 					return
 				}
@@ -1412,7 +1435,13 @@ func (s *Server) ask(ctx context.Context, x exchange, f protocol.Frame) {
 			case err != nil:
 				s.log.Error(string(scope)+" approval not granted", "approval_id", logID, "error", err)
 			case ok:
-				s.log.Info(string(scope)+" approval granted", "approval", n, "argv", req.Argv, "dir", need.hostDir, "approval_id", logID)
+				s.log.Info(
+					string(scope)+" approval granted",
+					"approval", n,
+					"argv", req.Argv,
+					"dir", need.hostDir,
+					"approval_id", logID,
+				)
 			default:
 				// The session left while the command was checked: it runs
 				// as approved, but nothing is held for it.
@@ -1446,7 +1475,11 @@ type approvalNeed struct {
 // while it waits for it: the reasons, whether approving it is guarded, and
 // the daemon's pending warning.
 func (s *Server) waiting(need *approvalNeed) protocol.Waiting {
-	return protocol.Waiting{Reasons: need.text.agentReasons, Guarded: need.text.guarded(), Warning: s.pendingAllowWarning()}
+	return protocol.Waiting{
+		Reasons: need.text.agentReasons,
+		Guarded: need.text.guarded(),
+		Warning: s.pendingAllowWarning(),
+	}
 }
 
 // assessApproval runs the checks --ask runs on req before asking a human:

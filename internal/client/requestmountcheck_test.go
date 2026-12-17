@@ -71,10 +71,12 @@ func startRequestCheckingDaemon(t *testing.T, log *lockedBuffer, check *requestC
 // startRequestChecking starts, in mode m, a daemon that checks its armed
 // container's mounts with check before every request, serving echoOnly
 // and logging to log; its attach-time check has passed (see
-// harness.mountChecked).
+// harness.mountChecked). In perRequestMode a Server stands in for each
+// request process (see startDaemonInjected).
 func (m mode) startRequestChecking(t *testing.T, log *lockedBuffer, check *requestCheck) harness {
 	t.Helper()
-	h := m.startDaemonWith(t, slog.New(slog.NewTextHandler(log, nil)), policy(t, echoOnly), daemon.WithMountCheck(mountCheckOffHint, check.check))
+	h := m.startDaemonInjected(t, slog.New(slog.NewTextHandler(log, nil)), policy(t, echoOnly),
+		daemon.WithMountCheck(mountCheckOffHint, check.check))
 	h.mountChecked(nil)
 	return h
 }
@@ -172,7 +174,11 @@ func TestRequestMountCheckFailureAfterTheAnswerGrantsNothing(t *testing.T) {
 	ch := h.ask(t, "touch", "marker")
 	s.waitFor(t, answerPromptText)
 	s.answer(t, standingAnswer.key)
-	if got, want := awaitResult(t, ch), (result{code: protocol.ExitRejected, stderr: waitingNoRule + "hostrun: approved on the host: standing (until hostrunner stops for this devcontainer)\n" + mountCheckWritableText}); got != want {
+	if got, want := awaitResult(t, ch), (result{
+		code: protocol.ExitRejected,
+		stderr: waitingNoRule + "hostrun: approved on the host: " +
+			"standing (until hostrunner stops for this devcontainer)\n" + mountCheckWritableText,
+	}); got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 	if calls := check.count(); calls != 2 {
@@ -335,7 +341,8 @@ func TestRequestMountCheckFailureLeavesWaitingRequestsAndTheAttachResult(t *test
 			t.Fatal(err)
 		}
 		defer conn.Close()
-		if err := protocol.WriteJSON(conn, protocol.FrameHello, protocol.Hello{Version: protocol.ApprovalVersion}); err != nil {
+		hello := protocol.Hello{Version: protocol.ApprovalVersion}
+		if err := protocol.WriteJSON(conn, protocol.FrameHello, hello); err != nil {
 			t.Fatal(err)
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))

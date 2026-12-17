@@ -98,7 +98,7 @@ func (s *Server) runningList() protocol.RunningList {
 // another drain changes nothing. A hub sets stopping under
 // approvals.takeovers, so that it waits for a take over in progress, which
 // may move the hub, and a take over after it finds the hub stopping
-// (see takeOverHub): a hub never moves once the stop is confirmed. It
+// (see hub.takeOver): a hub never moves once the stop is confirmed. It
 // holds takeovers for no longer, so not while a drain waits or while it
 // writes to the stopper.
 func (s *Server) stop(out *frameWriter, pid int, st protocol.Stop) {
@@ -125,15 +125,12 @@ func (s *Server) stop(out *frameWriter, pid int, st protocol.Stop) {
 	}
 }
 
-// markStopping sets stopping, taking approvals.takeovers first on a hub,
-// and reports whether it was the first stop, with the stopServe and
-// closeListeners to use. A daemon that is no hub moves nothing on a take
-// over, so it takes no lock but mu.
+// markStopping sets stopping, taking approvals.takeovers first on a hub
+// (see role.lockStop), and reports whether it was the first stop, with the
+// stopServe and closeListeners to use. A daemon that is no hub moves
+// nothing on a take over, so it takes no lock but mu.
 func (s *Server) markStopping() (first bool, stopServe context.CancelFunc, closeListeners func()) {
-	if s.isHub() {
-		s.approvals.takeovers.Lock()
-		defer s.approvals.takeovers.Unlock()
-	}
+	defer s.role.lockStop()()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	first = !s.stopping

@@ -39,6 +39,29 @@ func TestFlagsSetOnlyTheKeysGiven(t *testing.T) {
 	}
 }
 
+// ParseFlags parses the flags and refuses a positional argument, naming it
+// and giving the usage.
+func TestParseFlagsRefusesPositionalArguments(t *testing.T) {
+	newSet := func() (*flag.FlagSet, *bool) {
+		fs := flag.NewFlagSet("cmd", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		return fs, fs.Bool("v", false, "")
+	}
+	fs, v := newSet()
+	if err := settings.ParseFlags(fs, []string{"-v"}, "usage: cmd"); err != nil || !*v {
+		t.Fatalf("got %v, v=%v; want the flag parsed", err, *v)
+	}
+	fs, _ = newSet()
+	err := settings.ParseFlags(fs, []string{"-v", "extra"}, "usage: cmd")
+	if want := `unexpected argument "extra"; usage: cmd`; err == nil || err.Error() != want {
+		t.Fatalf("got %v; want %q", err, want)
+	}
+	fs, _ = newSet()
+	if err := settings.ParseFlags(fs, []string{"-x"}, "usage: cmd"); err == nil {
+		t.Fatal("got nil; want the flag error")
+	}
+}
+
 func TestNoRereadOverTheDefault(t *testing.T) {
 	got, err := parse(t, "--no-reread").Resolve(env(nil), noWorkspace)
 	if err != nil || got.Reread {

@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,12 +26,36 @@ import (
 // unitPrefix starts the name of every unit of a runtime directory.
 const unitPrefix = "hostrunner-"
 
+// unitDigestLen is the number of hex digits of a unit digest (see
+// unitDigest).
+const unitDigestLen = 16
+
+// serviceSuffix ends the name of the template service unit of a runtime
+// directory (see ServiceUnit).
+const serviceSuffix = "@.service"
+
 // unitDigest returns the digest that names the units of the runtime
 // directory dir: the first 16 hex digits of the SHA-256 of its clean path,
 // so every spelling of one directory names the same units.
 func unitDigest(dir string) string {
 	sum := sha256.Sum256([]byte(filepath.Clean(dir)))
-	return hex.EncodeToString(sum[:])[:16]
+	return hex.EncodeToString(sum[:])[:unitDigestLen]
+}
+
+// isServiceUnit reports whether name is the file name of a template
+// service unit of some runtime directory (see ServiceUnit): the prefix,
+// a unit digest and the service suffix.
+func isServiceUnit(name string) bool {
+	rest, ok := strings.CutPrefix(name, unitPrefix)
+	if !ok {
+		return false
+	}
+	digest, ok := strings.CutSuffix(rest, serviceSuffix)
+	if !ok || len(digest) != unitDigestLen {
+		return false
+	}
+	_, err := hex.DecodeString(digest)
+	return err == nil
 }
 
 // SocketUnit is the name of the .socket unit file of the activation
@@ -39,7 +64,7 @@ func SocketUnit(dir string) string { return unitPrefix + unitDigest(dir) + ".soc
 
 // ServiceUnit is the name of the template service whose instances the
 // activation socket of dir starts, one per connection (Accept=yes).
-func ServiceUnit(dir string) string { return unitPrefix + unitDigest(dir) + "@.service" }
+func ServiceUnit(dir string) string { return unitPrefix + unitDigest(dir) + serviceSuffix }
 
 // InstancePattern is the glob of the names of the instances of the template
 // service of the runtime directory dir, one per connection, for
@@ -151,7 +176,8 @@ func checkCarried(s string) error {
 // the value of XDG_RUNTIME_DIR; unset (empty), it is an error.
 func UnitDir(xdgRuntimeDir string) (string, error) {
 	if xdgRuntimeDir == "" {
-		return "", errors.New("XDG_RUNTIME_DIR is not set, so there is no unit directory of the user service manager ($XDG_RUNTIME_DIR/systemd/user)")
+		return "", errors.New("XDG_RUNTIME_DIR is not set, " +
+			"so there is no unit directory of the user service manager ($XDG_RUNTIME_DIR/systemd/user)")
 	}
 	return filepath.Join(xdgRuntimeDir, "systemd", "user"), nil
 }
@@ -186,6 +212,64 @@ func InstallUnits(unitDir, dir, socket, exe string) error {
 		return err
 	}
 	return writeFile(filepath.Join(unitDir, ServiceUnit(dir)), []byte(service))
+}
+
+// InstalledPrograms returns the program each template service unit of
+// hostrunner in unitDir runs (see ServiceUnit, RenderService), one per unit
+// file, in the order of their names: the executable of the `up` that
+// installed it, which the units keep running until the next `up`. A missing
+// unitDir has none, with no error; files that are not such units are
+// ignored. A unit that is a symbolic link (not followed), not a regular
+// file, or whose ExecStart= line cannot be read back is an error naming its
+// path, and nothing is returned.
+func InstalledPrograms(unitDir string) ([]string, error) {
+	entries, err := os.ReadDir(unitDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read the unit directory: %w", err)
+	}
+	var programs []string
+	for _, e := range entries {
+		if !isServiceUnit(e.Name()) {
+			continue
+		}
+		path := filepath.Join(unitDir, e.Name())
+		data, err := readFile(path)
+		if err != nil {
+			return nil, err
+		}
+		program, err := parseProgram(string(data))
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", hostterm.Display(path), err)
+		}
+		programs = append(programs, program)
+	}
+	return programs, nil
+}
+
+// parseProgram returns the program of the first ExecStart= line of the unit
+// file text, undoing what execProgram wrote: the double quotes around it and
+// each doubled %. execProgram refuses a quote in the program, so the first
+// closing quote ends it.
+func parseProgram(text string) (string, error) {
+	for _, line := range strings.Split(text, "\n") {
+		command, ok := strings.CutPrefix(line, "ExecStart=")
+		if !ok {
+			continue
+		}
+		quoted, ok := strings.CutPrefix(command, `"`)
+		if !ok {
+			return "", errors.New("ExecStart= does not start with a quoted program")
+		}
+		program, rest, ok := strings.Cut(quoted, `"`)
+		if !ok || program == "" || (rest != "" && !strings.HasPrefix(rest, " ")) {
+			return "", errors.New("ExecStart= does not start with a quoted program")
+		}
+		return strings.ReplaceAll(program, "%%", "%"), nil
+	}
+	return "", errors.New("no ExecStart=")
 }
 
 // RemoveUnits removes the .socket unit file of the runtime directory dir

@@ -109,7 +109,7 @@ func TestSessionListsAnActivationSocketBesideTheDaemons(t *testing.T) {
 	base2, _ := newBase(t)
 	d := startEchoDaemon(t, slog.New(slog.DiscardHandler), base1)
 	a := perRequestMode.startEcho(t, slog.New(slog.DiscardHandler), base2)
-	s := startSessionWith(t, approval.Config{Root: root, Hub: a.hub, UnitDir: a.unitDir})
+	s := startSessionWith(t, approval.Config{Root: root, Hub: a.hub(), UnitDir: a.unitDir})
 	list := s.waitForListed(t)
 	for _, want := range []string{"  1   " + d.hostRoot, "  2   " + a.hostRoot, "per-request", "choose [1-2, q quit] ? "} {
 		if !strings.Contains(list, want) {
@@ -217,7 +217,7 @@ func testSessionTakesOverADaemon(t *testing.T, m mode) {
 	first.waitFor(t, answerPromptText)
 	// Past a second, the rest of the limit shows under 10:00.
 	time.Sleep(1100 * time.Millisecond)
-	second := startSessionWith(t, approval.Config{Root: root, Hub: h.hub, UnitDir: h.unitDir})
+	second := startSessionWith(t, approval.Config{Root: root, Hub: h.hub(), UnitDir: h.unitDir})
 	second.waitForListed(t)
 	second.answer(t, "1")
 	second.waitFor(t, "Take over? [y/N] ")
@@ -236,7 +236,7 @@ func testSessionTakesOverADaemon(t *testing.T, m mode) {
 	if got := awaitResult(t, ch); got.code != 0 {
 		t.Fatalf("got %+v, want it approved by the new session", got)
 	}
-	waitForLog(t, &log, `msg="approval session taken over"`)
+	waitForLog(t, h.logs(&log), `msg="approval session taken over"`)
 }
 
 // When its daemon ends, the session says so and serves the next daemon in
@@ -266,23 +266,25 @@ func TestSessionServesTheNextActivationSocket(t *testing.T) {
 	base, _ := newBase(t)
 	h := startEchoDaemon(t, slog.New(slog.DiscardHandler), base)
 	var (
-		mu   sync.Mutex
-		next harness // the activation socket, once it comes
+		mu      sync.Mutex
+		nextHub approval.HubFactory // the hub of the activation socket, once it comes
 	)
-	hub := func(ctx context.Context, socket string, after uint64, inherited net.Listener) (func(context.Context) error, bool, error) {
+	hub := func(
+		ctx context.Context, socket string, after uint64, inherited net.Listener,
+	) (func(context.Context) error, bool, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		if next.hub == nil {
+		if nextHub == nil {
 			return nil, false, nil
 		}
-		return next.hub(ctx, socket, after, inherited)
+		return nextHub(ctx, socket, after, inherited)
 	}
 	s := startSessionWith(t, approval.Config{Socket: h.approvalSocket, Hub: hub, UnitDir: h.unitDir})
 	h.stop()
 	s.waitFor(t, "the daemon ended: waiting for the next one\n")
 	a := perRequestMode.startEcho(t, slog.New(slog.DiscardHandler), base)
 	mu.Lock()
-	next = a
+	nextHub = a.hub()
 	mu.Unlock()
 	s.waitForWithin(t, "serving "+a.hostRoot, listWait)
 	ch := a.ask(t, "touch", "marker")
@@ -300,7 +302,7 @@ func TestSessionServesTheNextActivationSocket(t *testing.T) {
 func TestSessionServesANewHubOnceItsHubStopped(t *testing.T) {
 	base, _ := newBase(t)
 	h := perRequestMode.startEcho(t, slog.New(slog.DiscardHandler), base)
-	s := startSessionWith(t, approval.Config{Socket: h.approvalSocket, Hub: h.hub, UnitDir: h.unitDir})
+	s := startSessionWith(t, approval.Config{Socket: h.approvalSocket, Hub: h.hub(), UnitDir: h.unitDir})
 	if err := activation.RemoveUnits(h.unitDir, base); err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +313,7 @@ func TestSessionServesANewHubOnceItsHubStopped(t *testing.T) {
 	c.stop(t, false, true)
 	c.expectClosed(t)
 	s.waitFor(t, "the daemon ended: waiting for the next one\n")
-	arm(t, base, h.hostRoot, h.unitDir)
+	h.perRequest(t).rearm(t)
 	s.waitForWithin(t, "serving "+h.hostRoot, listWait)
 	ch := h.ask(t, "touch", "marker")
 	s.waitFor(t, answerPromptText)
@@ -326,10 +328,12 @@ func TestSessionServesANewHubOnceItsHubStopped(t *testing.T) {
 // no error) returns errors.Join(serve(ctx), err) from its serve function,
 // so err comes back once the hub stops; every later hub, and every call
 // that makes no hub, is passed through unchanged.
-func failingFirstHub(h harness, err error) func(ctx context.Context, socket string, after uint64, inherited net.Listener) (func(context.Context) error, bool, error) {
+func failingFirstHub(h harness, err error) approval.HubFactory {
 	var once sync.Once
-	return func(ctx context.Context, socket string, after uint64, inherited net.Listener) (func(context.Context) error, bool, error) {
-		serve, ok, hubErr := h.hub(ctx, socket, after, inherited)
+	return func(
+		ctx context.Context, socket string, after uint64, inherited net.Listener,
+	) (func(context.Context) error, bool, error) {
+		serve, ok, hubErr := h.hub()(ctx, socket, after, inherited)
 		failing := false
 		once.Do(func() { failing = ok && hubErr == nil })
 		if !failing {
@@ -357,7 +361,7 @@ func TestSessionEndsWithTheErrorOfAHubThatStopped(t *testing.T) {
 	c.stop(t, false, true)
 	c.expectClosed(t)
 	s.waitFor(t, "the daemon ended: waiting for the next one\n")
-	arm(t, base, h.hostRoot, h.unitDir)
+	h.perRequest(t).rearm(t)
 	s.waitForWithin(t, "serving "+h.hostRoot, listWait)
 	s.waitFor(t, "> ")
 	s.answer(t, "quit")
@@ -426,11 +430,13 @@ func TestSessionServesASecondActivationSocketWhileItsHubServesTheFirst(t *testin
 	base2, _ := newBase(t)
 	a := perRequestMode.startEcho(t, slog.New(slog.DiscardHandler), base1)
 	b := perRequestMode.startEcho(t, slog.New(slog.DiscardHandler), base2)
-	hub := func(ctx context.Context, socket string, after uint64, inherited net.Listener) (func(context.Context) error, bool, error) {
+	hub := func(
+		ctx context.Context, socket string, after uint64, inherited net.Listener,
+	) (func(context.Context) error, bool, error) {
 		if socket == b.approvalSocket {
-			return b.hub(ctx, socket, after, inherited)
+			return b.hub()(ctx, socket, after, inherited)
 		}
-		return a.hub(ctx, socket, after, inherited)
+		return a.hub()(ctx, socket, after, inherited)
 	}
 	s := startSessionWith(t, approval.Config{Root: root, Hub: hub, UnitDir: a.unitDir, Cwd: a.hostRoot})
 	s.waitForListed(t)
@@ -541,7 +547,7 @@ func testSessionTakeOversLastWins(t *testing.T, m mode) {
 	h := m.startEcho(t, slog.New(slog.DiscardHandler), base)
 	h.startSession(t)
 	takeOver := func() *session {
-		s := startSessionWith(t, approval.Config{Root: root, Hub: h.hub, UnitDir: h.unitDir})
+		s := startSessionWith(t, approval.Config{Root: root, Hub: h.hub(), UnitDir: h.unitDir})
 		s.waitForListed(t)
 		s.answer(t, "1")
 		s.waitFor(t, "Take over? [y/N] ")

@@ -54,9 +54,14 @@ const (
 	failStopEnv    = "HOSTRUNNER_FAKE_SYSTEMCTL_FAIL_STOP"    // stop writes it to stderr and exits 1
 	hangStartEnv   = "HOSTRUNNER_FAKE_SYSTEMCTL_HANG_START"   // start never returns
 	neverListenEnv = "HOSTRUNNER_FAKE_SYSTEMCTL_NEVER_LISTEN" // start succeeds and nothing listens
-	requestLogEnv  = "HOSTRUNNER_FAKE_SYSTEMCTL_REQUEST_LOG"  // the file the stderr of every request process is appended to
-	managerEnvEnv  = "HOSTRUNNER_FAKE_SYSTEMCTL_MANAGER_ENV"  // JSON object of the variables the activator sets for itself, as the service manager's own
-	stateEnv       = "HOSTRUNNER_FAKE_SYSTEMCTL_STATE"        // the directory of the unit state the fake and its activators share (see instancesDir)
+	requestLogEnv  = "HOSTRUNNER_FAKE_SYSTEMCTL_REQUEST_LOG"  // the file every request process appends its stderr to
+
+	// managerEnvEnv holds a JSON object of the variables the activator sets
+	// for itself, as the service manager's own.
+	managerEnvEnv = "HOSTRUNNER_FAKE_SYSTEMCTL_MANAGER_ENV"
+	// stateEnv names the directory of the unit state the fake and its
+	// activators share (see instancesDir).
+	stateEnv = "HOSTRUNNER_FAKE_SYSTEMCTL_STATE"
 )
 
 // maxLifetime bounds an activator a test failed to kill, and a hanging
@@ -97,7 +102,13 @@ func Install(t testing.TB) *Systemctl {
 	if err := os.Symlink(exe, filepath.Join(dir, systemctlName)); err != nil {
 		t.Fatal(err)
 	}
-	s := &Systemctl{t: t, log: filepath.Join(dir, "calls.jsonl"), pids: filepath.Join(dir, "activators.pids"), requestLog: filepath.Join(dir, "requests.log"), state: filepath.Join(dir, "state")}
+	s := &Systemctl{
+		t:          t,
+		log:        filepath.Join(dir, "calls.jsonl"),
+		pids:       filepath.Join(dir, "activators.pids"),
+		requestLog: filepath.Join(dir, "requests.log"),
+		state:      filepath.Join(dir, "state"),
+	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(logEnv, s.log)
 	t.Setenv(pidsEnv, s.pids)
@@ -443,7 +454,12 @@ func stopInstances(names []string) int {
 		}
 		_ = syscall.Kill(p.pid, syscall.SIGKILL)
 		if !waitGone(p.record, stopTimeout) {
-			fmt.Fprintf(os.Stderr, "fake systemctl: %s did not exit within %v of SIGKILL\n", filepath.Base(p.record), stopTimeout)
+			fmt.Fprintf(
+				os.Stderr,
+				"fake systemctl: %s did not exit within %v of SIGKILL\n",
+				filepath.Base(p.record),
+				stopTimeout,
+			)
 			return 1
 		}
 	}
@@ -735,7 +751,8 @@ func accept(l net.Listener, socketUnit string, requests *sync.WaitGroup) {
 			return
 		}
 		instance := fmt.Sprintf("%s@%d-%d.service", strings.TrimSuffix(unit, ".socket"), n, os.Getpid())
-		if err := startRequest(conn, service, filepath.Join(instances, instance), filepath.Join(failed, instance), requests); err != nil {
+		instanceDir, failedDir := filepath.Join(instances, instance), filepath.Join(failed, instance)
+		if err := startRequest(conn, service, instanceDir, failedDir, requests); err != nil {
 			logRequest("fake activator: %v\n", err)
 		}
 	}

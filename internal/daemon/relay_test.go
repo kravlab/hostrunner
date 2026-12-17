@@ -170,7 +170,13 @@ func TestAHubLogsAnArmAsNothingToArm(t *testing.T) {
 	al, socket := approvalListener(t)
 	dir := t.TempDir()
 	standing := daemon.StandingFiles{Path: filepath.Join(dir, "standing"), Lock: filepath.Join(dir, "standing.lock")}
-	hub := newLoggingServer(t, slog.New(slog.NewTextHandler(&log, nil)), allowAll{}, daemon.WithApprovals(al, ""), daemon.WithHub(standing, 0))
+	hub := newLoggingServer(
+		t,
+		slog.New(slog.NewTextHandler(&log, nil)),
+		allowAll{},
+		daemon.WithApprovals(al, ""),
+		daemon.WithHub(standing, 0),
+	)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go hub.ServeApprovals(ctx)
@@ -334,7 +340,12 @@ func mountCheckPasses(context.Context) (daemon.MountRequirementsCheck, error) {
 // write the .devcontainer directory of the workspace at containerPath in
 // the container.
 func writableConfigFailure(containerPath string) *mountcheck.WritableError {
-	return &mountcheck.WritableError{Container: "c0ffee", Path: "/host/app/.devcontainer", Source: "/host/app/.devcontainer", ContainerPath: containerPath}
+	return &mountcheck.WritableError{
+		Container:     "c0ffee",
+		Path:          "/host/app/.devcontainer",
+		Source:        "/host/app/.devcontainer",
+		ContainerPath: containerPath,
+	}
 }
 
 // requestProcess returns the Server of a request process that relays its
@@ -429,7 +440,10 @@ func olderHub(t *testing.T) (string, <-chan protocol.FrameType) {
 		if f, err := protocol.ReadFrame(c); err != nil || f.Type != protocol.FrameRelay {
 			return
 		}
-		if err := protocol.WriteFrame(c, protocol.Frame{Type: protocol.FrameHeld, Payload: []byte(`{"approvals":[],"served":true}`)}); err != nil {
+		if err := protocol.WriteFrame(c, protocol.Frame{
+			Type:    protocol.FrameHeld,
+			Payload: []byte(`{"approvals":[],"served":true}`),
+		}); err != nil {
 			return
 		}
 		for {

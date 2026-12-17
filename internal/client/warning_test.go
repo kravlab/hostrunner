@@ -12,6 +12,10 @@ import (
 	"github.com/kravlab/hostrunner/internal/protocol"
 )
 
+// The tests of this file have no mode: hostrun runs against a script that
+// plays the frames of a daemon or a request process (scriptedDialer), and
+// they test only how it prints the warning those frames carry.
+
 // scriptedDialer connects Run to a server that reads the request and then
 // plays script, a function writing the daemon's frames to the connection.
 type scriptedDialer struct {

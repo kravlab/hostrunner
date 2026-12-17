@@ -120,10 +120,24 @@ type Config struct {
 	// activation.WriteEnv); nil is os.Environ(), as main leaves it. Other
 	// processes ignore it.
 	Environ []string
+	// Getenv reads the environment of this up for XDG_RUNTIME_DIR, whose
+	// user unit directory holds the activation socket units (see
+	// activation.UserUnitDir); nil is os.Getenv, as main leaves it for the
+	// processes it does not give one.
+	Getenv func(string) string
 	// BuildVersion is the build version of this hostrunner, as `hostrunner
 	// version` prints it; empty for none. With process: per-request it is
 	// recorded in the arm record (see activation.Record).
 	BuildVersion string
+}
+
+// getenv returns the function that reads the environment of c's up: its
+// Getenv, or os.Getenv when it has none.
+func (c Config) getenv() func(string) string {
+	if c.Getenv == nil {
+		return os.Getenv
+	}
+	return c.Getenv
 }
 
 // Up makes sure an armed daemon serves cfg.Dir with the current rules. It
@@ -268,7 +282,7 @@ func Prepare(cfg Config) (*Prepared, error) {
 	if len(socket) > maxSocketPath {
 		return nil, fmt.Errorf("socket path %s is too long (%d bytes, max %d)", hostterm.Display(socket), len(socket), maxSocketPath)
 	}
-	if err := prepareDir(cfg.Dir); err != nil {
+	if err := prepareDir(cfg.Dir, cfg.getenv()); err != nil {
 		return nil, err
 	}
 	// Invalid rules must fail `devcontainer up` visibly, even when a daemon
@@ -459,10 +473,11 @@ func WaitStopped(ctx context.Context, socket string, timeout time.Duration) erro
 }
 
 // prepareDir creates dir owner-only; the mode is enforced even when the
-// directory already exists, since it guards the socket and the client.
-func prepareDir(dir string) error {
+// directory already exists, since it guards the socket and the client;
+// getenv reads the environment of the up, for XDG_RUNTIME_DIR.
+func prepareDir(dir string, getenv func(string) string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		if os.Getenv("XDG_RUNTIME_DIR") == "" {
+		if getenv("XDG_RUNTIME_DIR") == "" {
 			return fmt.Errorf("create runtime directory %s: %w (XDG_RUNTIME_DIR is not set, so ${localEnv:XDG_RUNTIME_DIR} in devcontainer.json expands to nothing)", hostterm.Display(dir), err)
 		}
 		return fmt.Errorf("create runtime directory: %w", err)
@@ -611,7 +626,9 @@ func checkStatic(path string) error {
 // the arm a, sent to its approval socket.
 func startDaemon(ctx context.Context, cfg Config, socket string, a protocol.Arm) error {
 	logPath := filepath.Join(cfg.Dir, LogName)
-	s, err := spawn("daemon", cfg.Daemon, serveArgs(cfg, socket), cfg.Dir, logPath) // cfg.Dir: do not keep the workspace busy
+	// cfg.Dir is the working directory so that the daemon does not keep the
+	// workspace busy.
+	s, err := spawn("daemon", cfg.Daemon, ServeArgs(cfg, socket), cfg.Dir, logPath)
 	if err != nil {
 		return err
 	}
@@ -771,7 +788,7 @@ func waitReady(ctx context.Context, d readyDeadline, s spawned, ready func() (bo
 	}
 }
 
-// serveArgs is the command line of the daemon cfg describes, listening
+// ServeArgs is the command line of the daemon cfg describes, listening
 // on socket. Every setting serve takes is an explicit flag, so the
 // daemon's argv shows what it runs with and it resolves none again;
 // rereading and the mount check are given both ways (--reread or
@@ -781,7 +798,7 @@ func waitReady(ctx context.Context, d readyDeadline, s spawned, ready func() (bo
 // given: one --id-label per id label, in their order, --config-file and
 // --devcontainer-id; a part left out is unset in the daemon too (see
 // settings.Flags.ResolveAsGiven).
-func serveArgs(cfg Config, socket string) []string {
+func ServeArgs(cfg Config, socket string) []string {
 	args := []string{"serve",
 		"--socket", socket,
 		"--workspace", cfg.Workspace,

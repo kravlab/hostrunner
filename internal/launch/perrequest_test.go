@@ -180,8 +180,9 @@ func TestUpWithProcessPerRequestWritesTheEnvironmentAndTheArmRecordBesideTheRunt
 	if record.Settings["process"] != "per-request" || !maps.Equal(record.Settings, cfg.Settings.ArmSettings()) {
 		t.Errorf("settings %v, want the arm settings of up %v", record.Settings, cfg.Settings.ArmSettings())
 	}
-	if want := serveArgs(cfg, Socket(cfg.Dir))[1:]; !slices.Equal(record.ServeArgs, want) ||
-		!slices.Contains(record.ServeArgs, "--watch") || record.ServeArgs[0] != "--socket" || record.ServeArgs[1] != filepath.Join(cfg.Dir, "hostrunner.sock") {
+	if want := ServeArgs(cfg, Socket(cfg.Dir))[1:]; !slices.Equal(record.ServeArgs, want) ||
+		!slices.Contains(record.ServeArgs, "--watch") || record.ServeArgs[0] != "--socket" ||
+		record.ServeArgs[1] != filepath.Join(cfg.Dir, "hostrunner.sock") {
 		t.Errorf("serve_args %q, want the arguments of serve %q", record.ServeArgs, want)
 	}
 }
@@ -199,8 +200,10 @@ func TestUpWithProcessPerRequestRecordsTheWorkspacesAndTheBuildVersion(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if record.Workspace != "/home/u/app" || record.ContainerWorkspace != "/workspaces/app" || record.BuildVersion != "v1.2.3" {
-		t.Errorf("arm record workspace %q, container workspace %q, build version %q; want /home/u/app, /workspaces/app, v1.2.3",
+	if record.Workspace != "/home/u/app" || record.ContainerWorkspace != "/workspaces/app" ||
+		record.BuildVersion != "v1.2.3" {
+		t.Errorf("arm record workspace %q, container workspace %q, build version %q; "+
+			"want /home/u/app, /workspaces/app, v1.2.3",
 			record.Workspace, record.ContainerWorkspace, record.BuildVersion)
 	}
 }
@@ -277,7 +280,11 @@ func TestUpWithProcessPerRequestNamesTheUnitsByTheTargetOfALinkedRuntimeDir(t *t
 	if want := []string{wantSocket, wantService}; !slices.Equal(names, want) {
 		t.Errorf("unit files %q, want %q", names, want)
 	}
-	if got, want := systemctl.Calls(), [][]string{{"--user", "daemon-reload"}, {"--user", "is-active", wantSocket}, {"--user", "start", wantSocket}}; !reflect.DeepEqual(got, want) {
+	if got, want := systemctl.Calls(), [][]string{
+		{"--user", "daemon-reload"},
+		{"--user", "is-active", wantSocket},
+		{"--user", "start", wantSocket},
+	}; !reflect.DeepEqual(got, want) {
 		t.Errorf("systemctl calls %q, want %q", got, want)
 	}
 	socketUnit, err := os.ReadFile(filepath.Join(unitDir, wantSocket))
@@ -339,7 +346,8 @@ func TestUpWithProcessPerRequestFailsWithinTheReadyTimeoutWhenTheStartHangs(t *t
 	if elapsed := time.Since(began); elapsed > cfg.ReadyTimeout+time.Second {
 		t.Errorf("Up took %v, want at most the ready timeout 1s and a margin", elapsed)
 	}
-	if err == nil || !strings.Contains(err.Error(), "start the activation socket") || !strings.Contains(err.Error(), "within the ready timeout 1s") {
+	if err == nil || !strings.Contains(err.Error(), "start the activation socket") ||
+		!strings.Contains(err.Error(), "within the ready timeout 1s") {
 		t.Fatalf("Up: %v, want the start not finishing within the ready timeout 1s", err)
 	}
 	assertNoDaemon(t, cfg)
@@ -353,7 +361,8 @@ func TestUpWithProcessPerRequestReportsEachFailingStepAndStartsNoDaemon(t *testi
 		want  []string // what the error says
 	}{
 		{"the client cannot be installed", func(t *testing.T, _ *activationtest.Systemctl, _ string, cfg Config) {
-			if err := os.MkdirAll(filepath.Join(cfg.Dir, ClientName), 0o700); err != nil { // a directory where the client belongs
+			// A directory where the client belongs.
+			if err := os.MkdirAll(filepath.Join(cfg.Dir, ClientName), 0o700); err != nil {
 				t.Fatal(err)
 			}
 		}, 0, []string{"install client"}},
@@ -383,10 +392,18 @@ func TestUpWithProcessPerRequestReportsEachFailingStepAndStartsNoDaemon(t *testi
 		}, 0, []string{"write the units", "XDG_RUNTIME_DIR is not set"}},
 		{"the reload fails", func(t *testing.T, s *activationtest.Systemctl, _ string, _ Config) {
 			s.FailReload("Failed to connect to bus: No medium found")
-		}, 1, []string{"reload the user service manager", "systemctl --user daemon-reload", "Failed to connect to bus: No medium found"}},
+		}, 1, []string{
+			"reload the user service manager",
+			"systemctl --user daemon-reload",
+			"Failed to connect to bus: No medium found",
+		}},
 		{"the start fails", func(t *testing.T, s *activationtest.Systemctl, _ string, _ Config) {
 			s.FailStart("Job failed. See journalctl --user -xe for details.")
-		}, 3, []string{"start the activation socket", "systemctl --user start hostrunner-", "Job failed. See journalctl --user -xe for details."}},
+		}, 3, []string{
+			"start the activation socket",
+			"systemctl --user start hostrunner-",
+			"Job failed. See journalctl --user -xe for details.",
+		}},
 		{"the socket never appears", func(t *testing.T, s *activationtest.Systemctl, _ string, _ Config) {
 			s.NeverListen()
 		}, 3, []string{"the activation socket " + "SOCKET" + " did not appear within the ready timeout 500ms"}},
@@ -493,8 +510,9 @@ func TestUpWithProcessPerRequestKeepsADaemonServingAllowedRulesForRulesNotAllowe
 	if got, _ := os.ReadFile(filepath.Join(cfg.Dir, "fake.armed")); string(got) != "armed\narmed\n" {
 		t.Errorf("arms %q, want the running daemon armed again", got)
 	}
-	if want := "; the daemon keeps serving the allowed rules (digest missing)\n"; !strings.HasSuffix(stderr.String(), want) {
-		t.Errorf("stderr %q, want it to end with %q", stderr.String(), want)
+	wantSuffix := "; the daemon keeps serving the allowed rules (digest missing)\n"
+	if !strings.HasSuffix(stderr.String(), wantSuffix) {
+		t.Errorf("stderr %q, want it to end with %q", stderr.String(), wantSuffix)
 	}
 	if _, ok, err := pendingOf(t, cfg); err != nil || !ok {
 		t.Errorf("Pending = %v, %v, want the request recorded", ok, err)
@@ -536,7 +554,11 @@ func TestUpWithProcessOwnReplacesTheActivationSocketOfTheRuntimeDir(t *testing.T
 	if units, err := os.ReadDir(unitDir); err != nil || len(units) != 0 {
 		t.Errorf("unit files %v, %v; want none", units, err)
 	}
-	for _, path := range []string{activation.EnvFile(cfg.Dir), activation.RecordFile(cfg.Dir), activation.RulesCopyFile(cfg.Dir)} {
+	for _, path := range []string{
+		activation.EnvFile(cfg.Dir),
+		activation.RecordFile(cfg.Dir),
+		activation.RulesCopyFile(cfg.Dir),
+	} {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("%s: %v, want it removed", path, err)
 		}
@@ -862,9 +884,12 @@ func TestUpWithProcessPerRequestKeepsTheRulesItArmedWith(t *testing.T) {
 // standing approvals file and its lock file beside it.
 func grantStanding(t *testing.T, base string) {
 	t.Helper()
-	err := activation.UpdateStanding(activation.StandingLockFile(base), activation.StandingFile(base), func(s *activation.Standing) error {
+	lockFile, standingFile := activation.StandingLockFile(base), activation.StandingFile(base)
+	err := activation.UpdateStanding(lockFile, standingFile, func(s *activation.Standing) error {
 		s.Last++
-		s.Approvals = append(s.Approvals, protocol.HeldApproval{Standing: protocol.Standing{N: s.Last, Argv: []string{"touch", "a"}, Cwd: "/workspaces/new"}})
+		s.Approvals = append(s.Approvals, protocol.HeldApproval{
+			Standing: protocol.Standing{N: s.Last, Argv: []string{"touch", "a"}, Cwd: "/workspaces/new"},
+		})
 		return nil
 	})
 	if err != nil {

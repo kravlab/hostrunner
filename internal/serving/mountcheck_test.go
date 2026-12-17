@@ -1,4 +1,4 @@
-package main
+package serving
 
 import (
 	"context"
@@ -56,11 +56,11 @@ func TestWireMountCheckOnSetsTheCallbacksAndItsOption(t *testing.T) {
 // whose workspace settings file is .devcontainer/hostrunner.yaml, which
 // does not exist. It waits long enough for a container that a test can
 // ask before one starts.
-func mountCheckConfig(t *testing.T) serveConfig {
+func mountCheckConfig(t *testing.T) Config {
 	t.Helper()
 	cfg := watchConfig(t)
 	cfg.StartupTimeout = 10 * time.Second
-	dc := filepath.Join(cfg.workspace, ".devcontainer")
+	dc := filepath.Join(cfg.Workspace, ".devcontainer")
 	if err := os.Mkdir(dc, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -74,32 +74,40 @@ func mountCheckConfig(t *testing.T) serveConfig {
 
 // workspaceMount mounts the workspace of cfg writable at its container
 // path, as a devcontainer does.
-func workspaceMount(cfg serveConfig) watch.Mount {
-	return watch.Mount{Source: cfg.workspace, Destination: cfg.containerWorkspace}
+func workspaceMount(cfg Config) watch.Mount {
+	return watch.Mount{Source: cfg.Workspace, Destination: cfg.ContainerWorkspace}
 }
 
 // readOnlyDevcontainer mounts the .devcontainer directory of cfg's
 // workspace read-only over the workspace mount.
-func readOnlyDevcontainer(cfg serveConfig) watch.Mount {
+func readOnlyDevcontainer(cfg Config) watch.Mount {
 	return watch.Mount{
-		Source:      filepath.Join(cfg.workspace, ".devcontainer"),
-		Destination: cfg.containerWorkspace + "/.devcontainer",
+		Source:      filepath.Join(cfg.Workspace, ".devcontainer"),
+		Destination: cfg.ContainerWorkspace + "/.devcontainer",
 		ReadOnly:    true,
 	}
 }
 
 // runServedOutput runs argv in the container workspace of cfg's serve and
 // returns its exit code and what the client wrote to stderr.
-func runServedOutput(cfg serveConfig, argv ...string) (int, string) {
+func runServedOutput(cfg Config, argv ...string) (int, string) {
 	var stderr strings.Builder
-	code := client.Run(context.Background(), transport.Unix{Path: cfg.socket}, argv, cfg.containerWorkspace, strings.NewReader(""), &stderr, &stderr)
+	code := client.Run(
+		context.Background(),
+		transport.Unix{Path: cfg.socket},
+		argv,
+		cfg.ContainerWorkspace,
+		strings.NewReader(""),
+		&stderr,
+		&stderr,
+	)
 	return code, stderr.String()
 }
 
 // runOnceChecked runs argv on cfg's serve once its mount check has run,
 // retrying while the client is told it is pending (125), for 5 s at
 // most, and returns the exit code and stderr of the first run past it.
-func runOnceChecked(t *testing.T, cfg serveConfig, argv ...string) (int, string) {
+func runOnceChecked(t *testing.T, cfg Config, argv ...string) (int, string) {
 	t.Helper()
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(cfg.PollInterval) {
 		code, stderr := runServedOutput(cfg, argv...)
@@ -145,30 +153,30 @@ func TestServeWatchRunsCommandsWhenTheContainerCannotWriteItsConfig(t *testing.T
 func TestServeWatchRefusesCommandsWhenTheContainerCanWriteItsConfig(t *testing.T) {
 	tests := []struct {
 		name   string
-		adjust func(cfg *serveConfig)
-		mounts func(cfg serveConfig) []watch.Mount
+		adjust func(cfg *Config)
+		mounts func(cfg Config) []watch.Mount
 		want   string // the container path the refusal names, under the container workspace
 	}{
 		{
 			name:   "the .devcontainer directory",
-			adjust: func(*serveConfig) {},
-			mounts: func(cfg serveConfig) []watch.Mount { return []watch.Mount{workspaceMount(cfg)} },
+			adjust: func(*Config) {},
+			mounts: func(cfg Config) []watch.Mount { return []watch.Mount{workspaceMount(cfg)} },
 			want:   "/.devcontainer",
 		},
 		{
 			name: "a rules file outside it",
-			adjust: func(cfg *serveConfig) {
-				cfg.RulesFile = moveFile(t, cfg.RulesFile, filepath.Join(cfg.workspace, "rules.yaml"))
+			adjust: func(cfg *Config) {
+				cfg.RulesFile = moveFile(t, cfg.RulesFile, filepath.Join(cfg.Workspace, "rules.yaml"))
 			},
-			mounts: func(cfg serveConfig) []watch.Mount {
+			mounts: func(cfg Config) []watch.Mount {
 				return []watch.Mount{workspaceMount(cfg), readOnlyDevcontainer(cfg)}
 			},
 			want: "/rules.yaml",
 		},
 		{
 			name:   "a workspace settings file outside it",
-			adjust: func(cfg *serveConfig) { cfg.workspaceSettings = filepath.Join(cfg.workspace, "hostrunner.yaml") },
-			mounts: func(cfg serveConfig) []watch.Mount {
+			adjust: func(cfg *Config) { cfg.workspaceSettings = filepath.Join(cfg.Workspace, "hostrunner.yaml") },
+			mounts: func(cfg Config) []watch.Mount {
 				return []watch.Mount{workspaceMount(cfg), readOnlyDevcontainer(cfg)}
 			},
 			want: "/hostrunner.yaml",
@@ -183,11 +191,11 @@ func TestServeWatchRefusesCommandsWhenTheContainerCanWriteItsConfig(t *testing.T
 			rt.SetMounts("c", tt.mounts(cfg)...)
 			rt.Start("c")
 			code, stderr := runOnceChecked(t, cfg, "true")
-			if want := cfg.containerWorkspace + tt.want; code != protocol.ExitRejected || !strings.Contains(stderr, want) {
+			if want := cfg.ContainerWorkspace + tt.want; code != protocol.ExitRejected || !strings.Contains(stderr, want) {
 				t.Fatalf("got %d, %q; want %d naming %s", code, stderr, protocol.ExitRejected, want)
 			}
-			if strings.Contains(stderr, cfg.workspace) {
-				t.Fatalf("the refusal %q names the host workspace %s", stderr, cfg.workspace)
+			if strings.Contains(stderr, cfg.Workspace) {
+				t.Fatalf("the refusal %q names the host workspace %s", stderr, cfg.Workspace)
 			}
 			if !strings.Contains(stderr, "mount_check: false in the host settings file, HOSTRUNNER_MOUNT_CHECK=false or --no-mount-check") {
 				t.Fatalf("the refusal %q does not say how to turn the check off", stderr)
@@ -198,8 +206,13 @@ func TestServeWatchRefusesCommandsWhenTheContainerCanWriteItsConfig(t *testing.T
 
 // devcontainerVolume mounts the volume named name writable over the
 // .devcontainer directory of cfg's workspace.
-func devcontainerVolume(cfg serveConfig, name string) watch.Mount {
-	return watch.Mount{Type: "volume", Name: name, Source: "/var/lib/example/volumes/" + name + "/_data", Destination: cfg.containerWorkspace + "/.devcontainer"}
+func devcontainerVolume(cfg Config, name string) watch.Mount {
+	return watch.Mount{
+		Type:        "volume",
+		Name:        name,
+		Source:      "/var/lib/example/volumes/" + name + "/_data",
+		Destination: cfg.ContainerWorkspace + "/.devcontainer",
+	}
 }
 
 // A volume over .devcontainer, the workspace mounted read-only, is judged
@@ -239,7 +252,7 @@ func TestServeWatchJudgesAVolumeByItsDevice(t *testing.T) {
 			if tt.volume != nil {
 				v := *tt.volume
 				if d, ok := v.Options["device"]; ok {
-					v.Options = map[string]string{"type": "none", "o": "bind", "device": filepath.Join(cfg.workspace, d)}
+					v.Options = map[string]string{"type": "none", "o": "bind", "device": filepath.Join(cfg.Workspace, d)}
 				}
 				rt.SetVolume("dc", v)
 			}
@@ -252,8 +265,8 @@ func TestServeWatchJudgesAVolumeByItsDevice(t *testing.T) {
 			if code != tt.wantCode || !strings.Contains(stderr, tt.want) {
 				t.Fatalf("got %d, %q; want %d with %q", code, stderr, tt.wantCode, tt.want)
 			}
-			if strings.Contains(stderr, cfg.workspace) {
-				t.Fatalf("the refusal %q names the host workspace %s", stderr, cfg.workspace)
+			if strings.Contains(stderr, cfg.Workspace) {
+				t.Fatalf("the refusal %q names the host workspace %s", stderr, cfg.Workspace)
 			}
 		})
 	}
@@ -291,11 +304,18 @@ func TestServeWatchChecksAContainerThatJoinsTheArm(t *testing.T) {
 	rt.Start("recreated")
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(cfg.PollInterval) {
 		code, stderr := runServedOutput(cfg, "true")
-		if want := cfg.containerWorkspace + "/.devcontainer"; code == protocol.ExitRejected && strings.Contains(stderr, want) {
+		if want := cfg.ContainerWorkspace + "/.devcontainer"; code == protocol.ExitRejected &&
+			strings.Contains(stderr, want) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("got %d, %q; want %d naming %s once the recreated container joined", code, stderr, protocol.ExitRejected, cfg.containerWorkspace+"/.devcontainer")
+			t.Fatalf(
+				"got %d, %q; want %d naming %s once the recreated container joined",
+				code,
+				stderr,
+				protocol.ExitRejected,
+				cfg.ContainerWorkspace+"/.devcontainer",
+			)
 		}
 	}
 }
@@ -307,17 +327,17 @@ func TestServeWatchChecksAContainerThatJoinsTheArm(t *testing.T) {
 func TestServeWatchMountCheckIsPendingAfterARearm(t *testing.T) {
 	tests := []struct {
 		name     string
-		start    func(rt *watchtest.Runtime, cfg serveConfig) // after the re-arm
+		start    func(rt *watchtest.Runtime, cfg Config) // after the re-arm
 		wantCode int
 	}{
 		{
 			name:     "the running container reused",
-			start:    func(*watchtest.Runtime, serveConfig) {},
+			start:    func(*watchtest.Runtime, Config) {},
 			wantCode: 0,
 		},
 		{
 			name: "a new container that can write its config",
-			start: func(rt *watchtest.Runtime, cfg serveConfig) {
+			start: func(rt *watchtest.Runtime, cfg Config) {
 				rt.Stop("c")
 				rt.SetMounts("new", workspaceMount(cfg))
 				rt.Start("new")

@@ -285,7 +285,8 @@ func killNewDaemon(t *testing.T, pid int) {
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		n, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, int(max(time.Until(deadline), 0).Milliseconds()))
+		timeoutMs := int(max(time.Until(deadline), 0).Milliseconds())
+		n, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, timeoutMs)
 		switch {
 		case errors.Is(err, unix.EINTR):
 			continue
@@ -557,7 +558,8 @@ func TestRestartOfAHubWithoutARecordIsRefusedAndLeavesItRunning(t *testing.T) {
 	r := restartConfig(t)
 	allowRestart(t, r, h.workspace, h.dir)
 	out, err := runStop(t, stop.Config{Dir: h.dir, Restart: r})
-	want := h.dir + ": the hub of an approval session answers there, not a daemon: nothing to restart; hostrunner up serves it"
+	want := h.dir + ": the hub of an approval session answers there, not a daemon: " +
+		"nothing to restart; hostrunner up serves it"
 	if err == nil || err.Error() != want {
 		t.Fatalf("got %v, want %q; printed %q", err, want, out)
 	}
@@ -600,7 +602,8 @@ func TestRestartAllRestartsTheDaemonAndRefusesTheHubBesideIt(t *testing.T) {
 	if err == nil || err.Error() != "1 of 2 not stopped" {
 		t.Errorf("got %v, want 1 of 2 not stopped; printed %q", err, out)
 	}
-	refusal := "hostrunner: " + h.dir + ": the hub of an approval session answers there, not a daemon: nothing to restart; hostrunner up serves it\n"
+	refusal := "hostrunner: " + h.dir + ": the hub of an approval session answers there, not a daemon: " +
+		"nothing to restart; hostrunner up serves it\n"
 	if !strings.Contains(out, refusal) {
 		t.Errorf("printed %q, want the refusal %q", out, refusal)
 	}

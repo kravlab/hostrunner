@@ -157,7 +157,11 @@ func (w *holdingWriter) Write(p []byte) (int, error) {
 func TestOutputBeingTakenAsASessionTakesOverIsNotToldToTheNewSession(t *testing.T) {
 	s, _, oldPeer := approvalsServer(t)
 	collectFrames(oldPeer)
-	run := s.approvals.startRun(protocol.RunStarted{Argv: []string{"make", "test"}, Approval: protocol.ScopeOnce, Request: 1})
+	run := s.approvals.startRun(protocol.RunStarted{
+		Argv:     []string{"make", "test"},
+		Approval: protocol.ScopeOnce,
+		Request:  1,
+	})
 	w := &holdingWriter{entered: make(chan struct{}, 1), release: make(chan struct{})}
 	written := make(chan struct{})
 	go func() {

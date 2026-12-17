@@ -181,7 +181,11 @@ func TestListUnitsPrintsTheMatchingInstances(t *testing.T) {
 	var instances []string
 	eventually(t, "two instances", func() bool { instances = s.Instances(testSocketUnit); return len(instances) == 2 })
 
-	got := mustRun(t, "--user", "list-units", "--plain", "--no-legend", "--full", "other-*.service", "hostrunner-0123456789abcdef@*.service")
+	got := mustRun(
+		t,
+		"--user", "list-units", "--plain", "--no-legend", "--full",
+		"other-*.service", "hostrunner-0123456789abcdef@*.service",
+	)
 	want := instances[0] + " loaded active running test request process\n" +
 		instances[1] + " loaded active running test request process\n"
 	if got != want {
@@ -196,7 +200,10 @@ func TestListUnitsPrintsAnInstanceWhoseRequestProcessFailedAsFailed(t *testing.T
 	s, socket := startSocket(t, `/bin/sh -c "sleep 0.3; exit 3"`, true)
 	connect(t, socket)
 	var instances []string
-	eventually(t, "the instance to start", func() bool { instances = s.Instances(testSocketUnit); return len(instances) == 1 })
+	eventually(t, "the instance to start", func() bool {
+		instances = s.Instances(testSocketUnit)
+		return len(instances) == 1
+	})
 	eventually(t, "the instance to exit", func() bool { return len(s.Instances(testSocketUnit)) == 0 })
 
 	got := mustRun(t, "--user", "list-units", "--plain", "--no-legend", "--full", "hostrunner-0123456789abcdef@*.service")

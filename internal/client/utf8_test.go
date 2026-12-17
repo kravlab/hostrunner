@@ -152,7 +152,9 @@ func TestDaemonRefusesARequestThatIsNotUTF8(t *testing.T) {
 			"high surrogate before an escape":   requestJSON(`"touch"`, `"marker"`, `"`+esc(0xd800)+`\n"`),
 			"high surrogate before a character": requestJSON(`"touch"`, `"marker"`, `"`+esc(0xd800)+`A"`),
 		}
-		frames := map[string]protocol.FrameType{"run": protocol.FrameRequest, "dry run": protocol.FrameDryRun, "ask": protocol.FrameAsk}
+		frames := map[string]protocol.FrameType{
+			"run": protocol.FrameRequest, "dry run": protocol.FrameDryRun, "ask": protocol.FrameAsk,
+		}
 		for fname, typ := range frames {
 			for pname, payload := range payloads {
 				t.Run(fname+"/"+pname, func(t *testing.T) {

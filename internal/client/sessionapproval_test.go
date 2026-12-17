@@ -28,11 +28,12 @@ func TestSessionApprovalLetsTheSameCommandThrough(t *testing.T) {
 		var log lockedBuffer
 		h := m.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
 		s := h.startSession(t)
-		if got, want := h.grantSession(t, s, false, "touch", "marker"), (result{stderr: waitingNoRule + approvedSession}); got != want {
+		got, want := h.grantSession(t, s, false, "touch", "marker"), result{stderr: waitingNoRule + approvedSession}
+		if got != want {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
 		waitForLog(t, &log, `msg="approval answered" approval_id=1 scope=session`)
-		waitForLog(t, &log, `msg="session approval granted" approval=1 argv="[touch marker]"`)
+		waitForLog(t, h.logs(&log), `msg="session approval granted" approval=1 argv="[touch marker]"`)
 		waitForLog(t, &log, `approved=session approval_id=1`)
 		marker := filepath.Join(h.hostRoot, "marker")
 		for _, argv := range [][]string{{"touch", "marker"}, {"--ask", "touch", "marker"}} {
@@ -47,7 +48,8 @@ func TestSessionApprovalLetsTheSameCommandThrough(t *testing.T) {
 			}
 		}
 		waitForLog(t, &log, `approved=session code=0`)
-		if got := h.run(t, containerRoot, "", "--dry-run", "touch", "marker"); got != (result{stderr: "hostrun: dry run: allowed by a session approval\n"}) {
+		wantDry := result{stderr: "hostrun: dry run: allowed by a session approval\n"}
+		if got := h.run(t, containerRoot, "", "--dry-run", "touch", "marker"); got != wantDry {
 			t.Fatalf("dry run: got %+v", got)
 		}
 	})
@@ -124,7 +126,8 @@ func TestSessionApprovalWithANewPathFailureIsAskedAgain(t *testing.T) {
 		if err := os.Symlink(filepath.Join(t.TempDir(), "outside"), inside); err != nil {
 			t.Fatal(err)
 		}
-		if got := h.run(t, containerRoot, "", "cat", "-n", "inside"); got.code != protocol.ExitRejected || !strings.Contains(got.stderr, "(ask for an approval: hostrun --ask …; guarded") {
+		if got := h.run(t, containerRoot, "", "cat", "-n", "inside"); got.code != protocol.ExitRejected ||
+			!strings.Contains(got.stderr, "(ask for an approval: hostrun --ask …; guarded") {
 			t.Fatalf("got %+v, want a refusal hinting at --ask", got)
 		}
 		ch := h.ask(t, "cat", "-n", "inside")
@@ -151,14 +154,17 @@ func TestSessionAndStandingApprovalsAreListedTogether(t *testing.T) {
 		s.waitFor(t, "> ")
 		s.answer(t, "standing")
 		list := s.waitFor(t, "> ")
-		for _, want := range []string{"  1  touch a   in " + containerRoot + "\n", "  2  touch b   in " + containerRoot + "   session\n"} {
+		for _, want := range []string{
+			"  1  touch a   in " + containerRoot + "\n",
+			"  2  touch b   in " + containerRoot + "   session\n",
+		} {
 			if !strings.Contains(list, want) {
 				t.Errorf("the list %q lacks %q", list, want)
 			}
 		}
 		s.answer(t, "revoke 2")
 		s.waitFor(t, "revoked 2\n")
-		waitForLog(t, &log, `msg="session approval revoked" approval=2`)
+		waitForLog(t, h.logs(&log), `msg="session approval revoked" approval=2`)
 		if got := h.run(t, containerRoot, "", "touch", "b"); got.code != protocol.ExitRejected {
 			t.Fatalf("got %+v, want it refused once revoked", got)
 		}
@@ -180,7 +186,7 @@ func TestSessionApprovalEndsWhenTheSessionLeaves(t *testing.T) {
 		h.grantStanding(t, s, false, "touch", "other")
 		s.cancel()
 		<-s.ended
-		waitForLog(t, &log, `msg="session approvals ended" count=1 reason="session left"`)
+		waitForLog(t, h.logs(&log), `msg="session approvals ended" count=1 reason="session left"`)
 		if got := h.run(t, containerRoot, "", "touch", "marker"); got.code != protocol.ExitRejected {
 			t.Fatalf("got %+v, want it refused once the session left", got)
 		}
@@ -226,11 +232,11 @@ func TestSessionApprovalEndsOnATakeOver(t *testing.T) {
 		h := m.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
 		first := h.startSession(t)
 		h.grantSession(t, first, false, "touch", "marker")
-		second := launchSession(t, approval.Config{Socket: h.approvalSocket, Hub: h.hub})
+		second := launchSession(t, approval.Config{Socket: h.approvalSocket, Hub: h.hub()})
 		second.waitFor(t, takeOverPromptText)
 		second.answer(t, "y")
 		first.waitFor(t, "taken over by another session\n")
-		waitForLog(t, &log, `msg="session approvals ended" count=1 reason="taken over"`)
+		waitForLog(t, h.logs(&log), `msg="session approvals ended" count=1 reason="taken over"`)
 		second.waitFor(t, "> ")
 		second.answer(t, "standing")
 		second.waitFor(t, "no approvals\n")
@@ -256,7 +262,8 @@ func TestSessionApprovalEndsWhenTheSessionIsDropped(t *testing.T) {
 		if err := protocol.DecodeJSON(f, &req); err != nil {
 			t.Fatal(err)
 		}
-		if err := protocol.WriteJSON(conn, protocol.FrameAnswer, protocol.Answer{ID: req.ID, Scope: protocol.ScopeSession}); err != nil {
+		answer := protocol.Answer{ID: req.ID, Scope: protocol.ScopeSession}
+		if err := protocol.WriteJSON(conn, protocol.FrameAnswer, answer); err != nil {
 			t.Fatal(err)
 		}
 		if got := awaitResult(t, ch); got.code != 0 {
@@ -265,7 +272,7 @@ func TestSessionApprovalEndsWhenTheSessionIsDropped(t *testing.T) {
 		// The session stops reading: a request large enough to fill the
 		// socket's buffer is not taken, and the daemon drops it.
 		awaitResult(t, h.ask(t, "touch", strings.Repeat("x", 400*1024)))
-		waitForLog(t, &log, `msg="session approvals ended" count=1 reason="session left"`)
+		waitForLog(t, h.logs(&log), `msg="session approvals ended" count=1 reason="session left"`)
 		if got := h.run(t, containerRoot, "", "touch", "marker"); got.code != protocol.ExitRejected {
 			t.Fatalf("got %+v, want it refused once the session was dropped", got)
 		}

@@ -17,7 +17,9 @@ import (
 // serveHubWithStandingFile serves a hub until the test ends, its standing
 // file holding the standing approvals of argvs, one each, and returns its
 // approval socket and the paths of its standing file and that file's lock.
-func serveHubWithStandingFile(t *testing.T, log *slog.Logger, argvs ...[]string) (socket string, files daemon.StandingFiles) {
+func serveHubWithStandingFile(
+	t *testing.T, log *slog.Logger, argvs ...[]string,
+) (socket string, files daemon.StandingFiles) {
 	t.Helper()
 	al, socket := approvalListener(t)
 	dir := t.TempDir()
@@ -25,7 +27,9 @@ func serveHubWithStandingFile(t *testing.T, log *slog.Logger, argvs ...[]string)
 	err := activation.UpdateStanding(files.Lock, files.Path, func(st *activation.Standing) error {
 		for _, argv := range argvs {
 			st.Last++
-			st.Approvals = append(st.Approvals, protocol.HeldApproval{Standing: protocol.Standing{N: st.Last, Argv: argv, Cwd: containerRoot}})
+			st.Approvals = append(st.Approvals, protocol.HeldApproval{
+				Standing: protocol.Standing{N: st.Last, Argv: argv, Cwd: containerRoot},
+			})
 		}
 		return nil
 	})

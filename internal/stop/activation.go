@@ -32,31 +32,28 @@ func (t *term) stopActivationOrDaemon(ctx context.Context, cfg Config, dir strin
 	return err
 }
 
-// stopActivation stops the activation socket of the runtime directory
-// dir, holding its lock meanwhile, as stopDaemon does (also while the
-// human answers and the requests finish), and removes what `up` left of
-// it (see launch.ActivationSocket), each systemctl step within
-// cfg.StopTimeout. A restart prepares its replacement first (see
-// activationEnding). While request processes run, cfg.Answer, or the
-// human, says whether they are killed or finish (see whatOfRequests);
-// leaving it running stops nothing. Before anything is stopped it says, as
-// a stop of a daemon does, how many standing and session approvals end with
-// the hub of an approval session answering on the approval socket (see
-// sayHubApprovals), before removing the activation socket deletes the
-// standing approvals; also when the stop then is left running, or the wait
-// for the requests ends early and keeps the hub. Once the socket is stopped, the
-// requests are killed or waited for (see waitRequests), then it is
-// removed, also when the wait ended early, which is an error saying the
-// requests finish on their own and starts no replacement. Once removed,
-// so that no new request process starts, the hub of an approval session
-// answering on its approval socket is stopped (see launch.StopHub), unless the
-// wait ended early: the requests finishing on their own keep it. A step that
-// fails is an error naming it, and leaves what later steps would remove.
-// The activation socket is looked up again once the lock is held, as a
-// concurrent `up` may have replaced it while the stop waited: none found
-// is errNoActivation, with nothing of it touched (no systemctl call); a
-// lookup that fails is an error naming dir, the activation socket keeps
+// stopActivation stops the activation socket of the runtime directory dir
+// and removes what `up` left of it, holding dir's lock throughout, as
+// stopDaemon does. Each systemctl step runs within cfg.StopTimeout; a step
+// that fails is an error naming it and leaves what later steps would
+// remove. A restart prepares its replacement first (activationEnding).
+//
+// The socket is looked up again under the lock, since a concurrent `up`
+// may have replaced it: none found is errNoActivation, with no systemctl
+// call; a failed lookup is an error naming dir, and the socket keeps
 // running.
+//
+// While request processes run, cfg.Answer or the human decides whether they
+// are killed or left to finish; leaving the socket running stops nothing.
+// Before anything stops, even if the stop is then left running, it reports
+// how many standing and session approvals end with the approval-session
+// hub, since removing the socket deletes the standing approvals.
+//
+// After the socket stops, the requests are killed or awaited, then the
+// socket is removed. Only then, so that no new request process starts, is
+// the hub stopped (launch.StopHub). A wait that ends early still removes
+// the socket, but keeps the hub for the requests finishing on their own,
+// starts no replacement, and is an error saying so.
 func (t *term) stopActivation(ctx context.Context, cfg Config, dir string) error {
 	name := hostterm.Display(dir)
 	unlock, err := t.lock(ctx, dir)
@@ -69,11 +66,11 @@ func (t *term) stopActivation(ctx context.Context, cfg Config, dir string) error
 		return fmt.Errorf("%s: %w; the activation socket keeps running", name, err)
 	}
 	if !found {
-		return fmt.Errorf("%s: %w", name, errNoActivation)
+		return named(name, errNoActivation)
 	}
 	a, err := launch.NewActivationSocket(dir, cfg.UnitDir)
 	if err != nil {
-		return fmt.Errorf("%s: %w", name, err)
+		return named(name, err)
 	}
 	e, err := t.activationEnding(cfg, dir)
 	if err != nil {
@@ -84,7 +81,7 @@ func (t *term) stopActivation(ctx context.Context, cfg Config, dir string) error
 	t.sayHubApprovals(ctx, name, dir)
 	requests, err := a.RequestProcesses(ctx, cfg.StopTimeout)
 	if err != nil {
-		return fmt.Errorf("%s: %w", name, err)
+		return named(name, err)
 	}
 	answer := cfg.Answer
 	if len(requests) > 0 {
@@ -93,7 +90,7 @@ func (t *term) stopActivation(ctx context.Context, cfg Config, dir string) error
 		}
 	}
 	if err := a.Stop(ctx, cfg.StopTimeout); err != nil {
-		return fmt.Errorf("%s: %w", name, err)
+		return named(name, err)
 	}
 	interrupted, err := t.endRequests(ctx, cfg, a, name, len(requests), answer)
 	if err != nil {
@@ -102,7 +99,7 @@ func (t *term) stopActivation(ctx context.Context, cfg Config, dir string) error
 	// Once stopped, it is removed whatever ends the stop meanwhile, so
 	// that no unit or file of a stopped activation socket stays behind.
 	if err := a.Remove(context.WithoutCancel(ctx), cfg.StopTimeout); err != nil {
-		return fmt.Errorf("%s: %w", name, err)
+		return named(name, err)
 	}
 	if interrupted != nil {
 		return fmt.Errorf("%s: stopped, %w", name, interrupted)
@@ -141,21 +138,34 @@ func (t *term) sayHubApprovals(ctx context.Context, name, dir string) {
 // waitRequests); none needs nothing. A wait that ended early returns
 // interrupted, the requests finishing on their own, and no error; a step
 // that fails is an error naming name.
-func (t *term) endRequests(ctx context.Context, cfg Config, a launch.ActivationSocket, name string, n int, answer Answer) (interrupted, err error) {
+func (t *term) endRequests(
+	ctx context.Context,
+	cfg Config,
+	a launch.ActivationSocket,
+	name string,
+	n int,
+	answer Answer,
+) (interrupted, err error) {
 	switch {
 	case n == 0:
 		return nil, nil
 	case answer == Kill:
 		if err := a.KillRequestProcesses(ctx, cfg.StopTimeout); err != nil {
-			return nil, fmt.Errorf("%s: %w", name, err)
+			return nil, named(name, err)
 		}
 		return nil, nil
 	}
 	err = t.waitRequests(ctx, cfg, a, name)
 	if err != nil && !errors.Is(err, errInterrupted) {
-		return nil, fmt.Errorf("%s: %w", name, err)
+		return nil, named(name, err)
 	}
 	return err, nil
+}
+
+// named returns err with the name of the activation socket it is about, as
+// the errors of stopActivation give it: "name: err".
+func named(name string, err error) error {
+	return fmt.Errorf("%s: %w", name, err)
 }
 
 // activationEnding returns what follows the activation socket of dir
@@ -183,7 +193,11 @@ func (t *term) activationEnding(cfg Config, dir string) (ending, error) {
 		return ending{}, fmt.Errorf("%s: no activation socket to restart", name)
 	}
 	if record.Workspace == "" {
-		return ending{}, fmt.Errorf("%s: its arm record names no workspace; the activation socket keeps running: run hostrunner up in its workspace again", name)
+		return ending{}, fmt.Errorf(
+			"%s: its arm record names no workspace; the activation socket keeps running: "+
+				"run hostrunner up in its workspace again",
+			name,
+		)
 	}
 	info := record.DaemonInfo()
 	return t.replacement(cfg, dir, &info, "the activation socket")
@@ -202,7 +216,12 @@ func (t *term) whatOfRequests(ctx context.Context, cfg Config, name string, n in
 	}
 	// A request process does not say what it runs.
 	fmt.Fprintf(t.out, "%s runs %d requests\n", name, n)
-	text, err := t.pick(ctx, "k kills them, w waits for them to finish, q leaves the activation socket running [k/w/q] ? ", "kwq", nil)
+	text, err := t.pick(
+		ctx,
+		"k kills them, w waits for them to finish, q leaves the activation socket running [k/w/q] ? ",
+		"kwq",
+		nil,
+	)
 	switch {
 	case errors.Is(err, errInterrupted):
 		return Ask, fmt.Errorf("%w: %s left running", err, name)
@@ -257,7 +276,12 @@ func (t *term) waitRequests(ctx context.Context, cfg Config, a launch.Activation
 // tick, until none runs. It returns interrupted when Ctrl+C arrives first;
 // otherwise it returns the error ending the wait, nil once none runs, or
 // errRequestsFinish once ctx ends.
-func (t *term) pollRequests(ctx context.Context, cfg Config, a launch.ActivationSocket, tick *time.Ticker) (interrupted bool, err error) {
+func (t *term) pollRequests(
+	ctx context.Context,
+	cfg Config,
+	a launch.ActivationSocket,
+	tick *time.Ticker,
+) (interrupted bool, err error) {
 	for {
 		requests, err := a.RequestProcesses(ctx, cfg.StopTimeout)
 		if ctx.Err() != nil {

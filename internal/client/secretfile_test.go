@@ -36,7 +36,8 @@ func TestRunTakesASecretFromAHostFile(t *testing.T) {
 
 		dir := fixedDir(t)
 		writeToken(t, filepath.Join(dir, "token"))
-		config := strings.Replace(commandRules(`{file: token}`), "  - command: sh\n", "  - command: sh\n    dir: "+dir+"\n", 1)
+		config := strings.Replace(
+			commandRules(`{file: token}`), "  - command: sh\n", "  - command: sh\n    dir: "+dir+"\n", 1)
 		h = m.startDaemon(t, policy(t, config))
 		if got, rec := h.recorded(t, "sh"); got != (result{}) || rec != testToken+"\n" {
 			t.Fatalf("relative to dir: got %+v, the program got %q", got, rec)
@@ -50,7 +51,8 @@ func TestRunRefusesAMissingSecretFile(t *testing.T) {
 	forEachMode(t, func(t *testing.T, m mode) {
 		h := m.startDaemon(t, policy(t, commandRules(`{file: missing}`)))
 		got, rec := h.recorded(t, "sh")
-		if want := (result{code: protocol.ExitHostrunError, stderr: "hostrun: secret \"token\" is not available\n"}); got != want || rec != "" {
+		want := result{code: protocol.ExitHostrunError, stderr: "hostrun: secret \"token\" is not available\n"}
+		if got != want || rec != "" {
 			t.Fatalf("got %+v, the program got %q; want %+v", got, rec, want)
 		}
 	})

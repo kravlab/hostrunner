@@ -76,7 +76,8 @@ func TestADryRunOfARepeatIsNotShown(t *testing.T) {
 		h := m.startDaemon(t, policy(t, echoAlone))
 		s := h.startSession(t)
 		h.grantStanding(t, s, false, "touch", "marker")
-		if got := h.run(t, containerRoot, "", "--dry-run", "touch", "marker"); got != (result{stderr: "hostrun: dry run: allowed by a standing approval\n"}) {
+		got := h.run(t, containerRoot, "", "--dry-run", "touch", "marker")
+		if got != (result{stderr: "hostrun: dry run: allowed by a standing approval\n"}) {
 			t.Fatalf("dry run: got %+v", got)
 		}
 		h.run(t, containerRoot, "", "touch", "marker")

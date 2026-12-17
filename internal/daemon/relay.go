@@ -21,9 +21,11 @@ import (
 // guards requests and approved, and is held alone. sending makes each
 // frame the relay sends, FrameHeld first, and the move (see move) one at
 // a time, and guards moved: once the request process is told the hub
-// moved, it is sent nothing more.
+// moved, it is sent nothing more. mount is the hub's mount check, which
+// keeps the results the request process forwards.
 type relay struct {
 	s        *Server
+	mount    *mountState
 	c        *sessionConn
 	awaiting sync.WaitGroup
 	mu       sync.Mutex
@@ -65,36 +67,46 @@ type relayedRequest struct {
 // A frame it cannot take (one that does not decode, of a type that does
 // not belong on a relay, of a run that is not going, or a failed mount
 // check without its key) is refused and ends the relay too.
-func (s *Server) handleRelay(ctx context.Context, c *sessionConn, f protocol.Frame) {
-	var rl protocol.Relay
-	if err := protocol.DecodeJSON(f, &rl); err != nil {
-		s.sessionRefused(c.out, c.pid, err)
+func (h *hub) handleRelay(ctx context.Context, c *sessionConn, f protocol.Frame) {
+	s := h.s
+	rl, ok := decodeRelayed[protocol.Relay](s, c, f)
+	if !ok {
 		return
 	}
 	if rl.Version != protocol.ApprovalVersion {
-		s.sessionRefused(c.out, c.pid, fmt.Errorf("approval protocol version mismatch: request process %d, hub %d", rl.Version, protocol.ApprovalVersion))
+		s.sessionRefused(c.out, c.pid, fmt.Errorf(
+			"approval protocol version mismatch: request process %d, hub %d",
+			rl.Version,
+			protocol.ApprovalVersion,
+		))
 		return
 	}
 	if !rl.Deadline.IsZero() && !s.awaitFirstSession(ctx, c, rl.Deadline) {
 		return
 	}
-	r := &relay{s: s, c: c, requests: map[uint64]*relayedRequest{}, approved: map[uint64]uint64{}, runs: map[uint64]*approvedRun{}}
+	r := &relay{
+		s: s, mount: h.mount, c: c,
+		requests: map[uint64]*relayedRequest{}, approved: map[uint64]uint64{}, runs: map[uint64]*approvedRun{},
+	}
 	defer r.end()
 	// The relay is recorded before the held approvals are read, and sends
 	// nothing before FrameHeld: an approval revoked before they are read is
 	// not among them, and one revoked after is told the relay after
 	// FrameHeld (see tellRevoked).
 	r.sending.Lock()
-	added := s.moves.add(r)
+	added := h.moves.add(r)
 	if added {
-		defer s.moves.remove(r)
+		defer h.moves.remove(r)
 	}
 	held, err := s.approvals.heldList()
 	if err != nil {
 		// The request is served with the session approvals alone.
 		s.log.Warn("standing approvals not read", "error", err)
 	}
-	err = c.out.writeJSON(protocol.FrameHeld, protocol.Held{Approvals: held, Served: s.approvals.served(), MountChecks: true})
+	err = c.out.writeJSON(
+		protocol.FrameHeld,
+		protocol.Held{Approvals: held, Served: s.approvals.served(), MountChecks: true},
+	)
 	r.sending.Unlock()
 	if err != nil {
 		return
@@ -109,108 +121,171 @@ func (s *Server) handleRelay(ctx context.Context, c *sessionConn, f protocol.Fra
 		if err != nil {
 			return
 		}
+		var taken bool
 		switch f.Type {
 		case protocol.FrameApprovalRequest:
-			var msg protocol.ApprovalRequest
-			if err := protocol.DecodeJSON(f, &msg); err != nil {
-				s.sessionRefused(c.out, c.pid, err)
-				return
-			}
-			r.forward(ctx, msg)
+			taken = r.takeApprovalRequest(ctx, f)
 		case protocol.FrameWithdrawn:
-			var w protocol.Withdrawn
-			if err := protocol.DecodeJSON(f, &w); err != nil {
-				s.sessionRefused(c.out, c.pid, err)
-				return
-			}
-			reason := endReason(w.Reason)
-			if _, ok := reason.withdrawn(); !ok {
-				s.sessionRefused(c.out, c.pid, fmt.Errorf("a request withdrawn for %q", w.Reason))
-				return
-			}
-			r.withdraw(w.ID, reason)
+			taken = r.takeWithdrawn(f)
 		case protocol.FrameGrant:
-			var g protocol.Grant
-			if err := protocol.DecodeJSON(f, &g); err != nil {
-				s.sessionRefused(c.out, c.pid, err)
-				return
-			}
-			if g.Kind != protocol.ScopeStanding && g.Kind != protocol.ScopeSession {
-				s.sessionRefused(c.out, c.pid, fmt.Errorf("a grant of kind %q", g.Kind))
-				return
-			}
-			s.grantRelayed(g)
+			taken = r.takeGrant(f)
 		case protocol.FrameRunStarted:
-			var m protocol.RunStarted
-			if err := protocol.DecodeJSON(f, &m); err != nil {
-				s.sessionRefused(c.out, c.pid, err)
-				return
-			}
-			r.runStarted(m)
+			taken = r.takeRunStarted(f)
 		case protocol.FrameRunOutput:
-			var m protocol.RunOutput
-			if err := protocol.DecodeJSON(f, &m); err != nil {
-				s.sessionRefused(c.out, c.pid, err)
-				return
-			}
-			run, ok := r.runs[m.Run]
-			if !ok {
-				s.sessionRefused(c.out, c.pid, fmt.Errorf("output of run %d, which is not going", m.Run))
-				return
-			}
-			// For a relayed run, which session a chunk reaches is decided
-			// here, when the hub reads it, not when the container took it
-			// (unlike runTee.Write, which decides before the container
-			// write). So the "earlier output not received" boundary of a
-			// take over is best effort: a chunk the container already took
-			// but still on its way to the hub may reach the session that
-			// took over. The window is the latency from the request
-			// process to the hub.
-			run.output(m.Stderr, m.Data)
+			taken = r.takeRunOutput(f)
 		case protocol.FrameRunEnded:
-			var m protocol.RunEnded
-			if err := protocol.DecodeJSON(f, &m); err != nil {
-				s.sessionRefused(c.out, c.pid, err)
-				return
-			}
-			run, ok := r.runs[m.Run]
-			if !ok {
-				s.sessionRefused(c.out, c.pid, fmt.Errorf("the end of run %d, which is not going", m.Run))
-				return
-			}
-			delete(r.runs, m.Run)
-			run.end(protocol.RunEnded{Code: m.Code, Error: m.Error, Cancelled: m.Cancelled, Dropped: m.Dropped})
+			taken = r.takeRunEnded(f)
 		case protocol.FrameMountCheckFailed:
-			var m protocol.MountCheckFailed
-			if err := protocol.DecodeJSON(f, &m); err != nil {
-				s.sessionRefused(c.out, c.pid, err)
-				return
-			}
-			if m.Key == nil || m.Key.Reason == "" {
-				s.sessionRefused(c.out, c.pid, errors.New("a failed mount check without its path and reason"))
-				return
-			}
-			if m.Attach {
-				s.hubMount.attachRelayed(relayedKey(m), m.Error)
-			} else {
-				s.hubMount.requestRelayed(m.Rule, relayedKey(m), m.Error)
-			}
+			taken = r.takeMountCheckFailed(f)
 		case protocol.FrameMountCheckPassed:
-			var m protocol.MountCheckPassed
-			if err := protocol.DecodeJSON(f, &m); err != nil {
-				s.sessionRefused(c.out, c.pid, err)
-				return
-			}
-			if m.Attach {
-				s.hubMount.attachRelayed(mountFailureKey{}, "")
-			} else {
-				s.hubMount.requestRelayed(m.Rule, mountFailureKey{}, "")
-			}
+			taken = r.takeMountCheckPassed(f)
 		default:
 			s.sessionRefused(c.out, c.pid, fmt.Errorf("frame type %d does not belong on a relay", f.Type))
+		}
+		if !taken {
 			return
 		}
 	}
+}
+
+// decodeRelayed decodes f, a frame of the request process on session
+// connection c, as a T. A frame that does not decode is refused, which
+// ends the relay, and ok is false.
+func decodeRelayed[T any](s *Server, c *sessionConn, f protocol.Frame) (v T, ok bool) {
+	if err := protocol.DecodeJSON(f, &v); err != nil {
+		s.sessionRefused(c.out, c.pid, err)
+		return v, false
+	}
+	return v, true
+}
+
+// takeApprovalRequest forwards the request of FrameApprovalRequest f to
+// the hub's session (see forward). It reports whether the relay goes on,
+// as each take method of the relay does: false once f is refused.
+func (r *relay) takeApprovalRequest(ctx context.Context, f protocol.Frame) bool {
+	msg, ok := decodeRelayed[protocol.ApprovalRequest](r.s, r.c, f)
+	if !ok {
+		return false
+	}
+	r.forward(ctx, msg)
+	return true
+}
+
+// takeWithdrawn ends the forwarded request FrameWithdrawn f names for its
+// reason (see withdraw), refusing a reason a request is not withdrawn for.
+func (r *relay) takeWithdrawn(f protocol.Frame) bool {
+	w, ok := decodeRelayed[protocol.Withdrawn](r.s, r.c, f)
+	if !ok {
+		return false
+	}
+	reason := endReason(w.Reason)
+	if _, ok := reason.withdrawn(); !ok {
+		r.s.sessionRefused(r.c.out, r.c.pid, fmt.Errorf("a request withdrawn for %q", w.Reason))
+		return false
+	}
+	r.withdraw(w.ID, reason)
+	return true
+}
+
+// takeGrant records the standing or session approval of FrameGrant f as
+// the hub's (see Server.grantRelayed), refusing a grant of another kind.
+func (r *relay) takeGrant(f protocol.Frame) bool {
+	g, ok := decodeRelayed[protocol.Grant](r.s, r.c, f)
+	if !ok {
+		return false
+	}
+	if g.Kind != protocol.ScopeStanding && g.Kind != protocol.ScopeSession {
+		r.s.sessionRefused(r.c.out, r.c.pid, fmt.Errorf("a grant of kind %q", g.Kind))
+		return false
+	}
+	r.s.grantRelayed(g)
+	return true
+}
+
+// takeRunStarted starts the hub's approved run of the run FrameRunStarted
+// f tells of (see runStarted).
+func (r *relay) takeRunStarted(f protocol.Frame) bool {
+	m, ok := decodeRelayed[protocol.RunStarted](r.s, r.c, f)
+	if !ok {
+		return false
+	}
+	r.runStarted(m)
+	return true
+}
+
+// takeRunOutput passes the output of FrameRunOutput f on to its run,
+// refusing output of a run that is not going.
+func (r *relay) takeRunOutput(f protocol.Frame) bool {
+	m, ok := decodeRelayed[protocol.RunOutput](r.s, r.c, f)
+	if !ok {
+		return false
+	}
+	run, ok := r.runs[m.Run]
+	if !ok {
+		r.s.sessionRefused(r.c.out, r.c.pid, fmt.Errorf("output of run %d, which is not going", m.Run))
+		return false
+	}
+	// For a relayed run, which session a chunk reaches is decided
+	// here, when the hub reads it, not when the container took it
+	// (unlike runTee.Write, which decides before the container
+	// write). So the "earlier output not received" boundary of a
+	// take over is best effort: a chunk the container already took
+	// but still on its way to the hub may reach the session that
+	// took over. The window is the latency from the request
+	// process to the hub.
+	run.output(m.Stderr, m.Data)
+	return true
+}
+
+// takeRunEnded ends the run FrameRunEnded f tells the end of, refusing
+// the end of a run that is not going.
+func (r *relay) takeRunEnded(f protocol.Frame) bool {
+	m, ok := decodeRelayed[protocol.RunEnded](r.s, r.c, f)
+	if !ok {
+		return false
+	}
+	run, ok := r.runs[m.Run]
+	if !ok {
+		r.s.sessionRefused(r.c.out, r.c.pid, fmt.Errorf("the end of run %d, which is not going", m.Run))
+		return false
+	}
+	delete(r.runs, m.Run)
+	run.end(protocol.RunEnded{Code: m.Code, Error: m.Error, Cancelled: m.Cancelled, Dropped: m.Dropped})
+	return true
+}
+
+// takeMountCheckFailed records the failed mount check of
+// FrameMountCheckFailed f as the hub's, refusing one without its key.
+func (r *relay) takeMountCheckFailed(f protocol.Frame) bool {
+	m, ok := decodeRelayed[protocol.MountCheckFailed](r.s, r.c, f)
+	if !ok {
+		return false
+	}
+	if m.Key == nil || m.Key.Reason == "" {
+		r.s.sessionRefused(r.c.out, r.c.pid, errors.New("a failed mount check without its path and reason"))
+		return false
+	}
+	if m.Attach {
+		r.mount.attachRelayed(relayedKey(m), m.Error)
+	} else {
+		r.mount.requestRelayed(m.Rule, relayedKey(m), m.Error)
+	}
+	return true
+}
+
+// takeMountCheckPassed records the passed mount check of
+// FrameMountCheckPassed f as the hub's.
+func (r *relay) takeMountCheckPassed(f protocol.Frame) bool {
+	m, ok := decodeRelayed[protocol.MountCheckPassed](r.s, r.c, f)
+	if !ok {
+		return false
+	}
+	if m.Attach {
+		r.mount.attachRelayed(mountFailureKey{}, "")
+	} else {
+		r.mount.requestRelayed(m.Rule, mountFailureKey{}, "")
+	}
+	return true
 }
 
 // forward enqueues msg, request msg.ID of the request process, as a

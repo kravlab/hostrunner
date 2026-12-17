@@ -288,7 +288,13 @@ func (t *term) choose(ctx context.Context, cfg Config) (chosen []target, unreada
 		for i, f := range found {
 			listed[i] = daemonlist.Daemon{Socket: launch.ApprovalSocket(f.dir), Info: f.info}
 		}
-		l := hostterm.List{Daemons: listed, Cwd: cfg.Cwd, AnyVersion: true, HideServed: true, BuildVersion: cmp.Or(cfg.BuildVersion, hostterm.DevVersion)}
+		l := hostterm.List{
+			Daemons:      listed,
+			Cwd:          cfg.Cwd,
+			AnyVersion:   true,
+			HideServed:   true,
+			BuildVersion: cmp.Or(cfg.BuildVersion, hostterm.DevVersion),
+		}
 		prompt := l.Print(t.out)
 		for {
 			text, err := t.ask(ctx, prompt, nil)
@@ -314,9 +320,16 @@ func (t *term) choose(ctx context.Context, cfg Config) (chosen []target, unreada
 		fmt.Fprintf(t.out, "  %s   %s\n", hostterm.Display(f.dir), hostterm.Display(f.info.Workspace))
 	}
 	if len(holding) == 0 {
-		return nil, 0, fmt.Errorf("no daemon or activation socket serves %s: choose one with --dir, --all or --choose", hostterm.Display(cfg.Cwd))
+		return nil, 0, fmt.Errorf(
+			"no daemon or activation socket serves %s: choose one with --dir, --all or --choose",
+			hostterm.Display(cfg.Cwd),
+		)
 	}
-	return nil, 0, fmt.Errorf("%d daemons or activation sockets serve %s: choose one with --dir or --choose", len(holding), hostterm.Display(cfg.Cwd))
+	return nil, 0, fmt.Errorf(
+		"%d daemons or activation sockets serve %s: choose one with --dir or --choose",
+		len(holding),
+		hostterm.Display(cfg.Cwd),
+	)
 }
 
 // stopDaemon stops the daemon on the approval socket socket, holding its
@@ -418,7 +431,13 @@ func (t *term) stopDaemon(ctx context.Context, cfg Config, socket string) error 
 // list; it says nothing when there are none.
 func (t *term) sayApprovals(name string, list protocol.RunningList) {
 	if list.Standing > 0 || list.Session > 0 {
-		fmt.Fprintf(t.out, "%s: %d standing and %d session approvals end with the daemon\n", name, list.Standing, list.Session)
+		fmt.Fprintf(
+			t.out,
+			"%s: %d standing and %d session approvals end with the daemon\n",
+			name,
+			list.Standing,
+			list.Session,
+		)
 	}
 }
 
@@ -455,7 +474,11 @@ func (t *term) ending(ctx context.Context, cfg Config, dir string, info *protoco
 		return ending{}, fmt.Errorf("%s: a daemon from before approvals cannot be restarted, as it does not say what it serves: stop it, and the next hostrunner up starts a new one", name)
 	}
 	if info.Hub {
-		return ending{}, fmt.Errorf("%s: the hub of an approval session answers there, not a daemon: nothing to restart; hostrunner up serves it", name)
+		return ending{}, fmt.Errorf(
+			"%s: the hub of an approval session answers there, not a daemon: "+
+				"nothing to restart; hostrunner up serves it",
+			name,
+		)
 	}
 	stopped := info.ContainerStopped
 	if !info.Stops {

@@ -73,7 +73,8 @@ func TestStandingApprovalLetsTheSameCommandThroughInLaterRequestProcessesUntilAS
 	p.checkRemoved()
 	p.up()
 
-	if code, _, stderr := p.run("touch", "marker"); code != 126 || !strings.Contains(stderr, `no rule allows "touch marker"`) {
+	if code, _, stderr := p.run("touch", "marker"); code != 126 ||
+		!strings.Contains(stderr, `no rule allows "touch marker"`) {
 		t.Errorf("after the stop: got %d, %q; want 126, no rule allowing it", code, stderr)
 	}
 }
@@ -118,7 +119,12 @@ func TestARuleAddedFromTheSessionIsServedByLaterRequestProcesses(t *testing.T) {
 	s.WaitFor("[w]rite [e]dit in $EDITOR [c]ancel ? ")
 	s.Answer("w")
 	if r := <-asked; r.code != 0 || !strings.Contains(r.stderr, "hostrun: approved on the host: rule added\n") {
-		t.Fatalf("the request answered by adding a rule: got %d, %q, %q; want it run under the rule added", r.code, r.stdout, r.stderr)
+		t.Fatalf(
+			"the request answered by adding a rule: got %d, %q, %q; want it run under the rule added",
+			r.code,
+			r.stdout,
+			r.stderr,
+		)
 	}
 	added, err := os.ReadFile(p.rulesFile)
 	if err != nil {
@@ -127,7 +133,12 @@ func TestARuleAddedFromTheSessionIsServedByLaterRequestProcesses(t *testing.T) {
 	p.writeRules(string(added) + "  - command: date\n    args: none\n")
 
 	if code, _, stderr := p.run("touch", "marker"); code != 0 || !strings.Contains(stderr, "the change is not allowed") {
-		t.Errorf("the command of the rule added, over an edit not allowed: got %d, %q; want it to run, with the warning of a change not allowed", code, stderr)
+		t.Errorf(
+			"the command of the rule added, over an edit not allowed: got %d, %q; "+
+				"want it to run, with the warning of a change not allowed",
+			code,
+			stderr,
+		)
 	}
 }
 
@@ -165,7 +176,12 @@ func TestTheApprovalSessionIsToldOfEditsNotAllowed(t *testing.T) {
 	first := requestRules + "  - command: date\n    args: none\n"
 	p.writeRules(first)
 	if code, _, stderr := p.run("sh", "-c", "true"); code != 0 || !strings.Contains(stderr, "the change is not allowed") {
-		t.Fatalf("a request over the edit not allowed: got %d, %q; want it to run, with the warning of a change not allowed", code, stderr)
+		t.Fatalf(
+			"a request over the edit not allowed: got %d, %q; "+
+				"want it to run, with the warning of a change not allowed",
+			code,
+			stderr,
+		)
 	}
 	s := p.approve()
 	s.WaitFor("the rules file changed (digest " + rules.ContentDigest([]byte(first)) + "), but the change is not allowed")
@@ -203,7 +219,12 @@ func TestTheApprovalSessionRecordsTheAllowRequestOfAnEditNotAllowed(t *testing.T
 	}
 
 	if code, _, stderr := p.run("sh", "-c", "true"); code != 0 || !strings.Contains(stderr, "the change is not allowed") {
-		t.Fatalf("a request over the edit not allowed: got %d, %q; want it to run, with the warning of a change not allowed", code, stderr)
+		t.Fatalf(
+			"a request over the edit not allowed: got %d, %q; "+
+				"want it to run, with the warning of a change not allowed",
+			code,
+			stderr,
+		)
 	}
 	data, err := os.ReadFile(filepath.Join(p.dir, launch.LogName))
 	if err != nil {
@@ -223,7 +244,10 @@ func TestUpPerRequestAgainWhileAnApprovalSessionServesSucceeds(t *testing.T) {
 	p.runContainer(p.safeMount())
 	p.up()
 	s := p.approve()
-	args := []string{"up", "--process", "per-request", "--dir", p.dir, "--workspace", p.workspace, "--container-workspace", requestContainerWorkspace}
+	args := []string{
+		"up", "--process", "per-request", "--dir", p.dir,
+		"--workspace", p.workspace, "--container-workspace", requestContainerWorkspace,
+	}
 	if _, stderr, ok := p.hostrunner(args...); !ok {
 		t.Fatalf("up: %s", stderr)
 	}
@@ -232,7 +256,12 @@ func TestUpPerRequestAgainWhileAnApprovalSessionServesSucceeds(t *testing.T) {
 	s.WaitFor(approvaltest.Prompt)
 	s.Answer("o")
 	if r := <-asked; r.code != 0 {
-		t.Fatalf("the request after the second up: got %d, %q, %q; want it approved by the session", r.code, r.stdout, r.stderr)
+		t.Fatalf(
+			"the request after the second up: got %d, %q, %q; want it approved by the session",
+			r.code,
+			r.stdout,
+			r.stderr,
+		)
 	}
 }
 
@@ -245,7 +274,10 @@ func TestUpOwnOverAnActivationSocketWhileAnApprovalSessionServesStartsTheDaemon(
 	p.runContainer(p.safeMount())
 	p.up()
 	s := p.approve()
-	args := []string{"up", "--process", "own", "--dir", p.dir, "--workspace", p.workspace, "--container-workspace", requestContainerWorkspace}
+	args := []string{
+		"up", "--process", "own", "--dir", p.dir,
+		"--workspace", p.workspace, "--container-workspace", requestContainerWorkspace,
+	}
 	if _, stderr, ok := p.hostrunner(args...); !ok {
 		t.Fatalf("up: %s", stderr)
 	}

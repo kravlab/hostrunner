@@ -191,8 +191,12 @@ func (a *activationSocket) assertRemoved(t *testing.T) {
 		}
 	}
 	calls := a.systemctl.Calls()
-	stopped := slices.IndexFunc(calls, func(c []string) bool { return slices.Equal(c, []string{"--user", "stop", a.socketUnit()}) })
-	reloaded := slices.IndexFunc(calls[stopped+1:], func(c []string) bool { return slices.Equal(c, []string{"--user", "daemon-reload"}) })
+	stopped := slices.IndexFunc(calls, func(c []string) bool {
+		return slices.Equal(c, []string{"--user", "stop", a.socketUnit()})
+	})
+	reloaded := slices.IndexFunc(calls[stopped+1:], func(c []string) bool {
+		return slices.Equal(c, []string{"--user", "daemon-reload"})
+	})
 	if stopped < 0 || reloaded < 0 {
 		t.Errorf("systemctl calls %q, want a stop of %s, then a daemon-reload", calls, a.socketUnit())
 	}
@@ -266,7 +270,12 @@ func TestStopWithWaitOfABusyActivationSocketWaitsForItsRequests(t *testing.T) {
 	done := make(chan error, 1)
 	var out questionOut
 	go func() {
-		done <- stop.Run(context.Background(), stop.Config{Dir: a.dir, UnitDir: a.unitDir, Commands: stop.Commands{Answer: stop.Wait}}, strings.NewReader(""), &out)
+		done <- stop.Run(
+			context.Background(),
+			stop.Config{Dir: a.dir, UnitDir: a.unitDir, Commands: stop.Commands{Answer: stop.Wait}},
+			strings.NewReader(""),
+			&out,
+		)
 	}()
 	waitFor(t, "the activation socket to stop listening", func() bool { return !a.listens() })
 	time.Sleep(300 * time.Millisecond) // a few polls of the stop
@@ -304,7 +313,12 @@ func TestStopWithWaitOfAnActivationSocketWithAFailedRequestDoesNotWaitForIt(t *t
 	done := make(chan error, 1)
 	var out questionOut
 	go func() {
-		done <- stop.Run(context.Background(), stop.Config{Dir: a.dir, UnitDir: a.unitDir, Commands: stop.Commands{Answer: stop.Wait}}, strings.NewReader(""), &out)
+		done <- stop.Run(
+			context.Background(),
+			stop.Config{Dir: a.dir, UnitDir: a.unitDir, Commands: stop.Commands{Answer: stop.Wait}},
+			strings.NewReader(""),
+			&out,
+		)
 	}()
 	select {
 	case err := <-done:
@@ -361,7 +375,8 @@ func TestStopOfABusyActivationSocketAnsweredQLeavesItRunning(t *testing.T) {
 	if err == nil || err.Error() != a.dir+" left running" {
 		t.Fatalf("got %v, want it left running; printed %q", err, out)
 	}
-	want := a.dir + " runs 1 requests\nk kills them, w waits for them to finish, q leaves the activation socket running [k/w/q] ? "
+	want := a.dir + " runs 1 requests\n" +
+		"k kills them, w waits for them to finish, q leaves the activation socket running [k/w/q] ? "
 	if !strings.HasPrefix(out, want) {
 		t.Errorf("printed %q, want it to start with %q", out, want)
 	}
@@ -386,7 +401,12 @@ func TestStopOfABusyActivationSocketAnsweredWAsksAgainOnCtrlC(t *testing.T) {
 			}
 		}
 	}()
-	out, err := runStop(t, stop.Config{Dir: a.dir, UnitDir: a.unitDir, Commands: stop.Commands{Terminal: true, Interrupts: interrupts}}, "w", "k")
+	out, err := runStop(
+		t,
+		stop.Config{Dir: a.dir, UnitDir: a.unitDir, Commands: stop.Commands{Terminal: true, Interrupts: interrupts}},
+		"w",
+		"k",
+	)
 	if err != nil {
 		t.Fatalf("stop: %v; printed %q", err, out)
 	}
@@ -419,7 +439,10 @@ func TestStopWithWaitEndedByCtrlCWithoutATerminalStillRemovesTheActivationSocket
 			}
 		}
 	}()
-	out, err := runStop(t, stop.Config{Dir: a.dir, UnitDir: a.unitDir, Commands: stop.Commands{Answer: stop.Wait, Interrupts: interrupts}})
+	out, err := runStop(
+		t,
+		stop.Config{Dir: a.dir, UnitDir: a.unitDir, Commands: stop.Commands{Answer: stop.Wait, Interrupts: interrupts}},
+	)
 	if err == nil || !strings.Contains(err.Error(), "finish on their own") {
 		t.Fatalf("got %v, want an error saying the requests finish on their own; printed %q", err, out)
 	}
@@ -446,7 +469,10 @@ func TestStopWithWaitEndedByCtrlCOfAnActivationSocketWithAHubSaysTheApprovalsAnd
 			}
 		}
 	}()
-	out, err := runStop(t, stop.Config{Dir: a.dir, UnitDir: a.unitDir, Commands: stop.Commands{Answer: stop.Wait, Interrupts: interrupts}})
+	out, err := runStop(
+		t,
+		stop.Config{Dir: a.dir, UnitDir: a.unitDir, Commands: stop.Commands{Answer: stop.Wait, Interrupts: interrupts}},
+	)
 	if err == nil || !strings.Contains(err.Error(), "finish on their own") {
 		t.Fatalf("got %v, want an error saying the requests finish on their own; printed %q", err, out)
 	}
@@ -478,14 +504,20 @@ func TestUpAfterAStopWithWaitEndedByCtrlCRemovesAStandingApprovalWrittenAfterThe
 			}
 		}
 	}()
-	out, err := runStop(t, stop.Config{Dir: a.dir, UnitDir: a.unitDir, Commands: stop.Commands{Answer: stop.Wait, Interrupts: interrupts}})
+	out, err := runStop(
+		t,
+		stop.Config{Dir: a.dir, UnitDir: a.unitDir, Commands: stop.Commands{Answer: stop.Wait, Interrupts: interrupts}},
+	)
 	if err == nil || !strings.Contains(err.Error(), "finish on their own") {
 		t.Fatalf("got %v, want an error saying the requests finish on their own; printed %q", err, out)
 	}
 	// What the hub does when a human approves for good after the stop.
-	err = activation.UpdateStanding(activation.StandingLockFile(a.dir), activation.StandingFile(a.dir), func(st *activation.Standing) error {
+	lockFile, standingFile := activation.StandingLockFile(a.dir), activation.StandingFile(a.dir)
+	err = activation.UpdateStanding(lockFile, standingFile, func(st *activation.Standing) error {
 		st.Last++
-		st.Approvals = append(st.Approvals, protocol.HeldApproval{Standing: protocol.Standing{N: st.Last, Argv: []string{"touch", "b"}, Cwd: "/workspaces/new"}})
+		st.Approvals = append(st.Approvals, protocol.HeldApproval{
+			Standing: protocol.Standing{N: st.Last, Argv: []string{"touch", "b"}, Cwd: "/workspaces/new"},
+		})
 		return nil
 	})
 	if err != nil {
@@ -509,7 +541,9 @@ func TestStopOfAnActivationSocketWhoseSystemctlStopFailsKeepsItsFiles(t *testing
 	a := startActivationSocket(t)
 	a.systemctl.FailStop("Failed to stop: access denied")
 	out, err := runStop(t, stop.Config{Dir: a.dir, UnitDir: a.unitDir})
-	if err == nil || !strings.Contains(err.Error(), "stop the activation socket") || !strings.Contains(err.Error(), "access denied") {
+	if err == nil ||
+		!strings.Contains(err.Error(), "stop the activation socket") ||
+		!strings.Contains(err.Error(), "access denied") {
 		t.Fatalf("got %v, want the failing stop named; printed %q", err, out)
 	}
 	a.assertKept(t)
@@ -557,7 +591,13 @@ func startHubAt(t *testing.T, dir, ws string) chan error {
 		t.Fatal(err)
 	}
 	standing := daemon.StandingFiles{Path: activation.StandingFile(dir), Lock: activation.StandingLockFile(dir)}
-	hub := daemon.New(mapper, policy, slog.New(slog.DiscardHandler), daemon.WithApprovals(l, rulesFile), daemon.WithHub(standing, 0))
+	hub := daemon.New(
+		mapper,
+		policy,
+		slog.New(slog.DiscardHandler),
+		daemon.WithApprovals(l, rulesFile),
+		daemon.WithHub(standing, 0),
+	)
 	ctx, cancel := context.WithCancel(context.Background())
 	served, ended := make(chan error, 1), make(chan struct{})
 	go func() {
@@ -575,9 +615,12 @@ func startHubAt(t *testing.T, dir, ws string) chan error {
 // a, which creates the file and its lock file.
 func (a *activationSocket) writeStanding(t *testing.T, argv ...string) {
 	t.Helper()
-	err := activation.UpdateStanding(activation.StandingLockFile(a.dir), activation.StandingFile(a.dir), func(st *activation.Standing) error {
+	lockFile, standingFile := activation.StandingLockFile(a.dir), activation.StandingFile(a.dir)
+	err := activation.UpdateStanding(lockFile, standingFile, func(st *activation.Standing) error {
 		st.Last++
-		st.Approvals = append(st.Approvals, protocol.HeldApproval{Standing: protocol.Standing{N: st.Last, Argv: argv, Cwd: "/workspaces/new"}})
+		st.Approvals = append(st.Approvals, protocol.HeldApproval{
+			Standing: protocol.Standing{N: st.Last, Argv: argv, Cwd: "/workspaces/new"},
+		})
 		return nil
 	})
 	if err != nil {
@@ -604,13 +647,22 @@ func (a *activationSocket) holdApprovals(t *testing.T, argv ...string) {
 		t.Fatalf("got frame %v, err %v; want the hub to confirm the session serves it", f.Type, err)
 	}
 	relay := dialHub(t, a.dir)
-	if err := protocol.WriteJSON(relay, protocol.FrameRelay, protocol.Relay{Version: protocol.ApprovalVersion}); err != nil {
+	if err := protocol.WriteJSON(
+		relay,
+		protocol.FrameRelay,
+		protocol.Relay{Version: protocol.ApprovalVersion},
+	); err != nil {
 		t.Fatal(err)
 	}
 	if f, err := protocol.ReadFrame(relay); err != nil || f.Type != protocol.FrameHeld {
 		t.Fatalf("got frame %v, err %v; want what the hub holds", f.Type, err)
 	}
-	grant := protocol.Grant{Request: 1, Argv: append(slices.Clone(argv), "session"), Cwd: "/workspaces/new", Kind: protocol.ScopeSession}
+	grant := protocol.Grant{
+		Request: 1,
+		Argv:    append(slices.Clone(argv), "session"),
+		Cwd:     "/workspaces/new",
+		Kind:    protocol.ScopeSession,
+	}
 	if err := protocol.WriteJSON(relay, protocol.FrameGrant, grant); err != nil {
 		t.Fatal(err)
 	}
@@ -786,7 +838,12 @@ func TestStopAllReportsAnActivationSocketWithAnUnreadableRecordAndStopsTheOthers
 func TestStopChooseListsAnActivationSocketBesideADaemon(t *testing.T) {
 	a := startActivationSocket(t)
 	d := a.newDaemonBeside(t, "daemon")
-	out, err := runStop(t, stop.Config{Root: filepath.Dir(a.dir), Choose: true, UnitDir: a.unitDir, BuildVersion: "v9.9.9"}, "2")
+	out, err := runStop(t, stop.Config{
+		Root:         filepath.Dir(a.dir),
+		Choose:       true,
+		UnitDir:      a.unitDir,
+		BuildVersion: "v9.9.9",
+	}, "2")
 	if err != nil {
 		t.Fatalf("stop: %v; printed %q", err, out)
 	}
@@ -812,7 +869,12 @@ func TestStopChooseListsAnActivationSocketBesideADaemon(t *testing.T) {
 func TestStopChooseListsAnActivationSocketWithAHubOnce(t *testing.T) {
 	a := startActivationSocket(t)
 	a.startHub(t)
-	out, err := runStop(t, stop.Config{Root: filepath.Dir(a.dir), Choose: true, UnitDir: a.unitDir, BuildVersion: "v9.9.9"}, "q")
+	out, err := runStop(t, stop.Config{
+		Root:         filepath.Dir(a.dir),
+		Choose:       true,
+		UnitDir:      a.unitDir,
+		BuildVersion: "v9.9.9",
+	}, "q")
 	if err == nil || err.Error() != "nothing stopped" {
 		t.Errorf("got %v, want nothing stopped; printed %q", err, out)
 	}
@@ -856,7 +918,8 @@ func TestStopOfAnActivationSocketWithAHubSaysTheApprovalsThatEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stop: %v; printed %q", err, out)
 	}
-	if want := a.dir + ": 1 standing and 1 session approvals end with the daemon\nhostrunner: stopped " + a.dir + "\n"; out != want {
+	if want := a.dir + ": 1 standing and 1 session approvals end with the daemon\n" +
+		"hostrunner: stopped " + a.dir + "\n"; out != want {
 		t.Errorf("printed %q, want %q", out, want)
 	}
 	a.assertRemoved(t)
@@ -883,7 +946,11 @@ func TestStopAllStopsAnActivationSocketWithAHubOnce(t *testing.T) {
 func TestStopPicksTheActivationSocketWithAHubServingTheCurrentDirectory(t *testing.T) {
 	a := startActivationSocket(t)
 	a.startHub(t)
-	out, err := runStop(t, stop.Config{Root: filepath.Dir(a.dir), Cwd: filepath.Join(a.workspace, "sub"), UnitDir: a.unitDir})
+	out, err := runStop(t, stop.Config{
+		Root:    filepath.Dir(a.dir),
+		Cwd:     filepath.Join(a.workspace, "sub"),
+		UnitDir: a.unitDir,
+	})
 	if err != nil {
 		t.Fatalf("stop: %v; printed %q", err, out)
 	}
@@ -898,7 +965,11 @@ func TestStopPicksTheActivationSocketWithAHubServingTheCurrentDirectory(t *testi
 func TestStopPicksTheActivationSocketServingTheCurrentDirectory(t *testing.T) {
 	a := startActivationSocket(t)
 	d := a.newDaemonBeside(t, "daemon")
-	out, err := runStop(t, stop.Config{Root: filepath.Dir(a.dir), Cwd: filepath.Join(a.workspace, "sub"), UnitDir: a.unitDir})
+	out, err := runStop(t, stop.Config{
+		Root:    filepath.Dir(a.dir),
+		Cwd:     filepath.Join(a.workspace, "sub"),
+		UnitDir: a.unitDir,
+	})
 	if err != nil {
 		t.Fatalf("stop: %v; printed %q", err, out)
 	}
@@ -942,15 +1013,26 @@ func TestRestartRecreatesTheActivationSocket(t *testing.T) {
 		t.Errorf("printed %q", out)
 	}
 	calls := a.systemctl.Calls()
-	if starts := slices.IndexFunc(calls[2:], func(c []string) bool { return slices.Equal(c, []string{"--user", "start", a.socketUnit()}) }); starts < 0 {
+	if starts := slices.IndexFunc(calls[2:], func(c []string) bool {
+		return slices.Equal(c, []string{"--user", "start", a.socketUnit()})
+	}); starts < 0 {
 		t.Errorf("systemctl calls %q, want a new start of %s", calls, a.socketUnit())
 	}
 	after, err := activation.ReadRecord(activation.RecordFile(a.dir))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !after.ArmedAt.After(before.ArmedAt) || after.Workspace != a.workspace || after.ContainerWorkspace != before.ContainerWorkspace || after.BuildVersion != "v9.9.10" {
-		t.Errorf("arm record %+v after the restart, want one armed later for %s, %s, build v9.9.10 (was %+v)", after, a.workspace, before.ContainerWorkspace, before)
+	if !after.ArmedAt.After(before.ArmedAt) ||
+		after.Workspace != a.workspace ||
+		after.ContainerWorkspace != before.ContainerWorkspace ||
+		after.BuildVersion != "v9.9.10" {
+		t.Errorf(
+			"arm record %+v after the restart, want one armed later for %s, %s, build v9.9.10 (was %+v)",
+			after,
+			a.workspace,
+			before.ContainerWorkspace,
+			before,
+		)
 	}
 	if !a.listens() {
 		t.Error("the new activation socket does not listen")
@@ -970,7 +1052,8 @@ func TestRestartOfAnActivationSocketWithAHubSaysTheApprovalsThatEnd(t *testing.T
 	if err != nil {
 		t.Fatalf("restart: %v; printed %q", err, out)
 	}
-	if want := a.dir + ": 1 standing and 1 session approvals end with the daemon\nhostrunner: restarted " + a.dir + "\n"; out != want {
+	if want := a.dir + ": 1 standing and 1 session approvals end with the daemon\n" +
+		"hostrunner: restarted " + a.dir + "\n"; out != want {
 		t.Errorf("printed %q, want %q", out, want)
 	}
 	if !a.listens() {
@@ -987,7 +1070,8 @@ func TestRestartOfAnActivationSocketWithRulesNotAllowedLeavesItRunning(t *testin
 		t.Fatal(err)
 	}
 	out, err := runStop(t, stop.Config{Dir: a.dir, UnitDir: a.unitDir, Restart: perRequestRestart(t)})
-	if _, ok := errors.AsType[*launch.NotAllowedError](err); !ok || !strings.Contains(err.Error(), "the activation socket keeps running") {
+	if _, ok := errors.AsType[*launch.NotAllowedError](err); !ok ||
+		!strings.Contains(err.Error(), "the activation socket keeps running") {
 		t.Fatalf("got %v, want a *launch.NotAllowedError saying the activation socket keeps running; printed %q", err, out)
 	}
 	if after, err := os.ReadFile(activation.RecordFile(a.dir)); err != nil || string(after) != string(record) {

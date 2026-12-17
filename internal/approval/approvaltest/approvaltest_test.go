@@ -141,7 +141,8 @@ func TestWaitForFailsAtOnceWhenTheProcessExitsWithoutPrintingTheText(t *testing.
 	})
 
 	failures := rec.failed()
-	if len(failures) != 1 || !strings.Contains(failures[0], `"never printed"`) || !strings.Contains(failures[0], "goodbye") {
+	if len(failures) != 1 || !strings.Contains(failures[0], `"never printed"`) ||
+		!strings.Contains(failures[0], "goodbye") {
 		t.Errorf("failures = %q, want one naming the awaited text and the output", failures)
 	}
 	if elapsed := time.Since(start); elapsed > 10*time.Second {

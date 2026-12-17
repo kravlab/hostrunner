@@ -111,7 +111,10 @@ func TestDryRunChecksWorkspaceFiles(t *testing.T) {
 func TestDryRunRequiresACommand(t *testing.T) {
 	forEachMode(t, func(t *testing.T, m mode) {
 		h := m.startDaemon(t)
-		want := result{code: protocol.ExitHostrunError, stderr: "hostrun: usage: hostrun [--dry-run|--ask] <command> [args...]\n"}
+		want := result{
+			code:   protocol.ExitHostrunError,
+			stderr: "hostrun: usage: hostrun [--dry-run|--ask] <command> [args...]\n",
+		}
 		for _, flag := range []string{"--dry-run", "--ask"} {
 			if got := h.run(t, containerRoot, "", flag); got != want {
 				t.Errorf("%s: got %+v, want %+v", flag, got, want)
@@ -144,7 +147,8 @@ func TestDryRunDoesNotReadStdin(t *testing.T) {
 		h := m.startDaemon(t)
 		var stdout, stderr bytes.Buffer
 		stdin := &readSpy{}
-		code := client.Run(context.Background(), h.transport, []string{"--dry-run", "cat"}, containerRoot, stdin, &stdout, &stderr)
+		argv := []string{"--dry-run", "cat"}
+		code := client.Run(context.Background(), h.transport, argv, containerRoot, stdin, &stdout, &stderr)
 		if code != 0 {
 			t.Fatalf("code %d, stderr %q; want 0", code, stderr.String())
 		}
@@ -236,7 +240,7 @@ func TestDryRunAgainstADaemonWithoutDryRunsFails(t *testing.T) {
 // host lacks or cannot execute is refused with the run's code and message.
 func TestDryRunChecksTheProgram(t *testing.T) {
 	forEachMode(t, func(t *testing.T, m mode) {
-		h := m.startDaemon(t)
+		h := m.startAllowingAnyProgram(t)
 		if err := os.WriteFile(filepath.Join(h.hostRoot, "script"), []byte("#!/bin/sh\ntouch marker\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -303,10 +307,12 @@ func TestDryRunAndAskCannotBeCombined(t *testing.T) {
 				t.Errorf("%v: got %+v, want %+v", flags, got, want)
 			}
 		}
-		if got := h.run(t, containerRoot, "", "--ask", "echo", "--dry-run", "--ask"); got != (result{stdout: "--dry-run --ask\n"}) {
+		got := h.run(t, containerRoot, "", "--ask", "echo", "--dry-run", "--ask")
+		if got != (result{stdout: "--dry-run --ask\n"}) {
 			t.Errorf("after the program: got %+v, want echo's output", got)
 		}
-		if got := h.run(t, containerRoot, "", "--dry-run", "echo", "--ask"); got != (result{stderr: "hostrun: dry run: allowed by rule \"echo\"\n"}) {
+		got = h.run(t, containerRoot, "", "--dry-run", "echo", "--ask")
+		if got != (result{stderr: "hostrun: dry run: allowed by rule \"echo\"\n"}) {
 			t.Errorf("after the program, in a dry run: got %+v, want the allowing rule", got)
 		}
 	})

@@ -169,7 +169,8 @@ func grantAfterRelayBreaks(t *testing.T, scope protocol.Scope) (*Server, *logged
 	var answered atomic.Bool
 	checking, checked := make(chan struct{}), make(chan struct{})
 	var once sync.Once
-	s := requestProcessLogging(t, socket, slog.New(slog.NewTextHandler(&log, nil)), WithMountCheck("turn it off", protectedStage(func(context.Context) error {
+	logger := slog.New(slog.NewTextHandler(&log, nil))
+	mountCheck := WithMountCheck("turn it off", protectedStage(func(context.Context) error {
 		if answered.Load() {
 			// The check right before the approved command starts.
 			once.Do(func() {
@@ -178,7 +179,8 @@ func grantAfterRelayBreaks(t *testing.T, scope protocol.Scope) (*Server, *logged
 			})
 		}
 		return nil
-	})))
+	}))
+	s := requestProcessLogging(t, socket, logger, mountCheck)
 	s.MountChecked(time.Time{}, nil)
 
 	frames := served(t, s, protocol.FrameAsk, protocol.Ask{Request: echoRequest("echo", "hi")})
@@ -249,13 +251,16 @@ func TestARequestWhoseLimitRunsOutBeforeTheHubShowsItExpires(t *testing.T) {
 	if want := []protocol.FrameType{protocol.FrameWaiting, protocol.FrameError}; !slices.Equal(frameTypes(got), want) {
 		t.Fatalf("the client got frames %v, want %v", frameTypes(got), want)
 	}
-	if w, want := decoded[protocol.Waiting](t, got[0], protocol.FrameWaiting), `waiting for approval on the host: denied by rule "echo": arguments are not allowed`; w.String() != want {
+	if w, want := decoded[protocol.Waiting](t, got[0], protocol.FrameWaiting),
+		`waiting for approval on the host: denied by rule "echo": arguments are not allowed`; w.String() != want {
 		t.Fatalf("the client was told %q, want %q", w, want)
 	}
-	if e := decoded[protocol.Error](t, got[1], protocol.FrameError); e.Code != protocol.ExitRejected || e.Message != unansweredMessage {
+	if e := decoded[protocol.Error](t, got[1], protocol.FrameError); e.Code != protocol.ExitRejected ||
+		e.Message != unansweredMessage {
 		t.Fatalf("the client was refused with %+v, want %q", e, unansweredMessage)
 	}
-	if w, want := readFrom[protocol.Withdrawn](t, hub, protocol.FrameWithdrawn), (protocol.Withdrawn{ID: req.ID, Reason: protocol.WithdrawnExpired}); w != want {
+	if w, want := readFrom[protocol.Withdrawn](t, hub, protocol.FrameWithdrawn),
+		(protocol.Withdrawn{ID: req.ID, Reason: protocol.WithdrawnExpired}); w != want {
 		t.Fatalf("the hub was told %+v, want %+v", w, want)
 	}
 }
@@ -275,7 +280,10 @@ func TestARequestAcknowledgedLateExpiresAtItsLimit(t *testing.T) {
 	s := requestProcess(t, socket)
 
 	start := time.Now()
-	frames := served(t, s, protocol.FrameAsk, protocol.Ask{Request: echoRequest("echo", "hi"), TimeoutMs: limit.Milliseconds()})
+	frames := served(t, s, protocol.FrameAsk, protocol.Ask{
+		Request:   echoRequest("echo", "hi"),
+		TimeoutMs: limit.Milliseconds(),
+	})
 	hub := nextRelay(t, relays)
 	req := readFrom[protocol.ApprovalRequest](t, hub, protocol.FrameApprovalRequest)
 	time.Sleep(ackDelay)
@@ -352,7 +360,11 @@ func TestARequestTheHubAnswersAsItAcknowledgesItIsAnswered(t *testing.T) {
 	s.approvals.serving = c
 
 	for try := range 64 {
-		_, r, err := s.approvals.enqueue(protocol.ApprovalRequest{Argv: []string{"echo", "hi"}, Cwd: "/workspaces/app", TimeoutMs: time.Hour.Milliseconds()})
+		_, r, err := s.approvals.enqueue(protocol.ApprovalRequest{
+			Argv:      []string{"echo", "hi"},
+			Cwd:       "/workspaces/app",
+			TimeoutMs: time.Hour.Milliseconds(),
+		})
 		if err != nil {
 			t.Fatalf("try %d: the request was refused with %v, want it answered", try, err)
 		}
@@ -377,7 +389,10 @@ func TestARequestWhoseHubGoesAwayBeforeShowingItHasNoSession(t *testing.T) {
 	socket, relays := fakeHub(t)
 	s := requestProcess(t, socket)
 
-	frames := served(t, s, protocol.FrameAsk, protocol.Ask{Request: echoRequest("echo", "hi"), TimeoutMs: time.Hour.Milliseconds()})
+	frames := served(t, s, protocol.FrameAsk, protocol.Ask{
+		Request:   echoRequest("echo", "hi"),
+		TimeoutMs: time.Hour.Milliseconds(),
+	})
 	hub := nextRelay(t, relays)
 	readFrom[protocol.ApprovalRequest](t, hub, protocol.FrameApprovalRequest)
 	hub.Close()
@@ -386,7 +401,8 @@ func TestARequestWhoseHubGoesAwayBeforeShowingItHasNoSession(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("the client got frames %v, want its refusal alone", frameTypes(got))
 	}
-	if e := decoded[protocol.Error](t, got[0], protocol.FrameError); e.Code != protocol.ExitRejected || e.Message != noSessionMessage {
+	if e := decoded[protocol.Error](t, got[0], protocol.FrameError); e.Code != protocol.ExitRejected ||
+		e.Message != noSessionMessage {
 		t.Fatalf("the client was refused with %+v, want %q", e, noSessionMessage)
 	}
 }
@@ -409,7 +425,8 @@ func TestARequestWhoseHubMovesBeforeShowingItHasNoSession(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("the client got frames %v, want its refusal alone", frameTypes(got))
 	}
-	if e := decoded[protocol.Error](t, got[0], protocol.FrameError); e.Code != protocol.ExitRejected || e.Message != noSessionMessage {
+	if e := decoded[protocol.Error](t, got[0], protocol.FrameError); e.Code != protocol.ExitRejected ||
+		e.Message != noSessionMessage {
 		t.Fatalf("the client was refused with %+v, want %q", e, noSessionMessage)
 	}
 }
@@ -420,17 +437,25 @@ func TestARequestWhoseHubMovesBeforeShowingItHasNoSession(t *testing.T) {
 // the failure until another request process came.
 func TestARequestProcessTellsTheHubItMovesToOfItsAttachFailure(t *testing.T) {
 	socket, relays := fakeHubHolding(t, func(int) protocol.Held { return protocol.Held{Served: true, MountChecks: true} })
-	s := requestProcess(t, socket, WithMountCheck("turn it off", protectedStage(func(context.Context) error { return nil })))
+	s := requestProcess(t, socket, WithMountCheck("turn it off", protectedStage(func(context.Context) error {
+		return nil
+	})))
 	failure := errors.New("the attach check failed")
 	s.MountChecked(time.Time{}, failure)
-	want := protocol.MountCheckFailed{Error: failure.Error(), Key: failureKey(failure, stageProtected, "").wire(), Attach: true}
+	want := protocol.MountCheckFailed{
+		Error:  failure.Error(),
+		Key:    failureKey(failure, stageProtected, "").wire(),
+		Attach: true,
+	}
 
 	// A request process that has not got its request yet stays joined.
 	daemonEnd, client := net.Pipe()
 	t.Cleanup(func() { client.Close() })
 	go s.ServeConn(context.Background(), daemonEnd)
 	first := nextRelay(t, relays)
-	if got := readFrom[protocol.MountCheckFailed](t, first, protocol.FrameMountCheckFailed); !reflect.DeepEqual(got, want) {
+	if got := readFrom[protocol.MountCheckFailed](
+		t, first, protocol.FrameMountCheckFailed,
+	); !reflect.DeepEqual(got, want) {
 		t.Fatalf("the first hub was told %+v, want %+v", got, want)
 	}
 	if err := protocol.WriteFrame(first, protocol.Frame{Type: protocol.FrameMoved}); err != nil {
@@ -517,10 +542,17 @@ func TestAStandingApprovalWhoseGrantTheHubDoesNotTakeIsGrantedInTheFile(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(st.Approvals) != 1 || !slices.Equal(st.Approvals[0].Argv, []string{"echo", "hi"}) || st.Approvals[0].Cwd != "/workspaces/app" {
+	if len(st.Approvals) != 1 ||
+		!slices.Equal(st.Approvals[0].Argv, []string{"echo", "hi"}) ||
+		st.Approvals[0].Cwd != "/workspaces/app" {
 		t.Fatalf("the standing approvals file holds %+v, want the one for `echo hi` from /workspaces/app", st.Approvals)
 	}
-	for _, want := range []string{"standing approval not given to the hub", fmt.Sprintf("approval_id=%d", hubIDOfGrant), "error=", "standing approval granted"} {
+	for _, want := range []string{
+		"standing approval not given to the hub",
+		fmt.Sprintf("approval_id=%d", hubIDOfGrant),
+		"error=",
+		"standing approval granted",
+	} {
 		if !strings.Contains(log.String(), want) {
 			t.Errorf("the log is %q, want it to hold %q", log.String(), want)
 		}
@@ -542,9 +574,20 @@ func TestASessionApprovalWhoseGrantTheHubDoesNotTakeIsNotGranted(t *testing.T) {
 		t.Errorf("the standing approvals file holds %+v, want none", st.Approvals)
 	}
 	if standing, session, err := s.approvals.counts(); err != nil || standing != 0 || session != 0 {
-		t.Errorf("the request process holds %d standing and %d session approvals (error %v), want none", standing, session, err)
+		t.Errorf(
+			"the request process holds %d standing and %d session approvals (error %v), want none",
+			standing,
+			session,
+			err,
+		)
 	}
-	for _, want := range []string{"session approval not given to the hub", fmt.Sprintf("approval_id=%d", hubIDOfGrant), "error=", "session approval not granted", "reason=" + strconv.Quote(approvalsEndedLeft)} {
+	for _, want := range []string{
+		"session approval not given to the hub",
+		fmt.Sprintf("approval_id=%d", hubIDOfGrant),
+		"error=",
+		"session approval not granted",
+		"reason=" + strconv.Quote(approvalsEndedLeft),
+	} {
 		if !strings.Contains(log.String(), want) {
 			t.Errorf("the log is %q, want it to hold %q", log.String(), want)
 		}

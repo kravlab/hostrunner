@@ -77,3 +77,9 @@ all Go skills.
 
 Go domain skills supplement workflow skills such as OpenSpec propose,
 apply, verify, and code-review; they do not replace them.
+
+## Test file names
+
+Go test files are named after their source file (`files.go` has `files_test.go`).
+In `internal/client`, the end-to-end tests of `hostrun` against a daemon or a
+request process are named after the feature they test (`rulesnotallowed_test.go`).

@@ -222,8 +222,12 @@ func TestUpRestartRecreatesAnIdleActivationSocket(t *testing.T) {
 		t.Errorf("printed %q", out)
 	}
 	calls := a.systemctl.Calls()
-	stopped := slices.IndexFunc(calls, func(c []string) bool { return slices.Equal(c, []string{"--user", "stop", a.socketUnit()}) })
-	if stopped < 0 || !slices.ContainsFunc(calls[stopped+1:], func(c []string) bool { return slices.Equal(c, []string{"--user", "start", a.socketUnit()}) }) {
+	stopped := slices.IndexFunc(calls, func(c []string) bool {
+		return slices.Equal(c, []string{"--user", "stop", a.socketUnit()})
+	})
+	if stopped < 0 || !slices.ContainsFunc(calls[stopped+1:], func(c []string) bool {
+		return slices.Equal(c, []string{"--user", "start", a.socketUnit()})
+	}) {
 		t.Errorf("systemctl calls %q, want a stop of %s, then a new start", calls, a.socketUnit())
 	}
 	after, err := activation.ReadRecord(activation.RecordFile(a.dir))
@@ -315,7 +319,13 @@ func TestUpRestartWithWaitRecreatesABusyActivationSocketOnceItsRequestsEnd(t *te
 	done := make(chan error, 1)
 	var out questionOut
 	go func() {
-		done <- stop.UpRestart(context.Background(), a.upConfig(t, settings.ProcessPerRequest), stop.Commands{Answer: stop.Wait}, strings.NewReader(""), &out)
+		done <- stop.UpRestart(
+			context.Background(),
+			a.upConfig(t, settings.ProcessPerRequest),
+			stop.Commands{Answer: stop.Wait},
+			strings.NewReader(""),
+			&out,
+		)
 	}()
 	waitFor(t, "the activation socket to stop listening", func() bool { return !a.listens() })
 	time.Sleep(300 * time.Millisecond) // a few polls of the wait

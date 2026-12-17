@@ -1077,7 +1077,8 @@ func wantReachable(t *testing.T, err error, want mountcheck.ReachableError) {
 
 func TestCheckUnreachableFailsAReadOnlyMountOfAnAncestor(t *testing.T) {
 	tr := newTree(t)
-	err := mountcheck.Read([]watch.Container{container("c1", ro(tr.ws, "/workspaces/ws"))}).CheckUnreachable([]string{tr.dcRules})
+	containers := []watch.Container{container("c1", ro(tr.ws, "/workspaces/ws"))}
+	err := mountcheck.Read(containers).CheckUnreachable([]string{tr.dcRules})
 	wantReachable(t, err, mountcheck.ReachableError{
 		Container: "c1", Path: tr.dcRules, Source: tr.ws, ContainerPath: "/workspaces/ws/.devcontainer/hostrunner-rules.yaml",
 	})
@@ -1085,7 +1086,8 @@ func TestCheckUnreachableFailsAReadOnlyMountOfAnAncestor(t *testing.T) {
 
 func TestCheckUnreachableFailsAWritableMountOfAnAncestor(t *testing.T) {
 	tr := newTree(t)
-	err := mountcheck.Read([]watch.Container{container("c1", rw(tr.ws, "/workspaces/ws"))}).CheckUnreachable([]string{tr.dcRules})
+	containers := []watch.Container{container("c1", rw(tr.ws, "/workspaces/ws"))}
+	err := mountcheck.Read(containers).CheckUnreachable([]string{tr.dcRules})
 	wantReachable(t, err, mountcheck.ReachableError{
 		Container: "c1", Path: tr.dcRules, Source: tr.ws, ContainerPath: "/workspaces/ws/.devcontainer/hostrunner-rules.yaml",
 	})

@@ -37,7 +37,13 @@ var ErrNoArmedContainer = errors.New("no armed container runs")
 // If no runtime answers, it returns why; if no armed container runs, it
 // returns ErrNoArmedContainer. It reads only Workspace, Selector and
 // QueryTimeout of cfg, and log only for a process found gone.
-func FindArmed(ctx context.Context, runtimes []Runtime, cfg Config, armedAt time.Time, log *slog.Logger) ([]Container, error) {
+func FindArmed(
+	ctx context.Context,
+	runtimes []Runtime,
+	cfg Config,
+	armedAt time.Time,
+	log *slog.Logger,
+) ([]Container, error) {
 	in := &inspector{runtimes: runtimes, cfg: cfg.withDefaultSelector(), log: log}
 	inspected := merge(time.Now(), in.pollRuntimes(ctx))
 	if !inspected.answered {

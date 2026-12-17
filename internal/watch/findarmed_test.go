@@ -129,7 +129,8 @@ func TestFindArmedReturnsARestartingArmedContainerWithErrNoProcessID(t *testing.
 		if err != nil {
 			t.Fatalf("FindArmed: %v", err)
 		}
-		if len(armed) != 1 || armed[0].ID != "app" || armed[0].Live == nil || !errors.Is(armed[0].Live.Err, watch.ErrNoProcessID) {
+		if len(armed) != 1 || armed[0].ID != "app" || armed[0].Live == nil ||
+			!errors.Is(armed[0].Live.Err, watch.ErrNoProcessID) {
 			t.Fatalf("armed = %+v, want app with ErrNoProcessID as its Live.Err", armed)
 		}
 	})

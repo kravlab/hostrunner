@@ -20,8 +20,16 @@ type grantAnswer struct{ key, confirm, outcome string }
 
 // The answers granting a standing approval and a session approval.
 var (
-	standingAnswer = grantAnswer{"d", `Type "yes" to approve it as standing (until hostrunner stops for this devcontainer): `, "approved as standing (until hostrunner stops for this devcontainer) · run "}
-	sessionAnswer  = grantAnswer{"s", `Type "yes" to approve it for this session: `, "approved for this session (until it ends) · run "}
+	standingAnswer = grantAnswer{
+		"d",
+		`Type "yes" to approve it as standing (until hostrunner stops for this devcontainer): `,
+		"approved as standing (until hostrunner stops for this devcontainer) · run ",
+	}
+	sessionAnswer = grantAnswer{
+		"s",
+		`Type "yes" to approve it for this session: `,
+		"approved for this session (until it ends) · run ",
+	}
 )
 
 // grantAs asks for argv with --ask and gives answer a, typing "yes" when
@@ -63,10 +71,12 @@ func TestStandingApprovalLetsTheSameCommandThrough(t *testing.T) {
 		h := m.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoOnly))
 		s := h.startSession(t)
 		got := h.grantStanding(t, s, false, "touch", "marker")
-		if want := (result{stderr: waitingNoRule + "hostrun: approved on the host: standing (until hostrunner stops for this devcontainer)\n"}); got != want {
+		want := result{stderr: waitingNoRule +
+			"hostrun: approved on the host: standing (until hostrunner stops for this devcontainer)\n"}
+		if got != want {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
-		waitForLog(t, &log, `msg="standing approval granted" approval=1 argv="[touch marker]"`)
+		waitForLog(t, h.logs(&log), `msg="standing approval granted" approval=1 argv="[touch marker]"`)
 		waitForLog(t, &log, `approved=standing approval_id=1`)
 		marker := filepath.Join(h.hostRoot, "marker")
 		for _, argv := range [][]string{{"touch", "marker"}, {"--ask", "touch", "marker"}} {
@@ -110,7 +120,8 @@ func TestStandingApprovalForAGuardedRefusalConfirmsOnce(t *testing.T) {
 		if got := h.run(t, containerRoot, "", "printf", "other"); got != (result{stdout: "other"}) {
 			t.Fatalf("got %+v, want it to run without asking", got)
 		}
-		if got := h.run(t, containerRoot, "", "--dry-run", "printf", "other"); got != (result{stderr: "hostrun: dry run: allowed by a standing approval, injects secrets: token\n"}) {
+		wantDry := result{stderr: "hostrun: dry run: allowed by a standing approval, injects secrets: token\n"}
+		if got := h.run(t, containerRoot, "", "--dry-run", "printf", "other"); got != wantDry {
 			t.Fatalf("dry run: got %+v", got)
 		}
 	})
@@ -120,7 +131,8 @@ func TestStandingApprovalForAGuardedRefusalConfirmsOnce(t *testing.T) {
 // survives an arm that keeps the daemon.
 // Daemon mode only: it is about arming a daemon.
 func TestStandingApprovalWorksWithoutASessionAndSurvivesAnArm(t *testing.T) {
-	h := daemonMode.startDaemonWith(t, slog.New(slog.DiscardHandler), policy(t, echoOnly), daemon.WithArmHandler(func(protocol.Arm, string) bool { return false }))
+	h := daemonMode.startDaemonWith(t, slog.New(slog.DiscardHandler), policy(t, echoOnly),
+		daemon.WithArmHandler(func(protocol.Arm, string) bool { return false }))
 	s := h.startSession(t)
 	h.grantStanding(t, s, false, "touch", "marker")
 	s.cancel()
@@ -151,7 +163,7 @@ func TestStandingApprovalsAreListedAndRevoked(t *testing.T) {
 		s.waitFor(t, "> ")
 		s.answer(t, "revoke 1")
 		s.waitFor(t, "revoked 1\n")
-		waitForLog(t, &log, `msg="standing approval revoked" approval=1`)
+		waitForLog(t, h.logs(&log), `msg="standing approval revoked" approval=1`)
 		s.waitFor(t, "> ")
 		s.answer(t, "standing")
 		s.waitFor(t, "no approvals\n")
@@ -189,7 +201,9 @@ func TestStandingApprovalPassesOnlyThePathFailureSeen(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := h.run(t, containerRoot, "", "cat", "-n", "missing")
-		if got.code != protocol.ExitRejected || !strings.Contains(got.stderr, `argument "missing" is not a workspace file: it leads outside the workspace`) || strings.Contains(got.stdout, "secret") {
+		if got.code != protocol.ExitRejected ||
+			!strings.Contains(got.stderr, `argument "missing" is not a workspace file: it leads outside the workspace`) ||
+			strings.Contains(got.stdout, "secret") {
 			t.Fatalf("got %+v, want the new path failure refused", got)
 		}
 	})
@@ -212,7 +226,8 @@ func TestStandingApprovalWithANewPathFailureIsAskedAgain(t *testing.T) {
 		if err := os.Symlink(filepath.Join(t.TempDir(), "outside"), inside); err != nil {
 			t.Fatal(err)
 		}
-		if got := h.run(t, containerRoot, "", "cat", "-n", "inside"); got.code != protocol.ExitRejected || !strings.Contains(got.stderr, "(ask for an approval: hostrun --ask …; guarded") {
+		if got := h.run(t, containerRoot, "", "cat", "-n", "inside"); got.code != protocol.ExitRejected ||
+			!strings.Contains(got.stderr, "(ask for an approval: hostrun --ask …; guarded") {
 			t.Fatalf("got %+v, want a refusal hinting at --ask", got)
 		}
 		ch := h.ask(t, "cat", "-n", "inside")
@@ -297,7 +312,8 @@ func TestACommandsOutcomeWaitsForTheRequestShown(t *testing.T) {
 // daemon for the devcontainer refuses the command again.
 // Daemon mode only: it is about arming a daemon that steps aside.
 func TestStandingApprovalIsGoneAfterTheDaemonStepsAside(t *testing.T) {
-	h := daemonMode.startDaemonWith(t, slog.New(slog.DiscardHandler), policy(t, echoOnly), daemon.WithArmHandler(func(protocol.Arm, string) bool { return true }))
+	h := daemonMode.startDaemonWith(t, slog.New(slog.DiscardHandler), policy(t, echoOnly),
+		daemon.WithArmHandler(func(protocol.Arm, string) bool { return true }))
 	s := h.startSession(t)
 	h.grantStanding(t, s, false, "touch", "marker")
 	if err := os.Remove(filepath.Join(h.hostRoot, "marker")); err != nil {
@@ -308,10 +324,12 @@ func TestStandingApprovalIsGoneAfterTheDaemonStepsAside(t *testing.T) {
 	}
 	// Stepping aside, the daemon stops; stop waits for it.
 	h.stop()
-	next := daemonMode.startHarnessAt(t, slog.New(slog.DiscardHandler), h.runtimeDir, func(string) (daemon.Policy, []daemon.Option) {
-		return policy(t, echoOnly), nil
-	})
-	if got, want := next.run(t, containerRoot, "", "touch", "marker"), (result{code: protocol.ExitRejected, stderr: "hostrun: no rule allows \"touch marker\"\n"}); got != want {
+	next := daemonMode.startHarnessAt(t, slog.New(slog.DiscardHandler), h.runtimeDir,
+		func(string) (daemon.Policy, []daemon.Option) {
+			return policy(t, echoOnly), nil
+		})
+	want := result{code: protocol.ExitRejected, stderr: "hostrun: no rule allows \"touch marker\"\n"}
+	if got := next.run(t, containerRoot, "", "touch", "marker"); got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 	assertNotRun(t, next, "marker")
@@ -325,7 +343,7 @@ func TestStandingApprovalsAreListedAfterATakeOver(t *testing.T) {
 		h := m.startDaemon(t, policy(t, echoOnly))
 		first := h.startSession(t)
 		h.grantStanding(t, first, false, "touch", "marker")
-		second := launchSession(t, approval.Config{Socket: h.approvalSocket, Hub: h.hub})
+		second := launchSession(t, approval.Config{Socket: h.approvalSocket, Hub: h.hub()})
 		second.waitFor(t, takeOverPromptText)
 		second.answer(t, "y")
 		first.waitFor(t, "taken over by another session\n")

@@ -1,4 +1,4 @@
-package main
+package serving
 
 import (
 	"bytes"
@@ -40,7 +40,7 @@ func TestServeReturnsOnceItsContextEnds(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- serve(ctx, cfg, slog.New(slog.DiscardHandler), nil) }()
+	go func() { done <- Serve(ctx, cfg, slog.New(slog.DiscardHandler), nil) }()
 	waitListening(t, cfg.socket)
 	waitListening(t, launch.ApprovalSocket(filepath.Dir(cfg.socket)))
 

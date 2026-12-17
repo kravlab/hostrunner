@@ -49,6 +49,19 @@ func (e *FlagError) Error() string { return e.err.Error() }
 // Unwrap returns the problem.
 func (e *FlagError) Unwrap() error { return e.err }
 
+// ParseFlags parses args with fs, the flag set of a command, and refuses a
+// positional argument, which no command takes: the error names it and
+// gives usage.
+func ParseFlags(fs *flag.FlagSet, args []string, usage string) error {
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q; %s", fs.Arg(0), usage)
+	}
+	return nil
+}
+
 // Register adds to fs the flags of the settings serve takes: every key
 // a daemon applies.
 func (f *Flags) Register(fs *flag.FlagSet) { f.register(fs, keysOf(scopeDaemon), scopeDaemon) }

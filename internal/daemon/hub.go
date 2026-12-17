@@ -17,8 +17,7 @@ import (
 // socket, and takes on it, besides sessions, the relays of request
 // processes (see handleRelay). Its policy and options are those a request
 // process of the same runtime directory gets, and, as a daemon's, with
-// WithRereadEvery it rereads its rules file by itself (see
-// ServeApprovals).
+// WithRereadEvery it rereads its rules file by itself.
 //
 // Its standing approvals are those of standing, the runtime directory's
 // standing file, read whenever it shows them and written as it grants
@@ -26,29 +25,93 @@ import (
 // too. It numbers its requests after after: the last request number of the
 // hub its session took over (protocol.Moved), 0 for none, so that no
 // request it numbers has the number of one a request process sends it
-// again (see approvals.enqueue).
+// again.
 //
-// An arm from `hostrunner up` only gets its answer from a hub (see arm).
-// A hub checks no mounts, WithMountCheck notwithstanding: it keeps the
-// results of the mount checks its request processes forward (see
-// handleRelay) as a daemon keeps those of its own.
+// An arm from `hostrunner up` only gets its answer from a hub. A hub
+// checks no mounts, WithMountCheck notwithstanding: it keeps the results of
+// the mount checks its request processes forward as a daemon keeps those of
+// its own.
 //
 // A take over of its session hands its approval socket, a listener of
 // transport.Unix.Listen or one handed over to it
-// (transport.ReceiveListener), still listening, to the session taking over
-// (see moveHub).
+// (transport.ReceiveListener), still listening, to the session taking over.
 func WithHub(standing StandingFiles, after uint64) Option {
 	return func(s *Server) {
-		s.hubAfter = after
-		s.moves = &hubMoves{relays: map[*relay]struct{}{}, done: make(chan struct{})}
+		s.role = newHub(s, after)
 		s.standingFiles = &standing
 	}
 }
 
-// isHub reports whether s is the hub of an approval session (see WithHub),
-// which only a hub's record of its relays (s.moves) says, so that the two
-// cannot disagree.
-func (s *Server) isHub() bool { return s.moves != nil }
+// newHub returns the hub role of s, numbering its requests after after,
+// with no relays yet and no mount check until setUp.
+func newHub(s *Server, after uint64) *hub {
+	return &hub{s: s, after: after, moves: &hubMoves{relays: map[*relay]struct{}{}, done: make(chan struct{})}}
+}
+
+// hub is the role of a Server that is the hub of an approval session (see
+// WithHub): s, numbering its requests after after, with moves, the record
+// of the relays it serves, and mount, its mount check, which keeps what
+// its request processes forward (see handleRelay), set up by New.
+type hub struct {
+	s     *Server
+	after uint64
+	moves *hubMoves
+	mount *mountState
+}
+
+// setUp gives the hub its mount check, which checks no mounts itself, and
+// numbers its requests after h.after.
+func (h *hub) setUp() {
+	s := h.s
+	h.mount = &mountState{log: s.log, approvals: s.approvals, warnings: s.warnings}
+	s.mount = h.mount
+	if s.approvals != nil {
+		s.approvals.lastID = h.after
+	}
+}
+
+// arm only answers: a hub serves no container, so there is nothing to
+// arm. It records no change not allowed, tells its session nothing, does
+// not call the arm handler and keeps serving; its answer is marked as a
+// hub's (protocol.Armed.Hub), so that up does not take it for a daemon.
+func (h *hub) arm(out *frameWriter, _ protocol.Arm) {
+	h.s.log.Info("armed by hostrunner up: a hub, nothing to arm")
+	_ = out.writeJSON(protocol.FrameArmed, protocol.Armed{Version: protocol.Version, Hub: true})
+}
+
+// takeRelay serves the relay c opened with f (see handleRelay).
+func (h *hub) takeRelay(ctx context.Context, c *sessionConn, f protocol.Frame) bool {
+	h.handleRelay(ctx, c, f)
+	return true
+}
+
+// isHub reports true.
+func (*hub) isHub() bool { return true }
+
+// lockStop takes approvals.takeovers, so that a stop waits for a take over
+// in progress, which may move the hub (see Server.stop).
+func (h *hub) lockStop() func() {
+	h.s.approvals.takeovers.Lock()
+	return h.s.approvals.takeovers.Unlock
+}
+
+// moved reports whether the hub moved (see moveHub).
+func (h *hub) moved() bool { return h.moves.moved() }
+
+// awaitMoved returns once every relay and both sessions are told of the
+// move, if the hub moved.
+func (h *hub) awaitMoved() {
+	if h.moves.moved() {
+		<-h.moves.done
+	}
+}
+
+// joinSession joins nothing: a hub serves its session's approvals itself.
+func (*hub) joinSession(context.Context) func() { return func() {} }
+
+// rereadAdded does nothing: a hub rereads the rule as its session adds it
+// (see reread).
+func (*hub) rereadAdded() {}
 
 // hubMoves is a hub's record of the relays it serves, so that a take over
 // of its session tells each of them that the hub moved (see moveHub), and
@@ -68,12 +131,8 @@ type hubMoves struct {
 }
 
 // add records r, a relay that started, and reports whether it did: once
-// the hub moves, it records none. A Server that is no hub (nil m) never
-// moves: it records nothing and reports true.
+// the hub moves, it records none.
 func (m *hubMoves) add(r *relay) bool {
-	if m == nil {
-		return true
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.moving {
@@ -83,32 +142,22 @@ func (m *hubMoves) add(r *relay) bool {
 	return true
 }
 
-// remove forgets r, a relay that ended; a nil m holds none.
+// remove forgets r, a relay that ended.
 func (m *hubMoves) remove(r *relay) {
-	if m == nil {
-		return
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.relays, r)
 }
 
-// moved reports whether the hub of m moved; a Server that is no hub (nil
-// m) never does.
+// moved reports whether the hub of m moved.
 func (m *hubMoves) moved() bool {
-	if m == nil {
-		return false
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.moving
 }
 
-// current returns the relays recorded now; a nil m holds none.
+// current returns the relays recorded now.
 func (m *hubMoves) current() []*relay {
-	if m == nil {
-		return nil
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return slices.Collect(maps.Keys(m.relays))
@@ -122,7 +171,7 @@ func (m *hubMoves) start() []*relay {
 	return slices.Collect(maps.Keys(m.relays))
 }
 
-// takeOverHub serves FrameServe of c, taking over with takeOver, for a
+// takeOver serves FrameServe of c, taking over with takeOver, for a
 // hub, and reports whether it did: a take over of the session serving
 // the hub moves the hub (see moveHub), handing c the approval socket, and
 // a hub that moved tells c so too, with FrameMoved and its last request
@@ -138,16 +187,16 @@ func (m *hubMoves) start() []*relay {
 // The caller holds approvals.takeovers, which a stop takes to set
 // stopping (see Server.stop), so that a stop confirmed after this check
 // finds the hub moved or not moving, never moving later.
-func (s *Server) takeOverHub(c *sessionConn, takeOver bool) bool {
-	if s.moves.moved() {
-		_ = c.out.writeJSON(protocol.FrameMoved, protocol.Moved{LastRequest: s.moves.lastRequest})
+func (h *hub) takeOver(c *sessionConn, takeOver bool) bool {
+	if h.moves.moved() {
+		_ = c.out.writeJSON(protocol.FrameMoved, protocol.Moved{LastRequest: h.moves.lastRequest})
 		return true
 	}
-	old := s.approvals.servingConn()
-	if !takeOver || old == nil || old == c || s.isStopping() {
+	old := h.s.approvals.servingConn()
+	if !takeOver || old == nil || old == c || h.s.isStopping() {
 		return false
 	}
-	s.moveHub(c, old)
+	h.moveHub(c, old)
 	return true
 }
 
@@ -168,9 +217,10 @@ func (s *Server) takeOverHub(c *sessionConn, takeOver bool) bool {
 // hub serves no more: ServeApprovals returns once it has told them (see
 // hubMoves.done). The relays are told before old, whose process stops the
 // hub as old ends.
-func (s *Server) moveHub(c, old *sessionConn) {
-	relays := s.moves.start()
-	defer close(s.moves.done)
+func (h *hub) moveHub(c, old *sessionConn) {
+	s := h.s
+	relays := h.moves.start()
+	defer close(h.moves.done)
 	detached, err := transport.Detach(s.approvals.listener)
 	if err != nil {
 		s.log.Warn("approval socket not handed over", "error", err)
@@ -182,11 +232,11 @@ func (s *Server) moveHub(c, old *sessionConn) {
 	// Once no relay hears of it: a request forwarded meanwhile went to old,
 	// and its request process sends it to the next hub.
 	var ended int
-	ended, s.moves.lastRequest = s.approvals.drop(old)
+	ended, h.moves.lastRequest = s.approvals.drop(old)
 	if detached != nil {
-		s.handOver(c, detached)
+		h.handOver(c, detached)
 	} else {
-		_ = c.out.writeJSON(protocol.FrameMoved, protocol.Moved{LastRequest: s.moves.lastRequest})
+		_ = c.out.writeJSON(protocol.FrameMoved, protocol.Moved{LastRequest: h.moves.lastRequest})
 	}
 	s.log.Info("approval session taken over", "pid", old.pid, "by", c.pid)
 	if ended > 0 {
@@ -203,8 +253,9 @@ func (s *Server) moveHub(c, old *sessionConn) {
 // and closing it removes it, as a hub that does not hand it over does, so
 // that nothing stale is left: c, should it read the frame, listens there
 // anew.
-func (s *Server) handOver(c *sessionConn, detached *transport.Detached) {
-	err := c.out.writeJSON(protocol.FrameMoved, protocol.Moved{LastRequest: s.moves.lastRequest, Listener: true})
+func (h *hub) handOver(c *sessionConn, detached *transport.Detached) {
+	s := h.s
+	err := c.out.writeJSON(protocol.FrameMoved, protocol.Moved{LastRequest: h.moves.lastRequest, Listener: true})
 	if err == nil {
 		// c is not serving yet: no other frame comes between the two.
 		err = detached.Send(c.conn)
@@ -269,10 +320,8 @@ func (s *Server) ServeApprovals(ctx context.Context) error {
 		// before the connections are closed.
 		<-ctx.Done()
 	}
-	if s.moves.moved() {
-		// The connections close once they are told of the move.
-		<-s.moves.done
-	}
+	// The connections close once they are told of the move.
+	s.role.awaitMoved()
 	s.approvals.listener.Close()
 	cancel()
 	wg.Wait()
@@ -287,9 +336,9 @@ func (s *Server) ServeApprovals(ctx context.Context) error {
 // process, which may hold n since its relay opened (protocol.Held), lets
 // nothing through by it any more. A relay told already that the hub moved
 // is told nothing (see send), nor is one that ended; one that does not
-// take the frame ends (see send). A Server that is no hub has no relays.
-func (s *Server) tellRevoked(n uint64) {
-	for _, r := range s.moves.current() {
+// take the frame ends (see send).
+func (h *hub) tellRevoked(n uint64) {
+	for _, r := range h.moves.current() {
 		r.send(protocol.FrameHeldRevoked, protocol.HeldRevoked{N: n})
 	}
 }

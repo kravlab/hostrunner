@@ -46,7 +46,11 @@ func TestRegisterStopAndRegisterApproveAddTheirFlagsAlone(t *testing.T) {
 	if got, want := names((*settings.Flags).RegisterApprove), []string{"approve-tail-lines", "runtime-root", "settings"}; !slices.Equal(got, want) {
 		t.Errorf("RegisterApprove: got %q, want %q", got, want)
 	}
-	for command, register := range map[string]func(*settings.Flags, *flag.FlagSet){"serve": (*settings.Flags).Register, "up": (*settings.Flags).RegisterUp} {
+	registrars := map[string]func(*settings.Flags, *flag.FlagSet){
+		"serve": (*settings.Flags).Register,
+		"up":    (*settings.Flags).RegisterUp,
+	}
+	for command, register := range registrars {
 		got := names(register)
 		for _, name := range []string{"runtime-root", "approve-tail-lines"} {
 			if slices.Contains(got, name) {
@@ -306,13 +310,24 @@ func TestResolveHostForApproveIgnoresTheStopTimeout(t *testing.T) {
 // which up takes (see TestUpResolvesTheStopTimeoutFromTheHighestSource).
 func TestDaemonCommandsIgnoreTheHostKeys(t *testing.T) {
 	file := writeFile(t, "runtime_root: rt\nstop_timeout: soon\napprove_tail_lines: -1\n")
-	vars := map[string]string{"HOSTRUNNER_SETTINGS": file, "HOSTRUNNER_RUNTIME_ROOT": "rt", "HOSTRUNNER_STOP_TIMEOUT": "soon", "HOSTRUNNER_APPROVE_TAIL_LINES": "abc"}
-	if got, err := parse(t).Resolve(env(vars), noWorkspace); err != nil || got.RuntimeRoot != "" || got.StopTimeout != 0 || got.ApproveTailLines != 0 {
+	vars := map[string]string{
+		"HOSTRUNNER_SETTINGS":           file,
+		"HOSTRUNNER_RUNTIME_ROOT":       "rt",
+		"HOSTRUNNER_STOP_TIMEOUT":       "soon",
+		"HOSTRUNNER_APPROVE_TAIL_LINES": "abc",
+	}
+	if got, err := parse(t).Resolve(env(vars), noWorkspace); err != nil ||
+		got.RuntimeRoot != "" || got.StopTimeout != 0 || got.ApproveTailLines != 0 {
 		t.Errorf("serve: got %+v, %v; want no runtime root, stop timeout or tail lines", got, err)
 	}
 	upFile := writeFile(t, "runtime_root: rt\napprove_tail_lines: -1\n")
-	upVars := map[string]string{"HOSTRUNNER_SETTINGS": upFile, "HOSTRUNNER_RUNTIME_ROOT": "rt", "HOSTRUNNER_APPROVE_TAIL_LINES": "abc"}
-	if got, err := parseUp(t).Resolve(env(upVars), noWorkspace); err != nil || got.RuntimeRoot != "" || got.ApproveTailLines != 0 {
+	upVars := map[string]string{
+		"HOSTRUNNER_SETTINGS":           upFile,
+		"HOSTRUNNER_RUNTIME_ROOT":       "rt",
+		"HOSTRUNNER_APPROVE_TAIL_LINES": "abc",
+	}
+	if got, err := parseUp(t).Resolve(env(upVars), noWorkspace); err != nil ||
+		got.RuntimeRoot != "" || got.ApproveTailLines != 0 {
 		t.Errorf("up: got %+v, %v; want no runtime root or tail lines", got, err)
 	}
 }

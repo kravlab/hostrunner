@@ -109,7 +109,9 @@ func TestUpdateStandingLosesNoConcurrentUpdate(t *testing.T) {
 			defer wg.Done()
 			err := activation.UpdateStanding(lock, path, func(s *activation.Standing) error {
 				s.Last++
-				s.Approvals = append(s.Approvals, protocol.HeldApproval{Standing: protocol.Standing{N: s.Last, Argv: []string{"date"}, Cwd: "/work"}})
+				s.Approvals = append(s.Approvals, protocol.HeldApproval{
+					Standing: protocol.Standing{N: s.Last, Argv: []string{"date"}, Cwd: "/work"},
+				})
 				return nil
 			})
 			errs <- err

@@ -19,6 +19,12 @@ import (
 	"github.com/kravlab/hostrunner/internal/transport"
 )
 
+// The tests of this file run in daemon mode only: with process:
+// per-request, `hostrunner stop` stops the activation socket and kills its
+// request processes through systemctl of the user's service manager
+// (stop's stopActivation, launch.ActivationSocket), which
+// internal/stop/activation_test.go covers with a fake systemctl.
+
 // launchStop runs `hostrunner stop` as cfg configures it, answering on
 // the returned session's in, and returns at once; interrupts reach it
 // through cfg.Interrupts.

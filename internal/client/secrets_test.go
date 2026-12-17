@@ -141,7 +141,8 @@ func TestRunLogsTheSecretsByNameOnly(t *testing.T) {
 		h.recorded(t, "sh", "first")
 		lines := strings.Split(log.String(), "\n")
 		if !slices.ContainsFunc(lines, func(l string) bool {
-			return strings.Contains(l, `msg="command finished"`) && strings.Contains(l, "secrets=[token]") && strings.Contains(l, `argv="[sh first]"`)
+			return strings.Contains(l, `msg="command finished"`) && strings.Contains(l, "secrets=[token]") &&
+				strings.Contains(l, `argv="[sh first]"`)
 		}) {
 			t.Errorf("no command finished line with secrets=[token] and the container's argv in:\n%s", log.String())
 		}

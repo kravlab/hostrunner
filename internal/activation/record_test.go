@@ -27,7 +27,8 @@ func TestWriteRecordWritesVersionedJSONOwnerOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := `{"version":1,"armed_at":"2026-12-12T10:11:12.123456789Z","rules_digest":"abc",` +
-		`"settings":{"process":"per-request","reread":"true"},"serve_args":["--socket","/run/d/hostrunner.sock","--watch"],"workspace":"","container_workspace":""}` + "\n"
+		`"settings":{"process":"per-request","reread":"true"},` +
+		`"serve_args":["--socket","/run/d/hostrunner.sock","--watch"],"workspace":"","container_workspace":""}` + "\n"
 	if string(data) != want {
 		t.Fatalf("arm record:\n%s\nwant:\n%s", data, want)
 	}
@@ -88,7 +89,11 @@ func TestRecordKeepsTheWorkspacesAndTheBuildVersionOfTheUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"workspace":"/home/u/app"`, `"container_workspace":"/workspaces/app"`, `"build_version":"v1.2.3"`} {
+	for _, want := range []string{
+		`"workspace":"/home/u/app"`,
+		`"container_workspace":"/workspaces/app"`,
+		`"build_version":"v1.2.3"`,
+	} {
 		if !strings.Contains(string(data), want) {
 			t.Errorf("arm record %s lacks %s", data, want)
 		}
@@ -98,7 +103,8 @@ func TestRecordKeepsTheWorkspacesAndTheBuildVersionOfTheUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.Workspace != "/home/u/app" || got.ContainerWorkspace != "/workspaces/app" || got.BuildVersion != "v1.2.3" {
-		t.Errorf("ReadRecord = workspace %q, container workspace %q, build version %q; want /home/u/app, /workspaces/app, v1.2.3",
+		t.Errorf("ReadRecord = workspace %q, container workspace %q, build version %q; "+
+			"want /home/u/app, /workspaces/app, v1.2.3",
 			got.Workspace, got.ContainerWorkspace, got.BuildVersion)
 	}
 

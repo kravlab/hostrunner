@@ -34,6 +34,8 @@ import (
 
 	"golang.org/x/mod/semver"
 	"golang.org/x/sys/unix"
+
+	"github.com/kravlab/hostrunner/internal/activation"
 )
 
 // Where releases come from on github.com; Config takes them so that tests
@@ -98,22 +100,27 @@ type Config struct {
 	Dir         string       // the running hostrunner's version directory, symlinks resolved
 	GOOS        string       // operating system of the archive to download
 	GOARCH      string       // architecture of the archive to download
+	UnitDir     string       // unit directory of the user service manager; its units' versions survive; empty: none
 	CheckOnly   bool         // only compare; download and write nothing
 	Client      *http.Client // nil: http.DefaultClient
 }
 
 // Run compares cfg.Current with the latest release and, unless
 // cfg.CheckOnly, installs a newer release next to cfg.Dir, switches the
-// layout's current link to it and removes every other version directory.
-// It never downgrades. A newer release is refused, with CheckOnly too, on
+// layout's current link to it and removes every other version directory,
+// except those that a template service unit installed in cfg.UnitDir runs
+// (see unitVersions): the units keep running the version of the `up` that
+// installed them until the next `up` or `restart`, and a later update
+// removes that version once no unit runs it. It never downgrades. A newer release is refused, with CheckOnly too, on
 // a platform without release builds or when cfg.Dir is not the version
 // directory the current link names (see layoutRoot), and without
 // CheckOnly when another update or install holds the layout's lock or a
 // leftover of a killed or interrupted run cannot be removed. On an error
 // before the switch, including a cancelled ctx, the current link still
 // points to cfg.Dir and nothing Run created is left (a failure to remove
-// it is joined after the error); a failure to sync the switch or to
-// remove a version directory after it is returned with Updated. Network
+// it is joined after the error); a failure to sync the switch, to read
+// the installed units (no version directory is removed then) or to remove
+// a version directory after it is returned with Updated. Network
 // calls end with ctx: the caller bounds them with a deadline.
 func Run(ctx context.Context, cfg Config) (res Result, err error) {
 	res = Result{Current: cfg.Current}
@@ -196,10 +203,40 @@ func Run(ctx context.Context, cfg Config) (res Result, err error) {
 	if err := syncDir(root); err != nil {
 		return res, fmt.Errorf("updated to %s, but could not sync %s, so %s is kept: %w", latest, root, cfg.Dir, err)
 	}
-	if err := removeOtherVersions(root, latest); err != nil {
+	named, err := unitVersions(root, cfg.UnitDir)
+	if err != nil {
+		return res, fmt.Errorf(
+			"updated to %s, but could not tell which version directories installed units run, so none is removed: %w",
+			latest,
+			err,
+		)
+	}
+	if err := removeOtherVersions(root, latest, named); err != nil {
 		return res, fmt.Errorf("updated to %s, but %w", latest, err)
 	}
 	return res, nil
+}
+
+// unitVersions returns the names of the version directories of the layout
+// root that the template services of the activation sockets installed in
+// unitDir run (see activation.InstalledPrograms): the program of such a unit
+// is a hostrunner in one of them. A program outside root names none. An
+// empty unitDir has no units.
+func unitVersions(root, unitDir string) (map[string]bool, error) {
+	if unitDir == "" {
+		return nil, nil
+	}
+	programs, err := activation.InstalledPrograms(unitDir)
+	if err != nil {
+		return nil, err
+	}
+	named := map[string]bool{}
+	for _, program := range programs {
+		if dir := filepath.Dir(filepath.Clean(program)); filepath.Dir(dir) == root {
+			named[filepath.Base(dir)] = true
+		}
+	}
+	return named, nil
 }
 
 // layoutRoot returns the root of the layout dir belongs to: dir's parent.
@@ -271,15 +308,16 @@ func removeLeftovers(root, latest string) error {
 }
 
 // removeOtherVersions removes every version directory in root but keep,
-// the current link's target: the one just switched from and any an
-// earlier update or install could not remove. A version directory is a
-// directory, not a symlink, named dev or a semver version
+// the current link's target, and those named in named (see unitVersions):
+// the one just switched from and any an earlier update or install could
+// not remove, unless installed units still run it. A version directory is
+// a directory, not a symlink, named dev or a semver version
 // (docs/specs/update.md); every other entry is kept, so that a root
 // holding something else loses nothing but versions.
-func removeOtherVersions(root, keep string) error {
+func removeOtherVersions(root, keep string, named map[string]bool) error {
 	return removeEntries(root, func(e fs.DirEntry) bool {
 		name := e.Name()
-		return e.IsDir() && name != keep && (semver.IsValid(name) || name == "dev")
+		return e.IsDir() && name != keep && !named[name] && (semver.IsValid(name) || name == "dev")
 	})
 }
 

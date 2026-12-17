@@ -610,7 +610,12 @@ func TestRequestedIsTrueOnlyForTheScopeOfThePendingRequest(t *testing.T) {
 		want  bool
 	}{
 		{"the request", place, scope("abc123", daemonSettings()), true},
-		{"the request through another path", allow.Place{Workspace: ws, RuntimeDir: runA + "/"}, scope("abc123", daemonSettings()), true},
+		{
+			"the request through another path",
+			allow.Place{Workspace: ws, RuntimeDir: runA + "/"},
+			scope("abc123", daemonSettings()),
+			true,
+		},
 		{"another digest", place, scope("def456", daemonSettings()), false},
 		{"other settings", place, scope("abc123", map[string]string{"grace": "1m0s"}), false},
 		{"another runtime directory", allow.Place{Workspace: ws, RuntimeDir: runB}, scope("abc123", daemonSettings()), false},

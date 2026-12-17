@@ -207,7 +207,7 @@ func (d fakeDaemon) answerApprovalSocket(socket string) {
 }
 
 // arm answers the arm f on c, logging it to fake.armed. Like the real
-// daemon (armHandler in cmd/hostrunner, which a change of the comparison
+// daemon (armHandler in internal/serving, which a change of the comparison
 // must keep it in step with) it compares the arm's rules digest with the
 // rules it started with, the arm's --no-reread with its own, and each
 // setting the arm carries with the one it parsed from its flags, and, on
@@ -811,7 +811,7 @@ func TestServeArgsGiveEverySetting(t *testing.T) {
 		cfg := base
 		cfg.Reread, cfg.MountCheck, cfg.Process = tt.reread, tt.mountCheck, tt.process
 		want := append(slices.Clone(start), tt.flags...)
-		if got := serveArgs(cfg, "/run/h.sock"); !slices.Equal(got, want) {
+		if got := ServeArgs(cfg, "/run/h.sock"); !slices.Equal(got, want) {
 			t.Errorf("reread %v, mount check %v, process %s: got %q, want %q", tt.reread, tt.mountCheck, tt.process, got, want)
 		}
 	}
@@ -821,7 +821,7 @@ func TestServeArgsGiveEverySetting(t *testing.T) {
 // the daemon gets no --workspace-settings and resolves the file itself.
 func TestServeArgsOmitAnUnnamedWorkspaceSettingsFile(t *testing.T) {
 	cfg := Config{Workspace: "/home/u/app", ContainerWorkspace: "/workspaces/app", Settings: settings.Settings{RulesFile: "/r.yaml"}}
-	if got := serveArgs(cfg, "/run/h.sock"); slices.Contains(got, "--workspace-settings") {
+	if got := ServeArgs(cfg, "/run/h.sock"); slices.Contains(got, "--workspace-settings") {
 		t.Fatalf("got %q, want no --workspace-settings", got)
 	}
 }
@@ -857,7 +857,7 @@ func TestServeArgsGiveTheSetPartsOfTheContainerSelector(t *testing.T) {
 			cfg := base
 			cfg.IDLabels, cfg.ConfigFile, cfg.DevcontainerID = tt.idLabels, tt.configFile, tt.id
 			want := append(slices.Clone(start), tt.flags...)
-			if got := serveArgs(cfg, "/run/h.sock"); !slices.Equal(got, want) {
+			if got := ServeArgs(cfg, "/run/h.sock"); !slices.Equal(got, want) {
 				t.Errorf("got %q, want %q", got, want)
 			}
 		})
@@ -1058,7 +1058,7 @@ func TestArmCarriesTheDaemonSettings(t *testing.T) {
 	}
 }
 
-// The daemon up starts, parsing the flags serveArgs gives it as serve
+// The daemon up starts, parsing the flags ServeArgs gives it as serve
 // does, has the settings up resolved, its container selector included, so
 // its first arm does not make it step aside.
 func TestServeArgsResolveToUpsSettings(t *testing.T) {
@@ -1087,7 +1087,7 @@ func TestServeArgsResolveToUpsSettings(t *testing.T) {
 		fs.Bool("watch", false, "")
 		var sf settings.Flags
 		sf.Register(fs)
-		if err := fs.Parse(serveArgs(cfg, "/run/h.sock")[1:]); err != nil {
+		if err := fs.Parse(ServeArgs(cfg, "/run/h.sock")[1:]); err != nil {
 			t.Fatalf("%s: %v", tt.name, err)
 		}
 		got, err := sf.ResolveAsGiven(func(string) string { return "" }, cfg.Workspace)
@@ -3940,7 +3940,11 @@ func addFailingDaemon(t *testing.T, a Config) Config {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := shared.Add(ctx, control, protocol.AddDaemon{Args: serveArgs(c, Socket(c.Dir))[1:], Env: os.Environ()}); err != nil {
+	if err := shared.Add(
+		ctx,
+		control,
+		protocol.AddDaemon{Args: ServeArgs(c, Socket(c.Dir))[1:], Env: os.Environ()},
+	); err != nil {
 		t.Fatalf("add the daemon of %s: %v", c.Dir, err)
 	}
 	return c

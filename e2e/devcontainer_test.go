@@ -709,7 +709,11 @@ func requireUserSystemd(t *testing.T) {
 	cmd := exec.CommandContext(ctx, "systemctl", "--user", "show-environment")
 	cmd.WaitDelay = time.Second
 	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Skipf("`systemctl --user show-environment` failed, so the user service manager is unavailable: %v: %s", err, lastLines(string(out), 3))
+		t.Skipf(
+			"`systemctl --user show-environment` failed, so the user service manager is unavailable: %v: %s",
+			err,
+			lastLines(string(out), 3),
+		)
 	}
 }
 
@@ -1258,7 +1262,14 @@ func testPerRequest(t *testing.T, e env) {
 				t.Errorf("unit file: %v", err)
 			}
 		}
-		if out, err := run(t, os.Environ(), "systemctl", "--user", "is-active", activation.SocketUnit(runtimeDir)); err != nil || strings.TrimSpace(out) != "active" {
+		if out, err := run(
+			t,
+			os.Environ(),
+			"systemctl",
+			"--user",
+			"is-active",
+			activation.SocketUnit(runtimeDir),
+		); err != nil || strings.TrimSpace(out) != "active" {
 			t.Errorf("activation socket state = %q, %v, want active", strings.TrimSpace(out), err)
 		}
 	})
@@ -1320,9 +1331,14 @@ func testPerRequest(t *testing.T, e env) {
 		e.expectNoHostrunnerProcess(t)
 	})
 
-	t.Run("a stop drains a running command and removes the activation socket, its units and the files beside the runtime directory", func(t *testing.T) {
+	t.Run("a stop drains a running command and removes the activation socket, "+
+		"its units and the files beside the runtime directory", func(t *testing.T) {
 		// up wrote these; the stop must remove them, as the README says.
-		upFiles := []string{activation.EnvFile(runtimeDir), activation.RecordFile(runtimeDir), activation.RulesCopyFile(runtimeDir)}
+		upFiles := []string{
+			activation.EnvFile(runtimeDir),
+			activation.RecordFile(runtimeDir),
+			activation.RulesCopyFile(runtimeDir),
+		}
 		for _, file := range upFiles {
 			if _, err := os.Stat(file); err != nil {
 				t.Fatalf("%s before the stop: %v, want it written by up", file, err)
@@ -1345,7 +1361,11 @@ func testPerRequest(t *testing.T, e env) {
 			t.Fatalf("hostrunner stop: %v", err)
 		}
 		if pids := e.hostrunnerProcesses(t); len(pids) > 0 {
-			t.Errorf("hostrunner stop --wait returned while hostrunner processes %v still ran; want it to wait for the running request", pids)
+			t.Errorf(
+				"hostrunner stop --wait returned while hostrunner processes %v still ran; "+
+					"want it to wait for the running request",
+				pids,
+			)
 		}
 		select {
 		case r := <-done:

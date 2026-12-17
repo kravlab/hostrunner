@@ -58,7 +58,8 @@ func ServeStuck(t testing.TB, dir string) {
 		defer c.Close()
 		answers := map[protocol.FrameType]func() error{
 			protocol.FrameHello: func() error {
-				return protocol.WriteJSON(c, protocol.FrameDaemonInfo, protocol.DaemonInfo{Version: protocol.ApprovalVersion, Stops: true})
+				info := protocol.DaemonInfo{Version: protocol.ApprovalVersion, Stops: true}
+				return protocol.WriteJSON(c, protocol.FrameDaemonInfo, info)
 			},
 			protocol.FrameRunning: func() error {
 				return protocol.WriteJSON(c, protocol.FrameRunningList, protocol.RunningList{})

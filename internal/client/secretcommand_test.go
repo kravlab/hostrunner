@@ -53,7 +53,8 @@ func TestRunRunsACommandSourceInTheWorkingDirectoryWithAnEmptyStdin(t *testing.T
 			t.Fatalf("got %+v, the program got %q; want %q", got, rec, h.hostRoot+"\n")
 		}
 		dir := fixedDir(t)
-		h = m.startDaemon(t, policy(t, strings.Replace(commandRules(source), "  - command: sh\n", "  - command: sh\n    dir: "+dir+"\n", 1)))
+		config := strings.Replace(commandRules(source), "  - command: sh\n", "  - command: sh\n    dir: "+dir+"\n", 1)
+		h = m.startDaemon(t, policy(t, config))
 		if got, rec := h.recorded(t, "sh"); got != (result{}) || rec != dir+"\n" {
 			t.Fatalf("with dir: got %+v, the program got %q; want %q", got, rec, dir+"\n")
 		}
@@ -84,10 +85,12 @@ func TestRunStopsACommandSourceAtItsTimeout(t *testing.T) {
 	forEachMode(t, func(t *testing.T, m mode) {
 		pidFile := filepath.Join(t.TempDir(), "pid")
 		t.Setenv("PIDFILE", pidFile)
-		h := m.startDaemon(t, policy(t, commandRules(`{command: [sh, -c, 'sleep 60 & echo $! > "$PIDFILE"; wait'], timeout: 200ms}`)))
+		h := m.startDaemon(t, policy(t, commandRules(
+			`{command: [sh, -c, 'sleep 60 & echo $! > "$PIDFILE"; wait'], timeout: 200ms}`)))
 		start := time.Now()
 		got, rec := h.recorded(t, "sh")
-		if want := (result{code: protocol.ExitHostrunError, stderr: "hostrun: secret \"token\" is not available\n"}); got != want || rec != "" {
+		want := result{code: protocol.ExitHostrunError, stderr: "hostrun: secret \"token\" is not available\n"}
+		if got != want || rec != "" {
 			t.Fatalf("got %+v, the program got %q; want %+v", got, rec, want)
 		}
 		if elapsed := time.Since(start); elapsed > 10*time.Second {
@@ -119,7 +122,8 @@ func TestRunLogsTheStderrOfAFailedCommandSourceOnly(t *testing.T) {
 		failing := commandRules(`{command: [sh, -c, 'echo please log in >&2; exit 3']}`)
 		h := m.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, failing))
 		got, _ := h.recorded(t, "sh")
-		if want := (result{code: protocol.ExitHostrunError, stderr: "hostrun: secret \"token\" is not available\n"}); got != want {
+		want := result{code: protocol.ExitHostrunError, stderr: "hostrun: secret \"token\" is not available\n"}
+		if got != want {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
 		if !strings.Contains(log.String(), "please log in") {

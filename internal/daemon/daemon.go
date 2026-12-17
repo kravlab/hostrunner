@@ -37,7 +37,7 @@
 // process that finds nothing listening serves as before, with no session.
 //
 // A session that takes over the hub's session gets the approval socket
-// instead, unless a stop request reached the hub (see takeOverHub): the
+// instead, unless a stop request reached the hub (see hub.takeOver): the
 // hub stops accepting and tells it and every request process relayed that
 // it moved (moveHub), handing the session the socket itself, still
 // listening, so that the socket never leaves its path and a request
@@ -107,11 +107,11 @@ type Server struct {
 	mountOffHint     *string                                                  // nil: the mount check is off; see WithMountCheck
 	mountLiveCheck   MountCheck                                               // the mount check made before every request; see WithMountCheck
 	environment      *Environment                                             // what commands and secret sources run with; never nil, see WithEnvironment
-	hubAfter         uint64                                                   // the request number a hub numbers its requests after; see WithHub
-	moves            *hubMoves                                                // a hub's relays, told when its session is taken over; nil for no hub, see isHub, moveHub
-	hubMount         *mountState                                              // a hub's mount check, which keeps what its request processes forward; nil for no hub; see WithHub
-	sessionSocket    string                                                   // "": a request is served by no approval session through a hub; see WithSessionSocket
-	standingFiles    *StandingFiles                                           // nil: standing approvals live in memory; see WithHub, WithSessionSocket
+	role             role                                                     // never nil; see WithHub, WithSessionSocket
+
+	// standingFiles is nil when standing approvals live in memory; see
+	// WithHub, WithSessionSocket.
+	standingFiles *StandingFiles
 
 	// The order of the locks: a goroutine takes one only while it holds
 	// none listed after it, so they never wait for each other in a cycle.
@@ -138,8 +138,8 @@ type Server struct {
 	noticing       sync.Mutex
 	noticed        []protocol.RulesNotAllowed // the changes not allowed pending, as the session serving was last told of them; see noticeChanges
 	mu             sync.Mutex
-	stopServe      context.CancelFunc                 // stops the running Serve, or a hub's ServeApprovals; nil when not serving
-	closeListeners func()                             // closes the sockets of the running Serve, or a hub's ServeApprovals; nil when not serving
+	stopServe      context.CancelFunc                 // stops the running Serve or ServeApprovals; nil if none
+	closeListeners func()                             // closes the running Serve or ServeApprovals sockets; nil if none
 	policy         Policy                             // the rules served; see rules
 	digest         string                             // their digest; see rulesDigest
 	running        map[uint64]protocol.RunningCommand // the commands started and not yet finished; see track
@@ -312,30 +312,20 @@ func New(mapper *workspace.Mapper, policy Policy, log *slog.Logger, opts ...Opti
 	// the options are applied.
 	s := newServer(log, opts)
 	s.mapper, s.policy = mapper, policy
-	// After the options, so that WithMountCheck, WithApprovals and
-	// WithWarnings work in any order. A hub checks no mounts itself: its
-	// mount check keeps the results its request processes forward (see
-	// handleRelay).
-	if s.isHub() {
-		s.hubMount = &mountState{log: s.log, approvals: s.approvals, warnings: s.warnings}
-		s.mount = s.hubMount
-	} else if s.mountOffHint != nil {
-		s.mount = &mountState{log: s.log, approvals: s.approvals, offHint: *s.mountOffHint, warnings: s.warnings, liveCheck: s.mountLiveCheck}
-	}
-	// After the options too, so that WithHub works before WithApprovals.
+	// After the options, so that WithMountCheck, WithApprovals,
+	// WithWarnings and WithHub work in any order.
+	s.role.setUp()
 	if s.standingFiles != nil && s.approvals != nil {
 		s.approvals.standing = s.standingFiles
-	}
-	if s.isHub() && s.approvals != nil {
-		s.approvals.lastID = s.hubAfter
 	}
 	return s
 }
 
 // newServer returns a Server that logs to log, with the defaults every
 // Server starts with (timeouts, no running commands, not draining, no mount
-// check, the process environment), and applies opts to it. It sets neither
-// the mapper nor the policy: New requires them, RefuseRequest serves none.
+// check, the process environment, a daemon's role), and applies opts to
+// it. It sets neither the mapper nor the policy: New requires them,
+// RefuseRequest serves none.
 func newServer(log *slog.Logger, opts []Option) *Server {
 	s := &Server{
 		log:            log,
@@ -343,6 +333,7 @@ func newServer(log *slog.Logger, opts []Option) *Server {
 		running: map[uint64]protocol.RunningCommand{}, draining: make(chan struct{}),
 		mount: noMountCheck{}, environment: ProcessEnvironment(),
 	}
+	s.role = daemonRole{s}
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -474,9 +465,7 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) {
 			s.reject(out, protocol.ExitHostrunError, "internal error in the hostrunner daemon", fmt.Errorf("panic: %v\n%s", r, debug.Stack()), logArgs...)
 		}
 	}()
-	if s.sessionSocket != "" {
-		defer s.joinSession(daemon)()
-	}
+	defer s.role.joinSession(daemon)()
 	_ = conn.SetReadDeadline(time.Now().Add(s.requestTimeout))
 	f, err := readOpening(conn)
 	_ = conn.SetReadDeadline(time.Time{})
@@ -588,22 +577,20 @@ func (s *Server) dryRun(ctx context.Context, out *frameWriter, who requester, re
 // digest and whether its settings differ from the daemon's, and the
 // session serving the daemon is told of it unless it was told of it
 // already, or the allow store allows it by now (see noticeChanges). A hub
-// (see WithHub) only answers: it serves no container, so there is nothing
-// to arm. It records no change not allowed, tells its session nothing,
-// does not call the arm handler and keeps serving; its answer is marked
-// as a hub's (protocol.Armed.Hub), so that up does not take it for a
-// daemon.
+// (see WithHub) only answers (see hub.arm). The Server's role arms it (see
+// armDaemon).
 func (s *Server) arm(out *frameWriter, f protocol.Frame) {
 	var a protocol.Arm
 	if err := protocol.DecodeJSON(f, &a); err != nil {
 		s.reject(out, protocol.ExitHostrunError, err.Error(), err)
 		return
 	}
-	if s.isHub() {
-		s.log.Info("armed by hostrunner up: a hub, nothing to arm")
-		_ = out.writeJSON(protocol.FrameArmed, protocol.Armed{Version: protocol.Version, Hub: true})
-		return
-	}
+	s.role.arm(out, a)
+}
+
+// armDaemon arms the daemon with a, the arm from `hostrunner up`, and
+// answers it on out, as arm describes.
+func (s *Server) armDaemon(out *frameWriter, a protocol.Arm) {
 	var na *protocol.ArmNotAllowed
 	if a.NotAllowed != nil {
 		c := *a.NotAllowed

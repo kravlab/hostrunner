@@ -141,6 +141,109 @@ func TestRemoveUnitsRemovesTheUnitFilesOfTheRuntimeDirOnly(t *testing.T) {
 	}
 }
 
+func TestInstalledProgramsReadsBackTheProgramsOfTheInstalledServiceUnits(t *testing.T) {
+	unitDir := t.TempDir()
+	if err := activation.InstallUnits(
+		unitDir,
+		"/run/d/a",
+		"/run/d/a/hostrunner.sock",
+		"/opt/host runner/1.2%x/hostrunner",
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := activation.InstallUnits(
+		unitDir,
+		"/run/d/b",
+		"/run/d/b/hostrunner.sock",
+		"/opt/v0.4.0/hostrunner",
+	); err != nil {
+		t.Fatal(err)
+	}
+	got, err := activation.InstalledPrograms(unitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"/opt/host runner/1.2%x/hostrunner", "/opt/v0.4.0/hostrunner"}
+	if !slices.Equal(slices.Sorted(slices.Values(got)), want) {
+		t.Errorf("InstalledPrograms = %q, want %q", got, want)
+	}
+}
+
+func TestInstalledProgramsOfAMissingUnitDirAreNone(t *testing.T) {
+	got, err := activation.InstalledPrograms(filepath.Join(t.TempDir(), "missing"))
+	if err != nil || len(got) != 0 {
+		t.Errorf("InstalledPrograms of a missing unit directory = (%q, %v), want none and no error", got, err)
+	}
+}
+
+func TestInstalledProgramsIgnoresFilesThatAreNotServiceUnitsOfHostrunner(t *testing.T) {
+	unitDir := t.TempDir()
+	if err := activation.InstallUnits(
+		unitDir,
+		"/run/d/a",
+		"/run/d/a/hostrunner.sock",
+		"/opt/v0.4.0/hostrunner",
+	); err != nil {
+		t.Fatal(err)
+	}
+	other := "[Service]\nExecStart=\"/usr/bin/other\" run\n"
+	for _, name := range []string{
+		"other@.service",
+		"hostrunner-0123456789abcdef.service",
+		"hostrunner-xyz@.service",
+		"hostrunner-0123456789abcdef@.service.d",
+	} {
+		if err := os.WriteFile(filepath.Join(unitDir, name), []byte(other), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := activation.InstalledPrograms(unitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"/opt/v0.4.0/hostrunner"}; !slices.Equal(got, want) {
+		t.Errorf("InstalledPrograms = %q, want %q", got, want)
+	}
+}
+
+func TestInstalledProgramsNamesTheUnitWhoseExecStartItCannotParse(t *testing.T) {
+	for name, text := range map[string]string{
+		"no ExecStart":     "[Service]\nStandardInput=null\n",
+		"unquoted program": "[Service]\nExecStart=/opt/hostrunner request\n",
+		"open quote":       "[Service]\nExecStart=\"/opt/hostrunner request\n",
+		"empty program":    "[Service]\nExecStart=\"\" request\n",
+		"glued argument":   "[Service]\nExecStart=\"/opt/hostrunner\"request\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			unitDir := t.TempDir()
+			unit := filepath.Join(unitDir, activation.ServiceUnit("/run/d/a"))
+			if err := os.WriteFile(unit, []byte(text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := activation.InstalledPrograms(unitDir)
+			if err == nil || !strings.Contains(err.Error(), unit) {
+				t.Errorf("InstalledPrograms = (%q, %v), want an error naming %s", got, err, unit)
+			}
+		})
+	}
+}
+
+func TestInstalledProgramsRefusesASymbolicLinkInPlaceOfAUnit(t *testing.T) {
+	unitDir := t.TempDir()
+	target := filepath.Join(t.TempDir(), "unit")
+	if err := os.WriteFile(target, []byte("[Service]\nExecStart=\"/opt/hostrunner\" request\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unit := filepath.Join(unitDir, activation.ServiceUnit("/run/d/a"))
+	if err := os.Symlink(target, unit); err != nil {
+		t.Fatal(err)
+	}
+	got, err := activation.InstalledPrograms(unitDir)
+	if err == nil || !strings.Contains(err.Error(), unit) {
+		t.Errorf("InstalledPrograms = (%q, %v), want an error naming %s", got, err, unit)
+	}
+}
+
 func TestRemoveUnitsIgnoresMissingUnitFiles(t *testing.T) {
 	unitDir := t.TempDir()
 	if err := activation.RemoveUnits(unitDir, "/run/d/a"); err != nil {

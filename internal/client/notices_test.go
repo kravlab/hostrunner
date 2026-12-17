@@ -11,6 +11,10 @@ import (
 	"github.com/kravlab/hostrunner/internal/protocol"
 )
 
+// The tests of this file have no mode: they run a session against a fake
+// daemon, which sends it the notices, and test only how the session holds
+// and prints them.
+
 // Notices the tests send the session, and what it prints of each: the
 // start of a repeat (run 1 of the session), its end, and a reread of the
 // rules, which worked or failed.

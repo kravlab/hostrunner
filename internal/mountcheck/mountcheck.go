@@ -338,7 +338,14 @@ func checkPath(ref containerRef, mounts []mount, p string) error {
 	if !ok {
 		return nil
 	}
-	return &WritableError{Container: ref.id, Name: ref.name, ConfigFile: ref.configFile, Path: p, Source: m.source, ContainerPath: c}
+	return &WritableError{
+		Container:     ref.id,
+		Name:          ref.name,
+		ConfigFile:    ref.configFile,
+		Path:          p,
+		Source:        m.source,
+		ContainerPath: c,
+	}
 }
 
 // checkReach returns a *ReachableError, naming container ref, for the first
@@ -349,7 +356,14 @@ func checkReach(ref containerRef, mounts []mount, p string) error {
 	if !ok {
 		return nil
 	}
-	return &ReachableError{Container: ref.id, Name: ref.name, ConfigFile: ref.configFile, Path: p, Source: m.source, ContainerPath: c}
+	return &ReachableError{
+		Container:     ref.id,
+		Name:          ref.name,
+		ConfigFile:    ref.configFile,
+		Path:          p,
+		Source:        m.source,
+		ContainerPath: c,
+	}
 }
 
 // firstReach returns the first of mounts that makes the resolved host path p,

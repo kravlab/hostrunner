@@ -31,7 +31,8 @@ rules:
 `
 		h := m.startDaemon(t, policy(t, config))
 		got := h.run(t, containerRoot, "", "--dry-run", "sh")
-		if want := (result{stderr: "hostrun: dry run: allowed by rule \"sh\", injects secrets: other, token\n"}); got != want {
+		want := result{stderr: "hostrun: dry run: allowed by rule \"sh\", injects secrets: other, token\n"}
+		if got != want {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
 		if _, err := os.Stat(marker); err == nil {

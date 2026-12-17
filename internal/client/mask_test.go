@@ -76,7 +76,8 @@ func TestRunPassesOutputWithoutSecretValuesUnchanged(t *testing.T) {
 		t.Setenv("SCRIPT", `i=0; while [ $i -lt 30000 ]; do printf 'tok-01*'; i=$((i+1)); done; printf 'tok-0123'`)
 		got := h.run(t, containerRoot, "", "sh")
 		if want := strings.Repeat("tok-01*", 30000) + "tok-0123"; got.code != 0 || got.stdout != want || got.stderr != "" {
-			t.Fatalf("got code %d, %d stdout bytes, stderr %q; want 0, the %d bytes unchanged", got.code, len(got.stdout), got.stderr, len(want))
+			t.Fatalf("got code %d, %d stdout bytes, stderr %q; want 0, the %d bytes unchanged",
+				got.code, len(got.stdout), got.stderr, len(want))
 		}
 	})
 }

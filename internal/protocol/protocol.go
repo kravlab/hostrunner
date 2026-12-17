@@ -160,7 +160,7 @@ const (
 	FrameRunStarted       // daemon → session, JSON RunStarted: an approved run began, to a session that asked for runs (Serve.Runs)
 	FrameRunOutput        // daemon → session, JSON RunOutput: a chunk of an approved run's output, likewise
 	FrameRunEnded         // daemon → session, JSON RunEnded: an approved run ended, likewise
-	FrameMountCheckFailed // daemon → session, JSON MountCheckFailed: the check of the armed container's mounts failed, for every command or for the commands of one rule (MountCheckFailed.Rule), to a session that said it reads this (Serve.MountCheck); also request process → hub, on a relay (see MountCheckFailed)
+	FrameMountCheckFailed // daemon → session, JSON MountCheckFailed: the check of the armed container's mounts failed, for every command or for the commands of one rule (MountCheckFailed.Rule), to a session that said it reads this (Serve.MountCheck)
 	FrameRulesNotAllowed  // daemon → session, JSON RulesNotAllowed: the rules or the daemon settings changed to ones not allowed, to a session that said it reads this (Serve.RulesNotAllowed)
 
 	// Frames of the control socket of a shared process, between
@@ -180,15 +180,25 @@ const (
 	FrameHeld       // hub → request process, JSON Held: the relay is taken, with the held approvals that apply
 	FrameUnanswered // hub → request process, JSON Unanswered: a request relayed ended unanswered at the hub
 	FrameEnqueued   // hub → request process, JSON Enqueued: a request relayed is shown to the hub's session
-	FrameGrant      // request process → hub, JSON Grant: a standing or session approval the human gave, to grant as its command starts
-	FrameMoved      // hub → session, JSON Moved, or → request process, no payload: another session took the hub's session over, and the approval socket is no longer the hub's (see Relay, Serve)
+	// FrameGrant: request process → hub, JSON Grant: a standing or session
+	// approval the human gave, to grant as its command starts.
+	FrameGrant
+	// FrameMoved: hub → session, JSON Moved, or → request process, no payload:
+	// another session took the hub's session over, and the approval socket is
+	// no longer the hub's (see Relay, Serve).
+	FrameMoved
 
 	// Frames of a relay added after FrameMoved, which a hub takes only once
 	// it says so in FrameHeld (Held.MountChecks).
-	FrameMountCheckPassed // request process → hub, JSON MountCheckPassed: a stage of a mount check of the request process passed
+	// FrameMountCheckPassed: request process → hub, JSON MountCheckPassed: a
+	// stage of a mount check of the request process passed.
+	FrameMountCheckPassed
 
 	// Frames of a relay added after FrameMountCheckPassed.
-	FrameHeldRevoked // hub → request process, JSON HeldRevoked: the hub's session revoked an approval the relay was answered with (Held), which lets nothing through any more
+	// FrameHeldRevoked: hub → request process, JSON HeldRevoked: the hub's
+	// session revoked an approval the relay was answered with (Held), which
+	// lets nothing through any more.
+	FrameHeldRevoked
 
 	lastFrameType = FrameHeldRevoked
 )
@@ -841,12 +851,13 @@ type Relay struct {
 // Held answers Relay with the standing and session approvals the hub
 // holds, which let commands through in the request process as a daemon's
 // do until the hub tells it one is revoked (FrameHeldRevoked), the
-// session approvals until the hub moves (FrameMoved), and whether a session serves the hub (Served): only then does a refusal
-// hint at --ask. A hub that no session has served yet, as it
-// starts or takes the approval socket over, holds Held until its first
-// session serves it, then answers Served; should none serve it before
-// the request process stops waiting (Relay.Deadline), it answers in
-// time, not Served. Once a session has served it, a hub answers at once. MountChecks says that the hub takes the results
+// session approvals until the hub moves (FrameMoved), and whether a session
+// serves the hub (Served): only then does a refusal hint at --ask. A hub that
+// no session has served yet, as it starts or takes the approval socket over,
+// holds Held until its first session serves it, then answers Served; should
+// none serve it before the request process stops waiting (Relay.Deadline), it
+// answers in time, not Served. Once a session has served it, a hub answers at
+// once. MountChecks says that the hub takes the results
 // of the request process's mount checks (FrameMountCheckFailed, with its
 // relay fields, and FrameMountCheckPassed): a hub that predates it refuses
 // those frames and ends the relay, so a request process sends it none.

@@ -57,10 +57,11 @@ func WithAllowRequest(request func(digest string) error) Option {
 // of the last allowed rules (ADR 0014) over content not allowed makes its
 // Server so, and so does the hub of an approval session (see WithHub) made
 // as the copy is served, so that its session is told of the content as it
-// starts serving and its rules watcher does not report it again. The Server reports the content as it reports a refusal of its
-// watcher, for the warning it gives the hostrun of every exchange while the
-// content stays not allowed (see pendingAllowWarning); the allow check
-// (see WithAllowed) judges whether it is allowed still. Unlike that
+// starts serving and its rules watcher does not report it again. The Server
+// reports the content as it reports a refusal of its watcher, for the warning
+// it gives the hostrun of every exchange while the content stays not allowed
+// (see pendingAllowWarning); the allow check (see WithAllowed) judges whether
+// it is allowed still. Unlike that
 // refusal, it logs nothing and records no allow request (see
 // WithAllowRequest): the request process that found the content not
 // allowed does, once (a Server of its own serves each request, so it

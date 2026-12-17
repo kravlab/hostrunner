@@ -9,7 +9,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,11 +17,16 @@ import (
 	"time"
 
 	"github.com/kravlab/hostrunner/internal/activation"
+	"github.com/kravlab/hostrunner/internal/allow"
+	"github.com/kravlab/hostrunner/internal/allow/allowtest"
+	"github.com/kravlab/hostrunner/internal/approval"
 	"github.com/kravlab/hostrunner/internal/client"
 	"github.com/kravlab/hostrunner/internal/daemon"
 	"github.com/kravlab/hostrunner/internal/launch"
 	"github.com/kravlab/hostrunner/internal/protocol"
 	"github.com/kravlab/hostrunner/internal/rules"
+	"github.com/kravlab/hostrunner/internal/serving"
+	"github.com/kravlab/hostrunner/internal/settings"
 	"github.com/kravlab/hostrunner/internal/transport"
 	"github.com/kravlab/hostrunner/internal/workspace"
 )
@@ -32,9 +36,10 @@ const containerRoot = "/workspaces/app"
 // harness is a daemon serving a temporary host workspace over a temporary
 // socket, and approval sessions over its approval socket beside the
 // socket's directory, torn down when the test ends; in perRequestMode, an
-// activation socket that serves each connection with a new Server instead
-// (see serveRequests), and an approval socket that nothing listens on
-// until a session starts its hub there.
+// activation socket that `up` armed, which hands each connection to a
+// request process instead (see upPerRequest and serveRequests), and an
+// approval socket that nothing listens on until a session starts its hub
+// there.
 type harness struct {
 	transport      transport.Unix
 	hostRoot       string
@@ -43,27 +48,245 @@ type harness struct {
 	rulesFile      string // the rules file a session adds rules to
 	stop           func() // shuts the daemon down; safe to call more than once
 	served         *serveResult
-	srv            *daemon.Server // the daemon, for what serve tells it besides its sockets (e.g. MountChecked); nil in perRequestMode
-	// hub makes a session's hub on the approval socket (approval.Config.Hub)
-	// in perRequestMode; nil in daemonMode, where the daemon listens there.
-	hub func(ctx context.Context, socket string, after uint64, inherited net.Listener) (func(context.Context) error, bool, error)
 	// unitDir is where a session looks for activation sockets
 	// (approval.Config.UnitDir), shared by the runtime directories beside
 	// runtimeDir (see unitDirOf); in perRequestMode the .socket unit of
 	// runtimeDir is there.
 	unitDir string
-	// attach is the result of the attach-time mount check each request
-	// process of perRequestMode is given as it starts (see mountChecked);
-	// nil in daemonMode, whose daemon srv is given it.
+	// serving is what the harness does as its mode serves the socket: a
+	// daemonHarness or a perRequestHarness.
+	serving modeHarness
+}
+
+// modeHarness is the part of a harness that depends on its mode (see
+// mode.serve): the daemon of daemonMode (daemonHarness), or the activation
+// socket, request processes and session hub of perRequestMode
+// (perRequestHarness).
+type modeHarness interface {
+	// daemon returns the daemon serving the harness, for what serve tells
+	// it besides its sockets (e.g. MountChecked); a perRequestMode harness
+	// has none, which fails t.
+	daemon(t *testing.T) *daemon.Server
+	// perRequest returns the perRequestMode part of the harness; a
+	// daemonMode harness has none, which fails t.
+	perRequest(t *testing.T) *perRequestHarness
+	// mountChecked brings the harness the result err of the attach-time
+	// mount check (see harness.mountChecked).
+	mountChecked(err error)
+	// hub is the hub a session makes on the approval socket
+	// (approval.Config.Hub): nil in daemonMode, where the daemon listens
+	// there.
+	hub() approval.HubFactory
+	// listenApprovals makes the approval socket of h, this harness, listen
+	// without a session serving it (see harness.listenApprovals).
+	listenApprovals(t *testing.T, h harness)
+	// serveLater serves the rules content of h, this harness, from now on
+	// besides the policy the harness serves (see harness.serveLater).
+	serveLater(t *testing.T, h harness, content string)
+	// injectingHub returns the harness's part with the injected hub (see
+	// harness.injectingHub).
+	injectingHub() modeHarness
+	// logs is the log lines of the harness a test reads (see harness.logs).
+	logs(log *lockedBuffer) logText
+	// allowEdit allows content of digest of the rules file of h, this
+	// harness (see harness.allowEdit).
+	allowEdit(t *testing.T, h harness, digest string)
+	// damageAllowStore breaks the allow store the harness checks its rules
+	// file's allow in (see harness.damageAllowStore).
+	damageAllowStore(t *testing.T)
+	// stopHub stops the hub answering on the approval socket of h, this
+	// harness, as a stop of its activation socket does besides (see
+	// harness.stopHub).
+	stopHub(t *testing.T, h harness)
+}
+
+// daemonHarness is the part of a daemonMode harness: srv, the daemon
+// serving its sockets.
+type daemonHarness struct {
+	srv *daemon.Server
+}
+
+// daemon returns srv.
+func (d *daemonHarness) daemon(*testing.T) *daemon.Server { return d.srv }
+
+// perRequest fails t: a daemon serves no request processes.
+func (*daemonHarness) perRequest(t *testing.T) *perRequestHarness {
+	t.Helper()
+	t.Fatal("a daemonMode harness has no request processes")
+	return nil
+}
+
+// mountChecked gives the daemon err at once, as its watcher does once it
+// attached.
+func (d *daemonHarness) mountChecked(err error) { d.srv.MountChecked(time.Time{}, err) }
+
+// hub returns nil: the daemon listens on the approval socket.
+func (*daemonHarness) hub() approval.HubFactory { return nil }
+
+// listenApprovals does nothing: the daemon's approval socket listens
+// already.
+func (*daemonHarness) listenApprovals(*testing.T, harness) {}
+
+// serveLater does nothing: the daemon serves the policy the test sets.
+func (*daemonHarness) serveLater(*testing.T, harness, string) {}
+
+// injectingHub returns d: the daemon is its own hub.
+func (d *daemonHarness) injectingHub() modeHarness { return d }
+
+// logs returns log, where the daemon writes every line.
+func (*daemonHarness) logs(log *lockedBuffer) logText { return log }
+
+// allowEdit does nothing: the daemons of these tests check no allow.
+func (*daemonHarness) allowEdit(*testing.T, harness, string) {}
+
+// damageAllowStore does nothing: a daemon of these tests checks the allow
+// with a function the test breaks itself.
+func (*daemonHarness) damageAllowStore(*testing.T) {}
+
+// stopHub does nothing: the daemon, which h.stop stops, is its own hub.
+func (*daemonHarness) stopHub(*testing.T, harness) {}
+
+// perRequestHarness is the part of a perRequestMode harness.
+type perRequestHarness struct {
+	// hubFactory makes a session's hub on the approval socket
+	// (approval.Config.Hub), the one of `hostrunner approve`
+	// (serving.ApprovalHub), which prepares it from what up left in the
+	// runtime directory, or the injected one (see injectingHub).
+	hubFactory approval.HubFactory
+	// hubLog is the daemon log of the runtime directory, which the hub
+	// writes to (see logs); empty for an injected hub, which writes where
+	// the request processes do.
+	hubLog string
+	// injectedHub is the hub of a session as a Server of the policy and
+	// the options of the harness's setup (see injectingHub).
+	injectedHub approval.HubFactory
+	// attach is the result of the attach-time mount check each Server
+	// serveInjected starts is given as it starts (see mountChecked);
+	// request processes find none, the mount check being off.
 	attach *attachResult
+	// allows is the allow store, and the place and settings, the request
+	// processes check the allow of their rules file in (see allowStoreAt).
+	allows allowStore
+	// rearm arms the activation socket again as `up` does, once a test
+	// removed what up left (see upPerRequest), with the rules file as it
+	// is then.
+	rearm func(t *testing.T)
+}
+
+// daemon fails t: request processes serve the socket, no daemon.
+func (*perRequestHarness) daemon(t *testing.T) *daemon.Server {
+	t.Helper()
+	t.Fatal("a perRequestMode harness has no daemon")
+	return nil
+}
+
+// perRequest returns p.
+func (p *perRequestHarness) perRequest(*testing.T) *perRequestHarness { return p }
+
+// mountChecked has every Server serveInjected starts from now on get err
+// before it serves its request, as each request process makes that check
+// itself.
+func (p *perRequestHarness) mountChecked(err error) {
+	p.attach.mu.Lock()
+	defer p.attach.mu.Unlock()
+	p.attach.set, p.attach.err = true, err
+}
+
+// hub returns hubFactory.
+func (p *perRequestHarness) hub() approval.HubFactory { return p.hubFactory }
+
+// listenApprovals starts a hub on the approval socket of h with
+// hubFactory, as a session that finds nothing listening does, which
+// listens until the test ends, and has a session serve it once and leave
+// it (see harness.listenApprovals).
+func (p *perRequestHarness) listenApprovals(t *testing.T, h harness) {
+	t.Helper()
+	serve, _, err := p.hubFactory(t.Context(), h.approvalSocket, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("the hub: %v", err)
+		}
+	})
+	helloThenServe(t, h, func() {}, protocol.Serve{}).Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for helloInfo(t, h.approvalSocket).Served {
+		if time.Now().After(deadline) {
+			t.Fatal("the hub is still served after its session left")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// serveLater writes content into the rules file of h and allows it, as a
+// human on the host edits and allows it, for the request processes and
+// the hub of `hostrunner approve`, which read the rules file.
+func (p *perRequestHarness) serveLater(t *testing.T, h harness, content string) {
+	t.Helper()
+	writeRules(t, h.rulesFile, content)
+	if err := p.allows.keep(h.rulesFile, rules.ContentDigest([]byte(content)), []byte(content)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// injectingHub returns a copy of p whose hub is injectedHub, logging where
+// the request processes do.
+func (p *perRequestHarness) injectingHub() modeHarness {
+	injected := *p
+	injected.hubFactory, injected.hubLog = p.injectedHub, ""
+	return &injected
+}
+
+// logs returns the lines of the request processes, which write to log,
+// followed by those of the hub of a session, which writes to the daemon
+// log of the runtime directory (see hubLogged), or log alone for an
+// injected hub, which writes there too.
+func (p *perRequestHarness) logs(log *lockedBuffer) logText {
+	if p.hubLog == "" {
+		return log
+	}
+	return hubLogged{requests: log, hubLog: p.hubLog}
+}
+
+// allowEdit allows the content of digest of the rules file of h in
+// allows, as a human on the host does (hostrunner allow).
+func (p *perRequestHarness) allowEdit(t *testing.T, h harness, digest string) {
+	t.Helper()
+	scope := allow.Scope{Digest: digest, Settings: p.allows.settings}
+	allowtest.Allow(t, p.allows.store, p.allows.place(), allow.Target{RulesFile: h.rulesFile, Scope: scope})
+}
+
+// damageAllowStore damages the allow file of allows (see damageAllowFile).
+func (p *perRequestHarness) damageAllowStore(t *testing.T) {
+	t.Helper()
+	damageAllowFile(t, p.allows)
+}
+
+// stopHub stops the hub answering on the approval socket of h (see
+// stop.Run) and waits, as stop.Run then does, until it has ended, once
+// nothing accepts on its socket.
+func (*perRequestHarness) stopHub(t *testing.T, h harness) {
+	t.Helper()
+	if err := launch.StopHub(t.Context(), h.runtimeDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := launch.WaitStopped(t.Context(), h.approvalSocket, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // attachResult is the result of the attach-time mount check that the
-// request processes of a perRequestMode harness are given, as `hostrunner
-// request` gives its Server the check of the containers it finds before it
-// serves (daemon.Server.MountChecked): none until the test sets one, the
-// check then staying pending, as with no container found. It is safe for
-// concurrent use.
+// Servers serveInjected starts for a perRequestMode harness are given, as
+// `hostrunner request` gives its Server the check of the containers it
+// finds before it serves (daemon.Server.MountChecked): none until the test
+// sets one, the check then staying pending, as with no container found. It
+// is safe for concurrent use.
 type attachResult struct {
 	mu  sync.Mutex
 	set bool
@@ -83,37 +306,54 @@ func (r *attachResult) give(srv *daemon.Server) {
 
 // mountChecked brings h the result err of the attach-time mount check (nil
 // for a pass): in daemonMode the daemon gets it at once, as from its
-// watcher once it attached; in perRequestMode every request process
-// started from then on gets it before it serves its request, as each
-// makes that check itself.
-func (h harness) mountChecked(err error) {
-	if h.attach == nil {
-		h.srv.MountChecked(time.Time{}, err)
-		return
-	}
-	h.attach.mu.Lock()
-	defer h.attach.mu.Unlock()
-	h.attach.set, h.attach.err = true, err
+// watcher once it attached; in perRequestMode every Server serveInjected
+// starts from then on gets it before it serves its request, as each
+// request process makes that check itself.
+func (h harness) mountChecked(err error) { h.serving.mountChecked(err) }
+
+// daemon returns the daemon of h, a daemonMode harness, for what serve
+// tells it besides its sockets (e.g. MountChecked).
+func (h harness) daemon(t *testing.T) *daemon.Server {
+	t.Helper()
+	return h.serving.daemon(t)
+}
+
+// perRequest returns the perRequestMode part of h, a perRequestMode
+// harness.
+func (h harness) perRequest(t *testing.T) *perRequestHarness {
+	t.Helper()
+	return h.serving.perRequest(t)
+}
+
+// hub is the hub a session makes on h's approval socket
+// (approval.Config.Hub): in perRequestMode the one of `hostrunner approve`
+// (serving.ApprovalHub), which prepares it from what up left in the
+// runtime directory; nil in daemonMode, where the daemon listens there.
+func (h harness) hub() approval.HubFactory { return h.serving.hub() }
+
+// damageAllowStore breaks, in perRequestMode, the allow store the request
+// processes and the hub check the allow of the rules file in: its allow
+// file is damaged (see damageAllowFile). The daemons of these tests check
+// the allow with a function the test breaks itself, so in daemonMode it
+// does nothing.
+func (h harness) damageAllowStore(t *testing.T) {
+	t.Helper()
+	h.serving.damageAllowStore(t)
+}
+
+// stopHub does, in perRequestMode, what a stop of the activation socket
+// does besides ending it (h.stop ends the activation socket alone): it
+// stops the hub answering on the approval socket and waits until it has
+// ended. In daemonMode, whose daemon is its own hub, it does nothing.
+func (h harness) stopHub(t *testing.T) {
+	t.Helper()
+	h.serving.stopHub(t, h)
 }
 
 // unitDirOf is the unit directory of the activation sockets of the
 // runtime directories under root, as `up` installs their units, so that
 // a session listing root finds them (activation.Find).
 func unitDirOf(root string) string { return filepath.Join(root, "units") }
-
-// arm leaves of the runtime directory base what `up` leaves of an
-// activation socket that activation.Lookup finds: its arm record, naming
-// the host workspace hostRoot, and its .socket unit in unitDir.
-func arm(t *testing.T, base, hostRoot, unitDir string) {
-	t.Helper()
-	r := activation.Record{ArmedAt: time.Now(), Settings: map[string]string{"process": "per-request"}, Workspace: hostRoot, ContainerWorkspace: containerRoot}
-	if err := activation.WriteRecord(activation.RecordFile(base), r); err != nil {
-		t.Fatal(err)
-	}
-	if err := activation.InstallUnits(unitDir, base, filepath.Join(base, launch.SocketName), "/usr/bin/hostrunner"); err != nil {
-		t.Fatal(err)
-	}
-}
 
 // mode is how a harness serves the container's socket.
 type mode string
@@ -122,10 +362,11 @@ const (
 	// daemonMode serves it with one Server for the harness's lifetime, as
 	// a daemon does, with an approval socket.
 	daemonMode mode = "daemon"
-	// perRequestMode serves each connection with a new Server, as the
-	// request processes of an activation socket do (daemon.New, then
-	// ServeConn), whose approvals go through the hub of a session, if
-	// one listens on the approval socket (daemon.WithSessionSocket).
+	// perRequestMode hands each connection to a request process
+	// (serving.ServeRequest), as an activation socket that `up` armed
+	// does, which serves it as the arm record and the files beside the
+	// runtime directory say, and whose approvals go through the hub of a
+	// session, if one listens on the approval socket.
 	perRequestMode mode = "per-request"
 )
 
@@ -161,17 +402,57 @@ func (m mode) startLoggingDaemon(t *testing.T, log *slog.Logger, policies ...dae
 }
 
 // startDaemonWith is startLoggingDaemon with policy p and the Server
-// options opts besides its approval socket.
+// options opts besides its approval socket; in perRequestMode they go only
+// to an injected hub (see harness.injectingHub), the request processes and
+// the hub of `hostrunner approve` reading theirs from what up left (see
+// startDaemonTuned).
 func (m mode) startDaemonWith(t *testing.T, log *slog.Logger, p daemon.Policy, opts ...daemon.Option) harness {
 	t.Helper()
-	return m.startHarness(t, log, func(string) (daemon.Policy, []daemon.Option) { return p, opts })
+	return m.startDaemonTuned(t, log, p, nil, opts...)
+}
+
+// startDaemonTuned is startDaemonWith with, in perRequestMode, the
+// settings `up` arms the request processes with changed by tune (see
+// requestArm.tune), which say what opts say to the daemon and an injected
+// hub.
+func (m mode) startDaemonTuned(
+	t *testing.T, log *slog.Logger, p daemon.Policy, tune func(*settings.Settings), opts ...daemon.Option,
+) harness {
+	t.Helper()
+	base := realTempDir(t)
+	setup := func(string) (daemon.Policy, []daemon.Option) { return p, opts }
+	return m.startHarnessGiving(t, log, base, appRoot(base), setup, requestArm{tune: tune})
+}
+
+// startDaemonInjected is startDaemonWith for a test that brings the mount
+// check itself (daemon.WithMountCheck, harness.mountChecked), or a policy
+// no rules file can say (see startAllowingAnyProgram): in
+// perRequestMode each connection goes to a Server of p and opts in place of
+// a request process (see serveInjected).
+func (m mode) startDaemonInjected(t *testing.T, log *slog.Logger, p daemon.Policy, opts ...daemon.Option) harness {
+	t.Helper()
+	base := realTempDir(t)
+	setup := func(string) (daemon.Policy, []daemon.Option) { return p, opts }
+	return m.startHarnessGiving(t, log, base, appRoot(base), setup, requestArm{injected: true})
+}
+
+// startAllowingAnyProgram is startDaemon for a test of the checks on the
+// program after the rules allow it, run by a relative path (./script): no
+// rule can name such a program, so a request process refuses it before
+// those checks, and in perRequestMode each connection goes to a Server of
+// allowAll in place of a request process (see startDaemonInjected).
+func (m mode) startAllowingAnyProgram(t *testing.T) harness {
+	t.Helper()
+	return m.startDaemonInjected(t, slog.New(slog.DiscardHandler), allowAll{})
 }
 
 // startHarness starts, in mode m, a daemon on a new host workspace, whose
 // rules file lies at its .devcontainer/hostrun.yaml; setup returns, for that
 // path, the policy the daemon serves and the Server options besides its
 // approval socket.
-func (m mode) startHarness(t *testing.T, log *slog.Logger, setup func(rulesFile string) (daemon.Policy, []daemon.Option)) harness {
+func (m mode) startHarness(
+	t *testing.T, log *slog.Logger, setup func(rulesFile string) (daemon.Policy, []daemon.Option),
+) harness {
 	t.Helper()
 	return m.startHarnessAt(t, log, realTempDir(t), setup)
 }
@@ -193,9 +474,11 @@ func appRoot(base string) string { return filepath.Join(base, "app") }
 // startHarnessAt is startHarness with the daemon's runtime directory, its
 // socket's, at base, the host workspace in it: a daemon started again at
 // the same base serves the same sockets.
-func (m mode) startHarnessAt(t *testing.T, log *slog.Logger, base string, setup func(rulesFile string) (daemon.Policy, []daemon.Option)) harness {
+func (m mode) startHarnessAt(
+	t *testing.T, log *slog.Logger, base string, setup func(rulesFile string) (daemon.Policy, []daemon.Option),
+) harness {
 	t.Helper()
-	return m.startHarnessGiving(t, log, base, appRoot(base), setup)
+	return m.startHarnessGiving(t, log, base, appRoot(base), setup, requestArm{})
 }
 
 // startSymlinkedDaemon starts a daemon serving policy p on a new host
@@ -208,17 +491,26 @@ func (m mode) startSymlinkedDaemon(t *testing.T, p daemon.Policy) harness {
 	if err := os.Symlink(appRoot(base), link); err != nil {
 		t.Fatal(err)
 	}
-	return m.startHarnessGiving(t, slog.New(slog.DiscardHandler), base, link, func(string) (daemon.Policy, []daemon.Option) { return p, nil })
+	setup := func(string) (daemon.Policy, []daemon.Option) { return p, nil }
+	return m.startHarnessGiving(t, slog.New(slog.DiscardHandler), base, link, setup, requestArm{})
 }
 
 // startHarnessGiving is startHarnessAt with the workspace, appRoot(base),
 // handed to the daemon as given, which may be a path leading to it through
-// a symlink. In
-// perRequestMode the options setup returns go to the new Server of each
-// request, which relays its approvals through the session's hub on the
-// approval socket, and to that hub, which a session makes with the
-// harness's hub as it starts (see startSession).
-func (m mode) startHarnessGiving(t *testing.T, log *slog.Logger, base, given string, setup func(rulesFile string) (daemon.Policy, []daemon.Option)) harness {
+// a symlink. In perRequestMode `up` arms the activation socket as ra says
+// (see upPerRequest), with the rules of the policy setup returns written
+// into the rules file (see writePolicyRules), and each connection goes to a
+// request process (see serveRequests), which relays its approvals through
+// the session's hub on the approval socket; that hub, which a session makes
+// with the harness's hub as it starts (see startSession), is the one of
+// `hostrunner approve` (serving.ApprovalHub), which prepares itself from
+// what up left and logs to the daemon log of base (see harness.logs), or,
+// for harness.injectingHub, a Server of the policy and the options setup
+// returns.
+func (m mode) startHarnessGiving(
+	t *testing.T, log *slog.Logger, base, given string,
+	setup func(rulesFile string) (daemon.Policy, []daemon.Option), ra requestArm,
+) harness {
 	t.Helper()
 	hostRoot := appRoot(base)
 	if err := os.MkdirAll(filepath.Join(hostRoot, "sub"), 0o755); err != nil {
@@ -234,47 +526,15 @@ func (m mode) startHarnessGiving(t *testing.T, log *slog.Logger, base, given str
 		t.Fatal(err)
 	}
 	approvalSocket := launch.ApprovalSocket(base)
-	var al net.Listener
-	if m == daemonMode {
-		al, err = transport.Unix{Path: approvalSocket}.Listen()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	served := &serveResult{done: make(chan struct{})}
-	rulesFile := filepath.Join(hostRoot, ".devcontainer", "hostrun.yaml")
+	rulesFile := rulesFileOf(hostRoot)
 	p, opts := setup(rulesFile)
-	var (
-		srv    *daemon.Server
-		hub    func(ctx context.Context, socket string, after uint64, inherited net.Listener) (func(context.Context) error, bool, error)
-		attach *attachResult
-	)
-	if m == daemonMode {
-		opts = append([]daemon.Option{daemon.WithApprovals(al, rulesFile)}, opts...)
-		srv = daemon.New(mapper, p, log, opts...)
-		go func() {
-			served.err = srv.Serve(ctx, l)
-			close(served.done)
-		}()
-	} else {
-		arm(t, base, hostRoot, unitDirOf(filepath.Dir(base)))
-		standing := daemon.StandingFiles{Path: activation.StandingFile(base), Lock: activation.StandingLockFile(base)}
-		requestOpts := append([]daemon.Option{daemon.WithSessionSocket(approvalSocket, standing)}, opts...)
-		attach = &attachResult{}
-		go func() {
-			served.err = serveRequests(ctx, l, mapper, p, log, requestOpts, attach.give)
-			close(served.done)
-		}()
-		hub = func(_ context.Context, socket string, after uint64, inherited net.Listener) (func(context.Context) error, bool, error) {
-			hl, err := transport.Unix{Path: socket}.ListenOn(inherited)
-			if err != nil {
-				return nil, false, err
-			}
-			hubOpts := append([]daemon.Option{daemon.WithApprovals(hl, rulesFile), daemon.WithHub(standing, after)}, opts...)
-			return daemon.New(mapper, p, log, hubOpts...).ServeApprovals, true, nil
-		}
+	start := harnessStart{
+		ctx: ctx, l: l, served: served, base: base, given: given, approvalSocket: approvalSocket,
+		rulesFile: rulesFile, mapper: mapper, p: p, opts: opts, log: log, ra: ra,
 	}
+	part := m.serve(t, start)
 	stop := sync.OnceFunc(func() {
 		cancel()
 		<-served.done
@@ -283,51 +543,117 @@ func (m mode) startHarnessGiving(t *testing.T, log *slog.Logger, base, given str
 		}
 	})
 	t.Cleanup(stop)
-	return harness{transport: tr, hostRoot: hostRoot, runtimeDir: base, approvalSocket: approvalSocket, rulesFile: rulesFile, stop: stop, served: served, srv: srv, hub: hub, unitDir: unitDirOf(filepath.Dir(base)), attach: attach}
+	return harness{
+		transport:      tr,
+		hostRoot:       hostRoot,
+		runtimeDir:     base,
+		approvalSocket: approvalSocket,
+		rulesFile:      rulesFile,
+		stop:           stop,
+		served:         served,
+		unitDir:        unitDirOf(filepath.Dir(base)),
+		serving:        part,
+	}
 }
 
-// loadsPerRequest is a harness setup's policy that each request process
-// of perRequestMode loads afresh as it starts, as one reads the rules then
-// (ADR 0014): load returns the policy and the options that go with it (its
-// reread, of its digest), which follow the setup's. A daemon and a hub
-// serve the embedded Policy, the one the setup loaded.
-type loadsPerRequest struct {
-	daemon.Policy
-	load func() (daemon.Policy, []daemon.Option)
+// harnessStart is what a mode serves a harness's socket with (see
+// mode.serve): l, the socket, served until ctx ends, what that returned
+// recorded in served; base, the runtime directory, given, the workspace
+// as handed to the daemon, and mapper, its mapping; approvalSocket and
+// rulesFile, the harness's; p and opts, the policy and the Server options
+// besides the approval socket its setup returned; log, the logger the
+// harness was started with; and ra, how `up` arms an activation socket.
+type harnessStart struct {
+	ctx            context.Context
+	l              net.Listener
+	served         *serveResult
+	base, given    string
+	approvalSocket string
+	rulesFile      string
+	mapper         *workspace.Mapper
+	p              daemon.Policy
+	opts           []daemon.Option
+	log            *slog.Logger
+	ra             requestArm
 }
 
-// serveRequests serves l as an activation socket does: it hands each
-// connection it accepts, in a goroutine of its own, to the ServeConn of a new
-// Server of mapper, p, log and opts (daemon.New), so that no Server state
-// outlives a request; a p that loadsPerRequest is loaded for each. Each
-// Server is handed to attach before it serves, as `hostrunner request`
-// gives it the attach-time mount check then (see attachResult). Once
-// ctx is cancelled it closes l and
-// returns nil after every request it handed over is done; an accept error
-// before then it returns, after those requests are done too.
-func serveRequests(ctx context.Context, l net.Listener, mapper *workspace.Mapper, p daemon.Policy, log *slog.Logger, opts []daemon.Option, attach func(*daemon.Server)) error {
-	defer l.Close()
-	stop := context.AfterFunc(ctx, func() { l.Close() })
-	defer stop()
-	var requests sync.WaitGroup
-	defer requests.Wait()
-	for {
-		conn, err := l.Accept()
+// serve serves the harness's socket as m does, as s says, and returns the
+// part of the harness that depends on m: the one place a mode picks how a
+// harness serves.
+func (m mode) serve(t *testing.T, s harnessStart) modeHarness {
+	t.Helper()
+	if m == daemonMode {
+		return serveDaemon(t, s)
+	}
+	return servePerRequest(t, s)
+}
+
+// serveDaemon serves s.l with one Server for the harness's lifetime, as a
+// daemon does, with an approval socket at s.approvalSocket.
+func serveDaemon(t *testing.T, s harnessStart) *daemonHarness {
+	t.Helper()
+	al, err := transport.Unix{Path: s.approvalSocket}.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := append([]daemon.Option{daemon.WithApprovals(al, s.rulesFile)}, s.opts...)
+	srv := daemon.New(s.mapper, s.p, s.log, opts...)
+	go func() {
+		s.served.err = srv.Serve(s.ctx, s.l)
+		close(s.served.done)
+	}()
+	return &daemonHarness{srv: srv}
+}
+
+// servePerRequest has `up` arm s.l as an activation socket as s.ra says
+// (see upPerRequest), with the rules of s.p written into the rules file
+// (see writePolicyRules), and hands each connection to a request process
+// (see serveRequests), or, for s.ra.injected, to a Server of s.p and
+// s.opts (see serveInjected), which relays its approvals through the
+// session's hub on the approval socket (see startHarnessGiving).
+func servePerRequest(t *testing.T, s harnessStart) *perRequestHarness {
+	t.Helper()
+	writePolicyRules(t, s.rulesFile, s.p)
+	set := harnessSettings(s.rulesFile, s.ra.tune)
+	allows := allowStoreAt(s.base, s.given, s.rulesFile, set)
+	unitDir := unitDirOf(filepath.Dir(s.base))
+	rearm := func(t *testing.T) {
+		t.Helper()
+		upPerRequest(t, allows, s.given, unitDir, set, s.ra.testAllows)
+	}
+	rearm(t)
+	standing := daemon.StandingFiles{Path: activation.StandingFile(s.base), Lock: activation.StandingLockFile(s.base)}
+	attach := &attachResult{}
+	if s.ra.injected {
+		requestOpts := append([]daemon.Option{daemon.WithSessionSocket(s.approvalSocket, standing)}, s.opts...)
+		go func() {
+			s.served.err = serveInjected(s.ctx, s.l, s.mapper, s.p, s.log, requestOpts, attach.give)
+			close(s.served.done)
+		}()
+	} else {
+		failed := func(err error) { t.Logf("a request process failed: %v", err) }
+		go func() {
+			s.served.err = serveRequests(s.ctx, s.l, s.base, s.log, failed)
+			close(s.served.done)
+		}()
+	}
+	injectedHub := func(
+		_ context.Context, socket string, after uint64, inherited net.Listener,
+	) (func(context.Context) error, bool, error) {
+		hl, err := transport.Unix{Path: socket}.ListenOn(inherited)
 		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return err
+			return nil, false, err
 		}
-		policy, more := p, []daemon.Option(nil)
-		if l, ok := p.(loadsPerRequest); ok {
-			policy, more = l.load()
-		}
-		requests.Go(func() {
-			srv := daemon.New(mapper, policy, log, append(slices.Clone(opts), more...)...)
-			attach(srv)
-			srv.ServeConn(ctx, conn)
-		})
+		hubOpts := append([]daemon.Option{daemon.WithApprovals(hl, s.rulesFile), daemon.WithHub(standing, after)}, s.opts...)
+		return daemon.New(s.mapper, s.p, s.log, hubOpts...).ServeApprovals, true, nil
+	}
+	return &perRequestHarness{
+		hubFactory:  serving.ApprovalHub("", unitDir),
+		hubLog:      filepath.Join(s.base, launch.LogName),
+		injectedHub: injectedHub,
+		attach:      attach,
+		allows:      allows,
+		rearm:       rearm,
 	}
 }
 
@@ -340,30 +666,7 @@ func serveRequests(ctx context.Context, l net.Listener, mapper *workspace.Mapper
 // answer to a relay until one does.
 func (h harness) listenApprovals(t *testing.T) {
 	t.Helper()
-	if h.hub == nil {
-		return
-	}
-	serve, _, err := h.hub(t.Context(), h.approvalSocket, 0, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- serve(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		if err := <-done; err != nil {
-			t.Errorf("the hub: %v", err)
-		}
-	})
-	helloThenServe(t, h, func() {}, protocol.Serve{}).Close()
-	deadline := time.Now().Add(5 * time.Second)
-	for helloInfo(t, h.approvalSocket).Served {
-		if time.Now().After(deadline) {
-			t.Fatal("the hub is still served after its session left")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	h.serving.listenApprovals(t, h)
 }
 
 // helloInfo says Hello on the approval socket at socket and returns the
@@ -376,7 +679,8 @@ func helloInfo(t *testing.T, socket string) protocol.DaemonInfo {
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	if err := protocol.WriteJSON(conn, protocol.FrameHello, protocol.Hello{Version: protocol.ApprovalVersion}); err != nil {
+	hello := protocol.Hello{Version: protocol.ApprovalVersion}
+	if err := protocol.WriteJSON(conn, protocol.FrameHello, hello); err != nil {
 		t.Fatal(err)
 	}
 	f, err := protocol.ReadFrame(conn)
@@ -696,7 +1000,8 @@ func TestInterruptKillsCommandThatIgnoresFloodedStdin(t *testing.T) {
 		stdout := &firstLineWriter{line: make(chan string, 1)}
 		codeCh := make(chan int, 1)
 		go func() {
-			codeCh <- client.Run(ctx, h.transport, []string{"sh", "-c", "echo $$; exec sleep 60"}, containerRoot, endlessReader{}, stdout, io.Discard)
+			argv := []string{"sh", "-c", "echo $$; exec sleep 60"}
+			codeCh <- client.Run(ctx, h.transport, argv, containerRoot, endlessReader{}, stdout, io.Discard)
 		}()
 		pid, err := strconv.Atoi(<-stdout.line)
 		if err != nil {
@@ -723,7 +1028,8 @@ func TestRunReportsInterruption(t *testing.T) {
 		var stderr bytes.Buffer
 		codeCh := make(chan int, 1)
 		go func() {
-			codeCh <- client.Run(ctx, h.transport, []string{"sh", "-c", "echo started; exec sleep 60"}, containerRoot, strings.NewReader(""), stdout, &stderr)
+			argv := []string{"sh", "-c", "echo started; exec sleep 60"}
+			codeCh <- client.Run(ctx, h.transport, argv, containerRoot, strings.NewReader(""), stdout, &stderr)
 		}()
 		<-stdout.line
 		cancel()
@@ -880,7 +1186,7 @@ func TestRunReportsDaemonGoingAwayMidCommand(t *testing.T) {
 
 func TestRunRejectsNonExecutableFile(t *testing.T) {
 	forEachMode(t, func(t *testing.T, m mode) {
-		h := m.startDaemon(t)
+		h := m.startAllowingAnyProgram(t)
 		if err := os.WriteFile(filepath.Join(h.hostRoot, "script"), []byte("#!/bin/sh\necho hi\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -891,6 +1197,14 @@ func TestRunRejectsNonExecutableFile(t *testing.T) {
 	})
 }
 
+// contentPolicy is the policy of rules parsed from content, which a
+// perRequestMode harness writes into its rules file for its request
+// processes to read (see writePolicyRules).
+type contentPolicy struct {
+	*rules.Policy
+	content string
+}
+
 // policy parses a rules config for a test.
 func policy(t *testing.T, config string) daemon.Policy {
 	t.Helper()
@@ -898,7 +1212,7 @@ func policy(t *testing.T, config string) daemon.Policy {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return p
+	return contentPolicy{Policy: p, content: config}
 }
 
 const echoOnly = `

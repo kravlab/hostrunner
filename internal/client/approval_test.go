@@ -22,7 +22,6 @@ import (
 	"github.com/kravlab/hostrunner/internal/approval"
 	"github.com/kravlab/hostrunner/internal/client"
 	"github.com/kravlab/hostrunner/internal/daemon"
-	"github.com/kravlab/hostrunner/internal/launch"
 	"github.com/kravlab/hostrunner/internal/protocol"
 	"github.com/kravlab/hostrunner/internal/settings"
 	"github.com/kravlab/hostrunner/internal/transport"
@@ -45,7 +44,11 @@ type session struct {
 // it makes with h.hub. It ends when the test does.
 func (h harness) startSession(t *testing.T) *session {
 	t.Helper()
-	return startSessionWith(t, approval.Config{Socket: h.approvalSocket, TailLines: settings.DefaultApproveTailLines, Hub: h.hub})
+	return startSessionWith(t, approval.Config{
+		Socket:    h.approvalSocket,
+		TailLines: settings.DefaultApproveTailLines,
+		Hub:       h.hub(),
+	})
 }
 
 // startSessionOn is startSession for the daemon on the approval socket
@@ -217,7 +220,13 @@ func TestAskRunsACommandApprovedOnce(t *testing.T) {
 		s := h.startSession(t)
 		ch := h.ask(t, "touch", "marker")
 		block := s.waitFor(t, answerPromptText)
-		for _, want := range []string{"\a", "── request 1 ──", "dir   " + containerRoot + "\n", `cmd   touch marker`, `why   no rule allows "touch marker"`} {
+		for _, want := range []string{
+			"\a",
+			"── request 1 ──",
+			"dir   " + containerRoot + "\n",
+			`cmd   touch marker`,
+			`why   no rule allows "touch marker"`,
+		} {
 			if !strings.Contains(block, want) {
 				t.Errorf("the request block %q lacks %q", block, want)
 			}
@@ -280,7 +289,10 @@ func TestAskWithoutASessionIsRefusedAtOnce(t *testing.T) {
 	forEachMode(t, func(t *testing.T, m mode) {
 		h := m.startDaemon(t, policy(t, echoOnly))
 		got := h.run(t, containerRoot, "", "--ask", "touch", "marker")
-		want := result{code: protocol.ExitRejected, stderr: "hostrun: not approved: no approval session serves this devcontainer\n"}
+		want := result{
+			code:   protocol.ExitRejected,
+			stderr: "hostrun: not approved: no approval session serves this devcontainer\n",
+		}
 		if got != want {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
@@ -350,7 +362,11 @@ func TestAskAsksForARefusalByAMatchingRule(t *testing.T) {
 		s.waitFor(t, notePromptText)
 		s.answer(t, "")
 		got := awaitResult(t, ch)
-		want := result{code: protocol.ExitRejected, stderr: "hostrun: waiting for approval on the host: denied by rule \"sh\": flag -x is not allowed\nhostrun: refused on the host\n"}
+		want := result{
+			code: protocol.ExitRejected,
+			stderr: "hostrun: waiting for approval on the host: denied by rule \"sh\": flag -x is not allowed\n" +
+				"hostrun: refused on the host\n",
+		}
 		if got != want {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
@@ -364,18 +380,29 @@ func TestSocketsRefuseEachOthersFrames(t *testing.T) {
 	forEachMode(t, func(t *testing.T, m mode) {
 		h := m.startDaemon(t, policy(t, echoOnly))
 		h.listenApprovals(t)
+		echoRequest := protocol.Request{Version: protocol.Version, Argv: []string{"echo"}, Cwd: containerRoot}
 		tests := []struct {
 			name   string
 			socket string
 			frame  protocol.FrameType
 			v      any
 		}{
-			{"hello on the container's socket", h.transport.Path, protocol.FrameHello, protocol.Hello{Version: protocol.ApprovalVersion}},
-			{"answer on the container's socket", h.transport.Path, protocol.FrameAnswer, protocol.Answer{ID: 1, Scope: protocol.ScopeOnce}},
+			{
+				"hello on the container's socket",
+				h.transport.Path,
+				protocol.FrameHello,
+				protocol.Hello{Version: protocol.ApprovalVersion},
+			},
+			{
+				"answer on the container's socket",
+				h.transport.Path,
+				protocol.FrameAnswer,
+				protocol.Answer{ID: 1, Scope: protocol.ScopeOnce},
+			},
 			{"running on the container's socket", h.transport.Path, protocol.FrameRunning, struct{}{}},
 			{"stop on the container's socket", h.transport.Path, protocol.FrameStop, protocol.Stop{}},
-			{"request on the approval socket", h.approvalSocket, protocol.FrameRequest, protocol.Request{Version: protocol.Version, Argv: []string{"echo"}, Cwd: containerRoot}},
-			{"ask on the approval socket", h.approvalSocket, protocol.FrameAsk, protocol.Ask{Request: protocol.Request{Version: protocol.Version, Argv: []string{"echo"}, Cwd: containerRoot}}},
+			{"request on the approval socket", h.approvalSocket, protocol.FrameRequest, echoRequest},
+			{"ask on the approval socket", h.approvalSocket, protocol.FrameAsk, protocol.Ask{Request: echoRequest}},
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
@@ -454,8 +481,8 @@ func TestAskIsLogged(t *testing.T) {
 			"msg=\"approval answered\" approval_id=1 scope=once",
 			"approved=once approval_id=1",
 		} {
-			if !strings.Contains(log.String(), want) {
-				t.Errorf("the log lacks %q:\n%s", want, log.String())
+			if got := h.logs(&log).String(); !strings.Contains(got, want) {
+				t.Errorf("the log lacks %q:\n%s", want, got)
 			}
 		}
 	})
@@ -525,7 +552,11 @@ func TestAStalledSessionIsDropped(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer conn.Close()
-		if err := protocol.WriteJSON(conn, protocol.FrameHello, protocol.Hello{Version: protocol.ApprovalVersion}); err != nil {
+		if err := protocol.WriteJSON(
+			conn,
+			protocol.FrameHello,
+			protocol.Hello{Version: protocol.ApprovalVersion},
+		); err != nil {
 			t.Fatal(err)
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
@@ -533,7 +564,10 @@ func TestAStalledSessionIsDropped(t *testing.T) {
 			t.Fatalf("a hello while a session stalls: frame %v, err %v", f.Type, err)
 		}
 		got := awaitResult(t, ch)
-		if want := (result{code: protocol.ExitRejected, stderr: "hostrun: not approved: no approval session serves this devcontainer\n"}); got != want {
+		if want := (result{
+			code:   protocol.ExitRejected,
+			stderr: "hostrun: not approved: no approval session serves this devcontainer\n",
+		}); got != want {
 			t.Fatalf("got code %d, stderr %q; want %+v", got.code, got.stderr, want)
 		}
 	})
@@ -549,7 +583,15 @@ func TestAskWithdrawnWhenTheClientGoesAway(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan int, 1)
 		go func() {
-			done <- client.Run(ctx, h.transport, []string{"--ask", "touch", "marker"}, containerRoot, strings.NewReader(""), io.Discard, io.Discard)
+			done <- client.Run(
+				ctx,
+				h.transport,
+				[]string{"--ask", "touch", "marker"},
+				containerRoot,
+				strings.NewReader(""),
+				io.Discard,
+				io.Discard,
+			)
 		}()
 		s.waitFor(t, answerPromptText)
 		cancel()
@@ -568,7 +610,7 @@ func TestAskWithdrawnWhenTheClientGoesAway(t *testing.T) {
 }
 
 // waitForLog waits until the daemon log holds text.
-func waitForLog(t *testing.T, log *lockedBuffer, text string) {
+func waitForLog(t *testing.T, log logText, text string) {
 	t.Helper()
 	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(log.String(), text); time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(deadline) {
@@ -595,7 +637,10 @@ func TestAskSessionDiscardsInputTypedBeforeThePrompt(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 		s.answer(t, "use echo")
 		got := awaitResult(t, ch)
-		if want := (result{code: protocol.ExitRejected, stderr: waitingNoRule + "hostrun: refused on the host: use echo\n"}); got != want {
+		if want := (result{
+			code:   protocol.ExitRejected,
+			stderr: waitingNoRule + "hostrun: refused on the host: use echo\n",
+		}); got != want {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
 	})
@@ -668,7 +713,7 @@ func testASecondSessionAsksToTakeOver(t *testing.T, m mode) {
 		t.Run(tt.name, func(t *testing.T) {
 			h := m.startDaemon(t, policy(t, echoOnly))
 			first := h.startSession(t)
-			second := launchSession(t, approval.Config{Socket: h.approvalSocket, Hub: h.hub})
+			second := launchSession(t, approval.Config{Socket: h.approvalSocket, Hub: h.hub()})
 			second.waitFor(t, takeOverPromptText)
 			switch {
 			case tt.closeInput:
@@ -715,7 +760,7 @@ func TestADirSessionTakingOverPassesTheRequestsOn(t *testing.T) {
 		first.waitFor(t, answerPromptText)
 		// Past a second, the rest of the limit shows under 10:00.
 		time.Sleep(1100 * time.Millisecond)
-		second := launchSession(t, approval.Config{Socket: h.approvalSocket, Hub: h.hub})
+		second := launchSession(t, approval.Config{Socket: h.approvalSocket, Hub: h.hub()})
 		second.waitFor(t, takeOverPromptText)
 		second.answer(t, "y")
 		if block := second.waitFor(t, answerPromptText); !strings.Contains(block, "── request 1 ── 9:5") {
@@ -742,7 +787,7 @@ func TestATakeOverNumbersTheNextRequestAfterTheLast(t *testing.T) {
 		if got := awaitResult(t, ch); got.code != 0 {
 			t.Fatalf("got %+v, want it approved by the first session", got)
 		}
-		second := launchSession(t, approval.Config{Socket: h.approvalSocket, Hub: h.hub})
+		second := launchSession(t, approval.Config{Socket: h.approvalSocket, Hub: h.hub()})
 		second.waitFor(t, takeOverPromptText)
 		second.answer(t, "y")
 		second.waitFor(t, "waiting for requests")
@@ -787,7 +832,12 @@ func TestATakeOverServesTheHubThatListenedFirst(t *testing.T) {
 		moving    = make(chan struct{})
 		listening = make(chan struct{})
 	)
-	hub := func(ctx context.Context, socket string, after uint64, inherited net.Listener) (func(context.Context) error, bool, error) {
+	hub := func(
+		ctx context.Context,
+		socket string,
+		after uint64,
+		inherited net.Listener,
+	) (func(context.Context) error, bool, error) {
 		once.Do(func() {
 			if inherited != nil {
 				inherited.Close()
@@ -799,7 +849,7 @@ func TestATakeOverServesTheHubThatListenedFirst(t *testing.T) {
 			case <-ctx.Done():
 			}
 		})
-		return h.hub(ctx, socket, after, inherited)
+		return h.hub()(ctx, socket, after, inherited)
 	}
 	second := launchSession(t, approval.Config{Socket: h.approvalSocket, Hub: hub})
 	second.waitFor(t, takeOverPromptText)
@@ -835,7 +885,12 @@ func TestATakeOverOfAHubKeepsItsApprovalSocketListening(t *testing.T) {
 		handed  = make(chan net.Listener, 1)
 		proceed = make(chan struct{})
 	)
-	hub := func(ctx context.Context, socket string, after uint64, inherited net.Listener) (func(context.Context) error, bool, error) {
+	hub := func(
+		ctx context.Context,
+		socket string,
+		after uint64,
+		inherited net.Listener,
+	) (func(context.Context) error, bool, error) {
 		once.Do(func() {
 			handed <- inherited
 			select {
@@ -843,7 +898,7 @@ func TestATakeOverOfAHubKeepsItsApprovalSocketListening(t *testing.T) {
 			case <-ctx.Done():
 			}
 		})
-		return h.hub(ctx, socket, after, inherited)
+		return h.hub()(ctx, socket, after, inherited)
 	}
 	second := launchSession(t, approval.Config{Socket: h.approvalSocket, Hub: hub})
 	second.waitFor(t, takeOverPromptText)
@@ -915,18 +970,7 @@ func TestADirSessionWaitsWhenTheDaemonEndsAtTheQuestion(t *testing.T) {
 		second := launchSession(t, approval.Config{Socket: h.approvalSocket})
 		second.waitFor(t, takeOverPromptText)
 		h.stop()
-		if h.hub != nil {
-			// What a stop of the activation socket does besides: it stops the
-			// hub answering on the approval socket (see stop.Run).
-			if err := launch.StopHub(t.Context(), h.runtimeDir); err != nil {
-				t.Fatal(err)
-			}
-			// As stop.Run then waits (see stopped): the hub has ended once
-			// nothing accepts on its socket.
-			if err := launch.WaitStopped(t.Context(), h.approvalSocket, 5*time.Second); err != nil {
-				t.Fatal(err)
-			}
-		}
+		h.stopHub(t)
 		second.answer(t, "y")
 		second.waitFor(t, "the daemon ended: waiting for the next one\n")
 	})
@@ -939,7 +983,7 @@ func TestADirSessionServesADaemonLeftWhileAsking(t *testing.T) {
 	forEachMode(t, func(t *testing.T, m mode) {
 		h := m.startDaemon(t, policy(t, echoOnly))
 		first := h.startSession(t)
-		second := launchSession(t, approval.Config{Socket: h.approvalSocket, Hub: h.hub})
+		second := launchSession(t, approval.Config{Socket: h.approvalSocket, Hub: h.hub()})
 		second.waitFor(t, takeOverPromptText)
 		first.answer(t, "quit")
 		waitEnded(t, first)
@@ -961,7 +1005,12 @@ func TestTwoSessionsStartingAtOnceShareOneHub(t *testing.T) {
 		calls int
 		both  = make(chan struct{})
 	)
-	hub := func(ctx context.Context, socket string, after uint64, inherited net.Listener) (func(context.Context) error, bool, error) {
+	hub := func(
+		ctx context.Context,
+		socket string,
+		after uint64,
+		inherited net.Listener,
+	) (func(context.Context) error, bool, error) {
 		mu.Lock()
 		calls++
 		if calls == 2 {
@@ -969,7 +1018,7 @@ func TestTwoSessionsStartingAtOnceShareOneHub(t *testing.T) {
 		}
 		mu.Unlock()
 		<-both
-		return h.hub(ctx, socket, after, inherited)
+		return h.hub()(ctx, socket, after, inherited)
 	}
 	cfg := approval.Config{Socket: h.approvalSocket, Hub: hub}
 	sessions := []*session{launchSession(t, cfg), launchSession(t, cfg)}
@@ -1061,7 +1110,7 @@ func TestAskHonoursTheClientsLimit(t *testing.T) {
 // timeout (WithAskTimeout).
 func TestAskWithoutALimitWaitsTheAskTimeout(t *testing.T) {
 	forEachMode(t, func(t *testing.T, m mode) {
-		h := m.startDaemonWith(t, slog.New(slog.DiscardHandler), policy(t, echoOnly), daemon.WithAskTimeout(200*time.Millisecond))
+		h := m.startAskingFor(t, 200*time.Millisecond)
 		h.serveRaw(t)
 		expectNobodyAnswered(t, sendAsk(t, h, 0))
 	})
@@ -1071,10 +1120,19 @@ func TestAskWithoutALimitWaitsTheAskTimeout(t *testing.T) {
 // host chose: a request without a limit is queued, not refused.
 func TestAnAskTimeoutAboveTheClientsMaximumIsAccepted(t *testing.T) {
 	forEachMode(t, func(t *testing.T, m mode) {
-		h := m.startDaemonWith(t, slog.New(slog.DiscardHandler), policy(t, echoOnly), daemon.WithAskTimeout(2*time.Hour))
+		h := m.startAskingFor(t, 2*time.Hour)
 		h.serveRaw(t)
 		sendAsk(t, h, 0)
 	})
+}
+
+// startAskingFor starts, in mode m, a daemon serving echoOnly whose ask
+// timeout is d (daemon.WithAskTimeout): in perRequestMode the setting
+// ask_timeout `up` arms the request processes with.
+func (m mode) startAskingFor(t *testing.T, d time.Duration) harness {
+	t.Helper()
+	tune := func(s *settings.Settings) { s.AskTimeout = d }
+	return m.startDaemonTuned(t, slog.New(slog.DiscardHandler), policy(t, echoOnly), tune, daemon.WithAskTimeout(d))
 }
 
 // The daemon log records a request no session could take, and a session
@@ -1087,7 +1145,7 @@ func TestAskWithoutASessionAndASessionLeavingAreLogged(t *testing.T) {
 		waitForLog(t, &log, `msg="approval not answered" reason="no session" argv="[touch marker]"`)
 		conn := h.serveRaw(t)
 		conn.Close()
-		waitForLog(t, &log, `msg="approval session left" pid=`)
+		waitForLog(t, h.logs(&log), `msg="approval session left" pid=`)
 	})
 }
 
@@ -1127,7 +1185,10 @@ func TestAskGuardedRefusalsNeedYes(t *testing.T) {
 		guard string
 	}{
 		{"explicitly denied", []string{"touch", "+marker"}, `explicitly denied: argument "+marker" is denied`},
-		{"path check", []string{"cat", "/etc/passwd"}, `path check: argument "/etc/passwd" is not a workspace file: it is an absolute path`},
+		{
+			"path check", []string{"cat", "/etc/passwd"},
+			`path check: argument "/etc/passwd" is not a workspace file: it is an absolute path`,
+		},
 		{"unreadable argv", []string{"env", "--unse", "x"}, `unreadable argv: flag --unse is ambiguous`},
 		{"secrets", []string{"printf", "other"}, `injects secrets: token`},
 	}
@@ -1152,7 +1213,8 @@ func TestAskGuardedRefusalsNeedYes(t *testing.T) {
 				s.waitFor(t, notePromptText)
 				s.answer(t, "")
 				got := awaitResult(t, ch)
-				if got.code != protocol.ExitRejected || !strings.HasPrefix(got.stderr, "hostrun: waiting for approval on the host (guarded): ") {
+				if got.code != protocol.ExitRejected ||
+					!strings.HasPrefix(got.stderr, "hostrun: waiting for approval on the host (guarded): ") {
 					t.Fatalf("got %+v, want a guarded wait and a refusal", got)
 				}
 			})
@@ -1172,7 +1234,11 @@ func TestAskApprovesAGuardedRefusalWithYes(t *testing.T) {
 		s.waitFor(t, `Type "yes" to run it once: `)
 		s.answer(t, "yes")
 		got := awaitResult(t, ch)
-		want := result{stderr: "hostrun: waiting for approval on the host (guarded): denied by rule \"touch\": argument \"+marker\" is denied\nhostrun: approved on the host: this request only\n"}
+		want := result{
+			stderr: "hostrun: waiting for approval on the host (guarded): " +
+				"denied by rule \"touch\": argument \"+marker\" is denied\n" +
+				"hostrun: approved on the host: this request only\n",
+		}
 		if got != want {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
@@ -1282,7 +1348,8 @@ rules:
 				s := h.startSession(t)
 				ch := h.ask(t, tt.argv...)
 				block := s.waitFor(t, guardedPromptText)
-				if want := `⚠ guarded: path check: argument "/etc/passwd" is not a workspace file: it is an absolute path` + "\n"; !strings.Contains(block, want) {
+				if want := `⚠ guarded: path check: argument "/etc/passwd" is not a workspace file: ` +
+					"it is an absolute path\n"; !strings.Contains(block, want) {
 					t.Errorf("the block %q lacks %q", block, want)
 				}
 				s.answer(t, "r")
@@ -1326,7 +1393,9 @@ rules:
 		}
 		s.answer(t, "o")
 		got := awaitResult(t, ch)
-		if got.code != protocol.ExitRejected || !strings.Contains(got.stderr, `hostrun: argument "inside" is not a workspace file`) || strings.Contains(got.stdout, "outside") {
+		if got.code != protocol.ExitRejected ||
+			!strings.Contains(got.stderr, `hostrun: argument "inside" is not a workspace file`) ||
+			strings.Contains(got.stdout, "outside") {
 			t.Fatalf("got %+v, want the path check to refuse it", got)
 		}
 	})
@@ -1429,10 +1498,30 @@ func TestRefusalsAskWouldRefuseAnywayDoNotHint(t *testing.T) {
 			argv []string
 			want string
 		}{
-			{"program not found", containerRoot, []string{"no-such-program-hostrunner"}, "hostrun: no rule allows \"no-such-program-hostrunner\"\n"},
-			{"directory outside the workspace", "/etc", []string{"sh", "-x"}, "hostrun: denied by rule \"sh\": flag -x is not allowed\n"},
-			{"rule's dir missing", containerRoot, []string{"touch", "-a", "x"}, "hostrun: denied by rule \"touch\": flag -a is not allowed\n"},
-			{"secret unavailable", containerRoot, []string{"printf", "-v"}, "hostrun: denied by rule \"printf\": flag -v is not allowed\n"},
+			{
+				"program not found",
+				containerRoot,
+				[]string{"no-such-program-hostrunner"},
+				"hostrun: no rule allows \"no-such-program-hostrunner\"\n",
+			},
+			{
+				"directory outside the workspace",
+				"/etc",
+				[]string{"sh", "-x"},
+				"hostrun: denied by rule \"sh\": flag -x is not allowed\n",
+			},
+			{
+				"rule's dir missing",
+				containerRoot,
+				[]string{"touch", "-a", "x"},
+				"hostrun: denied by rule \"touch\": flag -a is not allowed\n",
+			},
+			{
+				"secret unavailable",
+				containerRoot,
+				[]string{"printf", "-v"},
+				"hostrun: denied by rule \"printf\": flag -v is not allowed\n",
+			},
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
@@ -1502,7 +1591,10 @@ func TestAskExpiresAtItsLimit(t *testing.T) {
 		ch := h.askFor(t, "300ms", "touch", "marker")
 		s.waitFor(t, answerPromptText)
 		got := awaitResult(t, ch)
-		if want := (result{code: protocol.ExitRejected, stderr: waitingNoRule + "hostrun: not approved: nobody answered on the host\n"}); got != want {
+		if want := (result{
+			code:   protocol.ExitRejected,
+			stderr: waitingNoRule + "hostrun: not approved: nobody answered on the host\n",
+		}); got != want {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
 		s.waitFor(t, "request 1 expired\n")
@@ -1565,7 +1657,15 @@ func TestAskSessionDropsRequestsThatEnd(t *testing.T) {
 		defer cancel()
 		current := make(chan int, 1)
 		go func() {
-			current <- client.Run(ctx, h.transport, []string{"--ask", "touch", "current"}, containerRoot, strings.NewReader(""), io.Discard, io.Discard)
+			current <- client.Run(
+				ctx,
+				h.transport,
+				[]string{"--ask", "touch", "current"},
+				containerRoot,
+				strings.NewReader(""),
+				io.Discard,
+				io.Discard,
+			)
 		}()
 		s.waitFor(t, answerPromptText)
 		expiring := h.askFor(t, "200ms", "touch", "expiring")
@@ -1585,7 +1685,9 @@ func TestAskSessionDropsRequestsThatEnd(t *testing.T) {
 		<-current
 		s.waitFor(t, "request 1 withdrawn\n")
 		block := s.waitFor(t, answerPromptText)
-		if !strings.Contains(block, "── request 3 ──") || strings.Contains(block, "request 2") || strings.Contains(block, "more waiting") {
+		if !strings.Contains(block, "── request 3 ──") ||
+			strings.Contains(block, "request 2") ||
+			strings.Contains(block, "more waiting") {
 			t.Fatalf("after the withdrawn request the session showed %q, want request 3 alone", block)
 		}
 		// The note's prompt went with request 1: "o" answers request 3.
@@ -1612,7 +1714,8 @@ func TestASessionLeavingRefusesWaitingRequests(t *testing.T) {
 		s.in.Close()
 		s.waitFor(t, "refused 2 waiting requests\n")
 		for _, ch := range []<-chan result{first, second} {
-			if got := awaitResult(t, ch); got.code != protocol.ExitRejected || !strings.HasSuffix(got.stderr, "hostrun: refused on the host\n") {
+			if got := awaitResult(t, ch); got.code != protocol.ExitRejected ||
+				!strings.HasSuffix(got.stderr, "hostrun: refused on the host\n") {
 				t.Errorf("got %+v, want a refusal", got)
 			}
 		}
@@ -1647,7 +1750,10 @@ func TestASessionInterruptedRefusesWaitingRequests(t *testing.T) {
 		s.waitFor(t, answerPromptText)
 		s.cancel()
 		s.waitFor(t, "refused 1 waiting request\n")
-		if got := awaitResult(t, ch); got != (result{code: protocol.ExitRejected, stderr: waitingNoRule + "hostrun: refused on the host\n"}) {
+		if got := awaitResult(t, ch); got != (result{
+			code:   protocol.ExitRejected,
+			stderr: waitingNoRule + "hostrun: refused on the host\n",
+		}) {
 			t.Fatalf("got %+v, want a refusal", got)
 		}
 	})
@@ -1657,7 +1763,12 @@ func TestASessionInterruptedRefusesWaitingRequests(t *testing.T) {
 // before it closes, as a stopping one does.
 // Daemon mode only: it is about arming a daemon that steps aside.
 func TestADaemonSteppingAsideAnswersWaitingRequests(t *testing.T) {
-	h := daemonMode.startDaemonWith(t, slog.New(slog.DiscardHandler), policy(t, echoOnly), daemon.WithArmHandler(func(protocol.Arm, string) bool { return true }))
+	h := daemonMode.startDaemonWith(
+		t,
+		slog.New(slog.DiscardHandler),
+		policy(t, echoOnly),
+		daemon.WithArmHandler(func(protocol.Arm, string) bool { return true }),
+	)
 	s := h.startSession(t)
 	ch := h.ask(t, "touch", "marker")
 	s.waitFor(t, answerPromptText)
@@ -1673,7 +1784,10 @@ func TestAskLimitUnderAMillisecondExpiresAtOnce(t *testing.T) {
 	forEachMode(t, func(t *testing.T, m mode) {
 		h := m.startDaemon(t, policy(t, echoOnly))
 		h.startSession(t)
-		if got := awaitResult(t, h.askFor(t, "500us", "touch", "marker")); got != (result{code: protocol.ExitRejected, stderr: waitingNoRule + "hostrun: not approved: nobody answered on the host\n"}) {
+		if got := awaitResult(t, h.askFor(t, "500us", "touch", "marker")); got != (result{
+			code:   protocol.ExitRejected,
+			stderr: waitingNoRule + "hostrun: not approved: nobody answered on the host\n",
+		}) {
 			t.Fatalf("got %+v, want it expired", got)
 		}
 	})
@@ -1909,7 +2023,7 @@ func TestRunLeavesItsInputOnceItReturns(t *testing.T) {
 		s := &session{out: &lockedBuffer{}, ended: make(chan struct{})}
 		go func() {
 			defer close(s.ended)
-			s.err = approval.Run(ctx, approval.Config{Socket: h.approvalSocket, Hub: h.hub}, r, s.out)
+			s.err = approval.Run(ctx, approval.Config{Socket: h.approvalSocket, Hub: h.hub()}, r, s.out)
 		}()
 		s.waitFor(t, "waiting for requests")
 		s.waitFor(t, "> ")
@@ -1979,7 +2093,9 @@ rules:
 func TestAskRunsAnApprovedCommandInAnInheritedDirectory(t *testing.T) {
 	forEachMode(t, func(t *testing.T, m mode) {
 		dir := fixedDir(t)
-		h := m.startDaemon(t, policy(t, fmt.Sprintf("rules:\n  - command: sh\n    dir: %s\n    args: none\n  - command: sh -c\n    dir: inherit\n    positional:\n      allow: [\"true\"]\n", dir)))
+		rulesYAML := fmt.Sprintf("rules:\n  - command: sh\n    dir: %s\n    args: none\n"+
+			"  - command: sh -c\n    dir: inherit\n    positional:\n      allow: [\"true\"]\n", dir)
+		h := m.startDaemon(t, policy(t, rulesYAML))
 		s := h.startSession(t)
 		ch := make(chan result, 1)
 		go func() { ch <- h.run(t, containerRoot+"/sub", "", "--ask", "sh", "-c", "pwd -P") }()
@@ -2009,10 +2125,15 @@ func TestAnAnswerOfAnUnknownScopeIsRefused(t *testing.T) {
 		}
 		f, err = protocol.ReadFrame(conn)
 		var answered protocol.Answered
-		if err != nil || f.Type != protocol.FrameAnswered || protocol.DecodeJSON(f, &answered) != nil || answered.Error != `unknown scope "forever"` {
+		if err != nil || f.Type != protocol.FrameAnswered || protocol.DecodeJSON(f, &answered) != nil ||
+			answered.Error != `unknown scope "forever"` {
 			t.Fatalf("frame %v %+v, err %v; want the answer refused for its scope", f.Type, answered, err)
 		}
-		if err := protocol.WriteJSON(conn, protocol.FrameAnswer, protocol.Answer{ID: req.ID, Scope: protocol.ScopeOnce}); err != nil {
+		if err := protocol.WriteJSON(
+			conn,
+			protocol.FrameAnswer,
+			protocol.Answer{ID: req.ID, Scope: protocol.ScopeOnce},
+		); err != nil {
 			t.Fatal(err)
 		}
 		if got := awaitResult(t, ch); got.code != 0 {
@@ -2062,16 +2183,26 @@ func TestARevokedApprovalLetsNothingThroughARelayedRequest(t *testing.T) {
 				t.Fatal(err)
 			}
 			from := len(log.String())
+			hubLog := h.logs(&lockedBuffer{}) // the lines of the hub alone
+			fromHub := len(hubLog.String())
 			release := make(chan struct{})
 			releaseOnce := sync.OnceFunc(func() { close(release) })
 			t.Cleanup(releaseOnce)
 			ch := make(chan result, 1)
 			go func() {
 				var stdout, stderr strings.Builder
-				code := client.Run(context.Background(), heldDialer{h.transport, release}, []string{"touch", "marker"}, containerRoot, strings.NewReader(""), &stdout, &stderr)
+				code := client.Run(
+					context.Background(),
+					heldDialer{h.transport, release},
+					[]string{"touch", "marker"},
+					containerRoot,
+					strings.NewReader(""),
+					&stdout,
+					&stderr,
+				)
 				ch <- result{code: code, stdout: stdout.String(), stderr: stderr.String()}
 			}()
-			waitForLogFrom(t, &log, from, fmt.Sprintf(`msg="relay answered" pid=%d`, os.Getpid()))
+			waitForLogFrom(t, hubLog, fromHub, fmt.Sprintf(`msg="relay answered" pid=%d`, os.Getpid()))
 			s.answer(t, "revoke 1")
 			s.waitFor(t, "revoked 1\n")
 			waitForLogFrom(t, &log, from, fmt.Sprintf(`msg="%s approval revoked by the hub" approval=1`, tc.kind))
@@ -2086,9 +2217,10 @@ func TestARevokedApprovalLetsNothingThroughARelayedRequest(t *testing.T) {
 
 // waitForLogFrom waits until the daemon log holds text after its first
 // from bytes.
-func waitForLogFrom(t *testing.T, log *lockedBuffer, from int, text string) {
+func waitForLogFrom(t *testing.T, log logText, from int, text string) {
 	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(log.String()[from:], text); time.Sleep(5 * time.Millisecond) {
+	deadline := time.Now().Add(5 * time.Second)
+	for ; !strings.Contains(log.String()[from:], text); time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("the log lacks %q after its first %d bytes:\n%s", text, from, log.String())
 		}

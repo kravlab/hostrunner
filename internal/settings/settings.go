@@ -469,8 +469,9 @@ var keys = []key{
 	{
 		name: processKey, kind: kindChoice, scope: scopeDaemon, outsideAllow: true,
 		values: []string{string(ProcessOwn), string(ProcessShared), string(ProcessPerRequest)},
-		usage:  "whether the daemon runs in a process of its own or in the shared process of its build, or no daemon is kept and each request runs in a process of its own",
-		field:  func(s *Settings) any { return &s.Process },
+		usage: "whether the daemon runs in a process of its own or in the shared process of its build, " +
+			"or no daemon is kept and each request runs in a process of its own",
+		field: func(s *Settings) any { return &s.Process },
 	},
 	{
 		name: "runtime_root", kind: kindAbsPath, scope: scopeRuntimeRoot,

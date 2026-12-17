@@ -26,7 +26,12 @@ type StandingFiles struct {
 // same argv and directory, in the file or among the session approvals in
 // a.held, takes the new kind and terms and keeps its number. The caller
 // holds a.mu.
-func (a *approvals) grantInFile(req protocol.Request, guarded bool, passes pathPasses, by *sessionConn) (uint64, error) {
+func (a *approvals) grantInFile(
+	req protocol.Request,
+	guarded bool,
+	passes pathPasses,
+	by *sessionConn,
+) (uint64, error) {
 	j := slices.IndexFunc(a.held, func(ha heldApproval) bool {
 		return ha.Session && approves(ha.Standing, req)
 	})

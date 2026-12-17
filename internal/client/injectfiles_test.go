@@ -52,7 +52,8 @@ func TestRunHandsTheProgramAnInjectedFile(t *testing.T) {
 // environment too.
 func TestRunHandsAFileWithoutSecretsThroughTheEnvironment(t *testing.T) {
 	forEachMode(t, func(t *testing.T, m mode) {
-		config := "rules:\n  - command: sh\n    inject:\n      command_args: [-c, 'cat \"$$CFG\"']\n      env: {CFG: \"${file.cfg}\"}\n      files: {cfg: \"fixed content\\n\"}\n    args: none\n"
+		config := "rules:\n  - command: sh\n    inject:\n      command_args: [-c, 'cat \"$$CFG\"']\n" +
+			"      env: {CFG: \"${file.cfg}\"}\n      files: {cfg: \"fixed content\\n\"}\n    args: none\n"
 		h := m.startDaemon(t, policy(t, config))
 		if got := h.run(t, containerRoot, "", "sh"); got != (result{stdout: "fixed content\n"}) {
 			t.Fatalf("got %+v, want the file's content", got)
@@ -64,7 +65,9 @@ func TestRunHandsAFileWithoutSecretsThroughTheEnvironment(t *testing.T) {
 // seek in it rather than read it from the start.
 func TestRunHandsAnInjectedFileThatHasASizeAndSeeks(t *testing.T) {
 	forEachMode(t, func(t *testing.T, m mode) {
-		config := "rules:\n  - command: sh\n    inject:\n      command_args: [-c, 'stat -L -c %s \"$$0\"; dd if=\"$$0\" bs=1 skip=6 2>/dev/null', \"${file.cfg}\"]\n      files: {cfg: \"fixed content\\n\"}\n    args: none\n"
+		config := "rules:\n  - command: sh\n    inject:\n" +
+			"      command_args: [-c, 'stat -L -c %s \"$$0\"; dd if=\"$$0\" bs=1 skip=6 2>/dev/null', \"${file.cfg}\"]\n" +
+			"      files: {cfg: \"fixed content\\n\"}\n    args: none\n"
 		h := m.startDaemon(t, policy(t, config))
 		if got := h.run(t, containerRoot, "", "sh"); got != (result{stdout: "14\ncontent\n"}) {
 			t.Fatalf("got %+v, want the size and the content after the first 6 bytes", got)

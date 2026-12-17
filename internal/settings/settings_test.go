@@ -424,7 +424,12 @@ func TestResolveRefusesATildeWithoutHome(t *testing.T) {
 }
 
 func TestUsageNamesEveryFlagServeTakes(t *testing.T) {
-	want := "[--settings <path>] [--workspace-settings <path>] [--rules-file <path>] [--startup-timeout <duration>] [--grace <duration>] [--reread | --no-reread] [--poll-interval <duration>] [--stopped-inspection-max-age <duration>] [--ask-timeout <duration>] [--request-timeout <duration>] [--mount-check | --no-mount-check] [--id-label <name=value>]... [--config-file <path>] [--devcontainer-id <id>] [--process <own|shared|per-request>]"
+	want := "[--settings <path>] [--workspace-settings <path>] [--rules-file <path>] " +
+		"[--startup-timeout <duration>] [--grace <duration>] [--reread | --no-reread] " +
+		"[--poll-interval <duration>] [--stopped-inspection-max-age <duration>] " +
+		"[--ask-timeout <duration>] [--request-timeout <duration>] " +
+		"[--mount-check | --no-mount-check] [--id-label <name=value>]... [--config-file <path>] " +
+		"[--devcontainer-id <id>] [--process <own|shared|per-request>]"
 	if got := settings.Usage(); got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
@@ -440,7 +445,8 @@ func TestMountCheckOffHint(t *testing.T) {
 }
 
 func TestUpUsageAlsoNamesTheReadyTimeout(t *testing.T) {
-	want := strings.TrimSuffix(settings.Usage(), " [--process <own|shared|per-request>]") + " [--ready-timeout <duration>] [--process <own|shared|per-request>] [--stop-timeout <duration>]"
+	want := strings.TrimSuffix(settings.Usage(), " [--process <own|shared|per-request>]") +
+		" [--ready-timeout <duration>] [--process <own|shared|per-request>] [--stop-timeout <duration>]"
 	if got := settings.UpUsage(); got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}

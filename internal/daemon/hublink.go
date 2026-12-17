@@ -25,9 +25,13 @@ import (
 // hub went while the approved command was checked) it writes there.
 func WithSessionSocket(socket string, standing StandingFiles) Option {
 	return func(s *Server) {
-		s.sessionSocket = socket
+		s.role = requestProcessRole{daemonRole: daemonRole{s}, socket: socket}
 		s.standingFiles = &standing
-		s.approvals = &approvals{waiting: map[uint64]*approvalRequest{}, telling: map[uint64]protocol.EndReason{}, going: map[uint64]*approvedRun{}}
+		s.approvals = &approvals{
+			waiting: map[uint64]*approvalRequest{},
+			telling: map[uint64]protocol.EndReason{},
+			going:   map[uint64]*approvedRun{},
+		}
 	}
 }
 
@@ -171,9 +175,11 @@ const rejoinInterval = 20 * time.Millisecond
 // no connection replaces them. mu guards c, feed and left, and is held
 // alone. ctx is the daemon's context; redial ends with it or once the
 // request is done, and with it the dialling of the next hub. goroutines
-// are the ones reading the hubs (see read) and pumping the feeds.
+// are the ones reading the hubs (see read) and pumping the feeds. socket
+// is the session socket the hubs listen on.
 type hubLink struct {
 	s          *Server
+	socket     string
 	ctx        context.Context
 	redial     context.Context
 	mu         sync.Mutex
@@ -183,8 +189,8 @@ type hubLink struct {
 	goroutines sync.WaitGroup
 }
 
-// joinSession dials the hub on the Server's session socket (see
-// WithSessionSocket) under ctx, the daemon's context, and relays the
+// joinSession dials the hub on socket, the Server's session socket (see
+// WithSessionSocket), under ctx, the daemon's context, and relays the
 // Server's approvals through it: the hub's connection becomes the session
 // that serves the Server, which asked for runs, and goroutines read the
 // hub's answers (see readHub) and write the frames of the request's
@@ -202,17 +208,17 @@ type hubLink struct {
 // With nothing listening on the socket, or a hub that does not take the
 // relay, which is logged, the Server carries on with no session, holding
 // the standing approvals of its standing file (see holdStanding).
-func (s *Server) joinSession(ctx context.Context) (leave func()) {
-	conn, held, err := s.dialHub(ctx)
+func (s *Server) joinSession(ctx context.Context, socket string) (leave func()) {
+	conn, held, err := s.dialHub(ctx, socket)
 	if err != nil {
 		if !transport.NothingListens(err) {
-			s.log.Warn("approval session not reached", "socket", s.sessionSocket, "error", err)
+			s.log.Warn("approval session not reached", "socket", socket, "error", err)
 		}
 		s.holdStanding()
 		return func() {}
 	}
 	redial, endRedial := context.WithCancel(ctx)
-	l := &hubLink{s: s, ctx: ctx, redial: redial}
+	l := &hubLink{s: s, socket: socket, ctx: ctx, redial: redial}
 	c := l.attach(conn, held)
 	s.approvals.relayed(c, held.Approvals)
 	s.mount.relayAttach()
@@ -234,11 +240,11 @@ func (s *Server) joinSession(ctx context.Context) (leave func()) {
 	}
 }
 
-// dialHub dials the hub on the Server's session socket and opens a relay
-// on the connection (see openRelay), both under ctx, so that either ends
-// as ctx does; on an error it has closed the connection.
-func (s *Server) dialHub(ctx context.Context) (net.Conn, protocol.Held, error) {
-	conn, err := transport.Unix{Path: s.sessionSocket}.Dial(ctx)
+// dialHub dials the hub on socket, the Server's session socket, and opens
+// a relay on the connection (see openRelay), both under ctx, so that
+// either ends as ctx does; on an error it has closed the connection.
+func (s *Server) dialHub(ctx context.Context, socket string) (net.Conn, protocol.Held, error) {
+	conn, err := transport.Unix{Path: socket}.Dial(ctx)
 	if err != nil {
 		return nil, protocol.Held{}, err
 	}
@@ -257,7 +263,14 @@ func (s *Server) dialHub(ctx context.Context) (net.Conn, protocol.Held, error) {
 // conn closed, once the request is done.
 func (l *hubLink) attach(conn net.Conn, held protocol.Held) *sessionConn {
 	_, pid, _ := transport.PeerCred(conn) // the pid names the hub in the log only
-	c := &sessionConn{conn: conn, out: &frameWriter{conn: conn, timeout: sessionWriteTimeout}, pid: pid, relay: true, hubServed: held.Served, hubMountChecks: held.MountChecks}
+	c := &sessionConn{
+		conn:           conn,
+		out:            &frameWriter{conn: conn, timeout: sessionWriteTimeout},
+		pid:            pid,
+		relay:          true,
+		hubServed:      held.Served,
+		hubMountChecks: held.MountChecks,
+	}
 	feed := newRunFeed(c.out)
 	c.runs.Store(feed)
 	l.mu.Lock()
@@ -303,7 +316,7 @@ func (l *hubLink) rejoin(old *sessionConn) *sessionConn {
 	tick := time.NewTicker(rejoinInterval)
 	defer tick.Stop()
 	for {
-		conn, held, err := l.s.dialHub(l.redial)
+		conn, held, err := l.s.dialHub(l.redial, l.socket)
 		if err == nil {
 			if held.Served {
 				c := l.attach(conn, held)
@@ -349,7 +362,8 @@ func openRelay(ctx context.Context, conn net.Conn, timeout time.Duration) (proto
 		}
 		_ = conn.SetDeadline(time.Time{})
 	}()
-	if err := protocol.WriteJSON(conn, protocol.FrameRelay, protocol.Relay{Version: protocol.ApprovalVersion, Deadline: deadline}); err != nil {
+	relay := protocol.Relay{Version: protocol.ApprovalVersion, Deadline: deadline}
+	if err := protocol.WriteJSON(conn, protocol.FrameRelay, relay); err != nil {
 		return protocol.Held{}, relayEnded(ctx, err)
 	}
 	f, err := protocol.ReadFrame(conn)

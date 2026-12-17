@@ -22,19 +22,22 @@ import (
 	"github.com/kravlab/hostrunner/internal/workspace"
 )
 
-// A Server that is no hub keeps no record of relays (nil hubMoves): it
-// records a relay that starts, never moving, and forgets one that ends.
-func TestHubMovesOfNoHubRecordEveryRelay(t *testing.T) {
-	var m *hubMoves
-	r := &relay{}
-	if !m.add(r) {
-		t.Fatal("add reported the relay not recorded, want it recorded")
+// A Server that is no hub keeps no record of relays (daemonRole): it takes
+// no relay, never moves, so awaits no move, and tells no relay of a revoke.
+func TestADaemonTakesNoRelayAndNeverMoves(t *testing.T) {
+	s := newApprovalsServer(t)
+	if s.role.takeRelay(context.Background(), nil, protocol.Frame{Type: protocol.FrameRelay}) {
+		t.Fatal("a Server that is no hub took a relay")
 	}
-	m.remove(r)
-	if m.moved() {
+	s.role.tellRevoked(1)
+	s.role.awaitMoved()
+	if s.role.moved() {
 		t.Fatal("a Server that is no hub moved")
 	}
 }
+
+// hubOf returns the role of s, a hub (WithHub).
+func hubOf(s *Server) *hub { return s.role.(*hub) }
 
 // unclosedListener is the approval socket of a hub that a test serves
 // without accepting: Close, which a move calls, does nothing.
@@ -64,7 +67,13 @@ func hubServerLogging(t *testing.T, after uint64, log io.Writer) *Server {
 	}
 	dir := t.TempDir()
 	standing := StandingFiles{Path: filepath.Join(dir, "standing"), Lock: filepath.Join(dir, "standing.lock")}
-	return New(mapper, p, slog.New(slog.NewTextHandler(log, nil)), WithApprovals(unclosedListener{}, ""), WithHub(standing, after))
+	return New(
+		mapper,
+		p,
+		slog.New(slog.NewTextHandler(log, nil)),
+		WithApprovals(unclosedListener{}, ""),
+		WithHub(standing, after),
+	)
 }
 
 // A Serve that reaches a hub once its session was taken over, the hub
@@ -129,10 +138,11 @@ func TestATakeOverReachingAStoppingHubDoesNotMoveIt(t *testing.T) {
 	taking.conn.Close()
 	old.conn.Close()
 
-	if got := frameTypes(<-frames); len(got) == 0 || got[0] != protocol.FrameServing || slices.Contains(got, protocol.FrameMoved) {
+	if got := frameTypes(<-frames); len(got) == 0 || got[0] != protocol.FrameServing ||
+		slices.Contains(got, protocol.FrameMoved) {
 		t.Fatalf("the session taking over got frames %v, want FrameServing first and no FrameMoved", got)
 	}
-	if s.moves.moved() {
+	if s.role.moved() {
 		t.Fatal("the stopping hub moved")
 	}
 	if got := frameTypes(<-oldFrames); !slices.Contains(got, protocol.FrameTakenOver) {
@@ -143,7 +153,7 @@ func TestATakeOverReachingAStoppingHubDoesNotMoveIt(t *testing.T) {
 // A stop reaching a hub while a take over is in progress, which holds
 // approvals.takeovers, waits for it: the hub is not stopping and nothing
 // is confirmed until the take over is over, so that the hub never moves
-// after the stop is confirmed (see takeOverHub).
+// after the stop is confirmed (see hub.takeOver).
 func TestAStopReachingAHubWaitsForATakeOverInProgress(t *testing.T) {
 	s := hubServer(t, 4)
 	stopper, stopperPeer := newSession(t, false)
@@ -301,9 +311,9 @@ func TestAHubThatCannotHandItsApprovalSocketOverRemovesIt(t *testing.T) {
 	}
 }
 
-// startRelay has a new Server with approvals serve a relay from a request
-// process, as a hub serves a connection that opened with FrameRelay (see
-// handleRelay), and returns the request process's end of the connection,
+// startRelay has a hub role over a new Server with approvals serve a relay
+// from a request process, as a hub serves a connection that opened with
+// FrameRelay (see handleRelay), and returns the request process's end of the connection,
 // past the FrameHeld that answers it, and a channel closed once the
 // relay ends.
 func startRelay(t *testing.T) (net.Conn, <-chan struct{}) {
@@ -314,7 +324,9 @@ func startRelay(t *testing.T) (net.Conn, <-chan struct{}) {
 		hubEnd.Close()
 		peer.Close()
 	})
-	opening, err := protocol.ReadFrame(bytes.NewReader(encoded(t, protocol.FrameRelay, protocol.Relay{Version: protocol.ApprovalVersion})))
+	opening, err := protocol.ReadFrame(bytes.NewReader(
+		encoded(t, protocol.FrameRelay, protocol.Relay{Version: protocol.ApprovalVersion}),
+	))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,7 +334,7 @@ func startRelay(t *testing.T) (net.Conn, <-chan struct{}) {
 	ended := make(chan struct{})
 	go func() {
 		defer close(ended)
-		s.handleRelay(context.Background(), c, opening)
+		newHub(s, 0).handleRelay(context.Background(), c, opening)
 	}()
 	_ = peer.SetDeadline(time.Now().Add(5 * time.Second))
 	if f, err := protocol.ReadFrame(peer); err != nil || f.Type != protocol.FrameHeld {
@@ -412,7 +424,11 @@ func mountCheckingSession(t *testing.T, socket string) net.Conn {
 	}
 	t.Cleanup(func() { conn.Close() })
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	if err := protocol.WriteJSON(conn, protocol.FrameHello, protocol.Hello{Version: protocol.ApprovalVersion}); err != nil {
+	if err := protocol.WriteJSON(
+		conn,
+		protocol.FrameHello,
+		protocol.Hello{Version: protocol.ApprovalVersion},
+	); err != nil {
 		t.Fatal(err)
 	}
 	readFrom[protocol.DaemonInfo](t, conn, protocol.FrameDaemonInfo)
@@ -443,7 +459,7 @@ func relayCheckedRequest(t *testing.T, hub *Server, socket string, protected, re
 	}
 	srv := requestProcess(t, socket, WithMountCheck("off", check))
 	srv.MountChecked(time.Time{}, nil)
-	before := hub.hubMount.requestsStarted.Load()
+	before := hubOf(hub).mount.requestsStarted.Load()
 	client, server := net.Pipe()
 	defer client.Close()
 	served := make(chan struct{})
@@ -452,7 +468,11 @@ func relayCheckedRequest(t *testing.T, hub *Server, socket string, protected, re
 		srv.ServeConn(context.Background(), server)
 	}()
 	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
-	if err := protocol.WriteJSON(client, protocol.FrameRequest, protocol.Request{Version: protocol.Version, Argv: []string{"echo"}, Cwd: "/workspaces/app"}); err != nil {
+	if err := protocol.WriteJSON(
+		client,
+		protocol.FrameRequest,
+		protocol.Request{Version: protocol.Version, Argv: []string{"echo"}, Cwd: "/workspaces/app"},
+	); err != nil {
 		t.Fatal(err)
 	}
 	for {
@@ -467,11 +487,12 @@ func relayCheckedRequest(t *testing.T, hub *Server, socket string, protected, re
 	<-served
 	deadline := time.Now().Add(5 * time.Second)
 	relaysOpen := func() int {
-		hub.moves.mu.Lock()
-		defer hub.moves.mu.Unlock()
-		return len(hub.moves.relays)
+		moves := hubOf(hub).moves
+		moves.mu.Lock()
+		defer moves.mu.Unlock()
+		return len(moves.relays)
 	}
-	for hub.hubMount.requestsStarted.Load() == before || relaysOpen() > 0 {
+	for hubOf(hub).mount.requestsStarted.Load() == before || relaysOpen() > 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("the hub did not take the request process's results")
 		}
@@ -560,17 +581,21 @@ func (l *logSignal) Write(p []byte) (int, error) {
 // stream sockets, and returns the request process's end, a channel that
 // takes the first frame read on it, or nil once reading fails, and one
 // closed once the relay ends.
-func waitingRelay(t *testing.T, hub *Server, deadline time.Time) (*net.UnixConn, <-chan *protocol.Frame, <-chan struct{}) {
+func waitingRelay(
+	t *testing.T, hub *Server, deadline time.Time,
+) (*net.UnixConn, <-chan *protocol.Frame, <-chan struct{}) {
 	t.Helper()
 	c, peer := unixSession(t)
-	opening, err := protocol.ReadFrame(bytes.NewReader(encoded(t, protocol.FrameRelay, protocol.Relay{Version: protocol.ApprovalVersion, Deadline: deadline})))
+	opening, err := protocol.ReadFrame(bytes.NewReader(
+		encoded(t, protocol.FrameRelay, protocol.Relay{Version: protocol.ApprovalVersion, Deadline: deadline}),
+	))
 	if err != nil {
 		t.Fatal(err)
 	}
 	ended := make(chan struct{})
 	go func() {
 		defer close(ended)
-		hub.handleRelay(context.Background(), c, opening)
+		hubOf(hub).handleRelay(context.Background(), c, opening)
 	}()
 	first := make(chan *protocol.Frame, 1)
 	go func() {
@@ -685,7 +710,12 @@ func TestARelayTellsTheHubWhenItsRequestProcessStopsWaiting(t *testing.T) {
 	rl := readFrom[protocol.Relay](t, hubEnd, protocol.FrameRelay)
 	after := time.Now()
 	if rl.Deadline.Before(before.Add(timeout)) || rl.Deadline.After(after.Add(timeout)) {
-		t.Fatalf("Relay.Deadline %v, want the timeout from the relay's opening, between %v and %v", rl.Deadline, before.Add(timeout), after.Add(timeout))
+		t.Fatalf(
+			"Relay.Deadline %v, want the timeout from the relay's opening, between %v and %v",
+			rl.Deadline,
+			before.Add(timeout),
+			after.Add(timeout),
+		)
 	}
 	if err := protocol.WriteJSON(hubEnd, protocol.FrameHeld, protocol.Held{}); err != nil {
 		t.Fatal(err)
@@ -810,7 +840,11 @@ func takeOverHub(t *testing.T, socket string) net.Listener {
 	}
 	t.Cleanup(func() { conn.Close() })
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	if err := protocol.WriteJSON(conn, protocol.FrameHello, protocol.Hello{Version: protocol.ApprovalVersion}); err != nil {
+	if err := protocol.WriteJSON(
+		conn,
+		protocol.FrameHello,
+		protocol.Hello{Version: protocol.ApprovalVersion},
+	); err != nil {
 		t.Fatal(err)
 	}
 	readFrom[protocol.DaemonInfo](t, conn, protocol.FrameDaemonInfo)
@@ -836,7 +870,12 @@ func takeOverHub(t *testing.T, socket string) net.Listener {
 func TestASessionApprovalOfASessionTakenOverLetsNothingThroughInARelayedRequestProcess(t *testing.T) {
 	hub, socket := servedHub(t)
 	mountCheckingSession(t, socket)
-	if _, ok, err := hub.approvals.grant(echoRequest("echo", "hi"), false, pathPasses{}, hub.approvals.servingConn()); err != nil || !ok {
+	if _, ok, err := hub.approvals.grant(
+		echoRequest("echo", "hi"),
+		false,
+		pathPasses{},
+		hub.approvals.servingConn(),
+	); err != nil || !ok {
 		t.Fatalf("the session approval was not granted: %v", err)
 	}
 	srv := requestProcess(t, socket)
@@ -902,7 +941,7 @@ func TestARequestProcessRejoiningAHubThatDoesNotAnswerLeavesPromptly(t *testing.
 	_, socket := servedHub(t)
 	mountCheckingSession(t, socket)
 	srv := requestProcess(t, socket, WithRequestTimeout(time.Hour))
-	leave := srv.joinSession(context.Background())
+	leave := srv.joinSession(context.Background(), socket)
 
 	next := takeOverHub(t, socket)
 	rejoining, err := next.Accept()
@@ -967,7 +1006,9 @@ func TestARevokeLandingAsARelayOpensReachesTheRequestProcess(t *testing.T) {
 		t.Fatalf("the session approval was not granted: %v", err)
 	}
 	hubEnd, peer := net.Pipe()
-	opening, err := protocol.ReadFrame(bytes.NewReader(encoded(t, protocol.FrameRelay, protocol.Relay{Version: protocol.ApprovalVersion})))
+	opening, err := protocol.ReadFrame(bytes.NewReader(
+		encoded(t, protocol.FrameRelay, protocol.Relay{Version: protocol.ApprovalVersion}),
+	))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -975,7 +1016,7 @@ func TestARevokeLandingAsARelayOpensReachesTheRequestProcess(t *testing.T) {
 	ended := make(chan struct{})
 	go func() {
 		defer close(ended)
-		hub.handleRelay(context.Background(), c, opening)
+		hubOf(hub).handleRelay(context.Background(), c, opening)
 	}()
 	t.Cleanup(func() {
 		peer.Close()

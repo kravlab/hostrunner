@@ -22,7 +22,12 @@ func armed(t *testing.T, unitDir, dir string, r activation.Record, withRecord, w
 		}
 	}
 	if withUnits {
-		if err := activation.InstallUnits(unitDir, dir, filepath.Join(dir, "hostrunner.sock"), "/opt/hostrunner"); err != nil {
+		if err := activation.InstallUnits(
+			unitDir,
+			dir,
+			filepath.Join(dir, "hostrunner.sock"),
+			"/opt/hostrunner",
+		); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -31,7 +36,11 @@ func armed(t *testing.T, unitDir, dir string, r activation.Record, withRecord, w
 func TestLookupReturnsTheArmRecordOfAnArmedRuntimeDir(t *testing.T) {
 	root, unitDir := t.TempDir(), t.TempDir()
 	dir := filepath.Join(root, "a")
-	want := activation.Record{ArmedAt: time.Date(2026, 12, 12, 10, 11, 12, 0, time.UTC), RulesDigest: "abc", Workspace: "/home/u/app"}
+	want := activation.Record{
+		ArmedAt:     time.Date(2026, 12, 12, 10, 11, 12, 0, time.UTC),
+		RulesDigest: "abc",
+		Workspace:   "/home/u/app",
+	}
 	armed(t, unitDir, dir, want, true, true)
 
 	got, ok, err := activation.Lookup(dir, unitDir)
@@ -146,7 +155,8 @@ func TestFindReturnsTheArmedRuntimeDirsUnderTheRootSortedByDirectory(t *testing.
 	armed(t, unitDir, filepath.Join(root, "no-unit"), activation.Record{}, true, false)
 	armed(t, unitDir, filepath.Join(root, "no-record"), activation.Record{}, false, true)
 	armed(t, unitDir, filepath.Join(root, "unreadable"), activation.Record{}, false, true)
-	if err := os.WriteFile(activation.RecordFile(filepath.Join(root, "unreadable")), []byte("not json\n"), 0o600); err != nil {
+	unreadableRecord := activation.RecordFile(filepath.Join(root, "unreadable"))
+	if err := os.WriteFile(unreadableRecord, []byte("not json\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	armed(t, unitDir, filepath.Join(t.TempDir(), "elsewhere"), activation.Record{}, true, true)
@@ -177,7 +187,8 @@ func TestFindFindsTheRuntimeDirsUnderARootNamedThroughASymbolicLink(t *testing.T
 	armed(t, unitDir, filepath.Join(real, "a"), activation.Record{RulesDigest: "a"}, true, true)
 
 	found, errs := activation.Find(link, unitDir)
-	if len(found) != 1 || found[0].Dir != filepath.Join(link, "a") || found[0].Record.RulesDigest != "a" || len(errs) != 0 {
+	if len(found) != 1 || found[0].Dir != filepath.Join(link, "a") || found[0].Record.RulesDigest != "a" ||
+		len(errs) != 0 {
 		t.Errorf("Find = %+v, %v; want %s alone", found, errs, filepath.Join(link, "a"))
 	}
 }
@@ -204,7 +215,8 @@ func TestFindReturnsTheReadableRuntimeDirsAndAnErrorNamingTheUnreadableOne(t *te
 }
 
 func TestFindFindsNothingUnderARootThatCannotBeRead(t *testing.T) {
-	if found, errs := activation.Find(filepath.Join(t.TempDir(), "missing"), t.TempDir()); len(found) != 0 || len(errs) != 0 {
+	if found, errs := activation.Find(filepath.Join(t.TempDir(), "missing"), t.TempDir()); len(found) != 0 ||
+		len(errs) != 0 {
 		t.Errorf("Find under a missing root = %+v, %v, want none and no errors", found, errs)
 	}
 }

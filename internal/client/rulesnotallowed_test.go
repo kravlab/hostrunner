@@ -15,7 +15,10 @@ import (
 // warns hostrun of the content not allowed in every exchange, as a daemon
 // whose watcher refused that content does; it logs nothing of it and
 // records no allow request, which the request process that found the
-// content not allowed does once.
+// content not allowed does once. It tests the Server option alone, so in
+// perRequestMode each connection goes to a Server of these options in
+// place of a request process (see mode.startDaemonInjected), which would
+// record and log the content it finds not allowed.
 func TestWithRulesNotAllowedKeepsTheRulesServedAndWarns(t *testing.T) {
 	forEachMode(t, func(t *testing.T, m mode) {
 		var (
@@ -24,8 +27,8 @@ func TestWithRulesNotAllowedKeepsTheRulesServedAndWarns(t *testing.T) {
 		)
 		a := newAllowStore(t)
 		digest := rules.ContentDigest([]byte(touchRules))
-		h := m.startRulesDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), echoRules, false,
-			daemon.WithSettings(allowSettings),
+		h := m.startDaemonInjected(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoRules),
+			daemon.WithSettings(a.settings),
 			daemon.WithAllowed(a.check),
 			daemon.WithAllowRequest(func(string) error {
 				requests.Add(1)
@@ -34,7 +37,8 @@ func TestWithRulesNotAllowedKeepsTheRulesServedAndWarns(t *testing.T) {
 			daemon.WithRulesNotAllowed(digest))
 
 		for range 2 {
-			if got := h.run(t, containerRoot, "", "echo", "old"); got != (result{stdout: "old\n", stderr: notAllowedWarningLine(digest)}) {
+			wantOld := result{stdout: "old\n", stderr: notAllowedWarningLine(digest)}
+			if got := h.run(t, containerRoot, "", "echo", "old"); got != wantOld {
 				t.Fatalf("a command of the rules served: got %+v, want it to run, with the warning", got)
 			}
 		}

@@ -22,6 +22,8 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/kravlab/hostrunner/internal/activation"
 )
 
 // release is what the fake GitHub serves: the latest tag and the assets
@@ -362,6 +364,99 @@ func TestRunSwitchesToANewerRelease(t *testing.T) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 	assertSwitched(t, cfg, "v0.5.0")
+}
+
+// installUnit installs the units of one runtime directory in unitDir, whose
+// template service runs the hostrunner of the version directory of cfg
+// named version, as `up` leaves them.
+func installUnit(t *testing.T, cfg Config, unitDir, version string) {
+	t.Helper()
+	exe := filepath.Join(filepath.Dir(cfg.Dir), version, "hostrunner")
+	if err := activation.InstallUnits(unitDir, "/run/d/a", "/run/d/a/hostrunner.sock", exe); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRunKeepsTheVersionDirectoriesInstalledUnitsName checks that a version
+// directory that the template service of an installed activation socket
+// runs survives the update, with the new version installed and the current
+// link switched, while the other old version directories are removed: the
+// units keep running the version of the `up` that installed them.
+func TestRunKeepsTheVersionDirectoriesInstalledUnitsName(t *testing.T) {
+	cfg, _ := serve(t, newRelease(t, "v0.5.0", fullArchive(t, "v0.5.0"), ""), "v0.4.0")
+	if err := os.Mkdir(filepath.Join(filepath.Dir(cfg.Dir), "v0.3.0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.UnitDir = t.TempDir()
+	installUnit(t, cfg, cfg.UnitDir, "v0.4.0")
+	got, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (Result{Current: "v0.4.0", Latest: "v0.5.0", Outcome: Updated}); got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	assertSwitched(t, cfg, "v0.5.0", "v0.4.0")
+	assertFile(t, cfg.Dir, "hostrunner", "old hostrunner")
+}
+
+// TestRunRemovesTheOldVersionDirectoryWhenNoUnitRunsIt checks that a unit
+// directory with no unit of the layout's versions, empty, missing or with a
+// unit that runs a hostrunner outside the layout (which names a directory
+// of the same name), keeps nothing.
+func TestRunRemovesTheOldVersionDirectoryWhenNoUnitRunsIt(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(t *testing.T, cfg Config) (unitDir string)
+	}{
+		{"empty unit directory", func(t *testing.T, cfg Config) string { return t.TempDir() }},
+		{"missing unit directory", func(t *testing.T, cfg Config) string { return filepath.Join(t.TempDir(), "missing") }},
+		{"unit outside the layout", func(t *testing.T, cfg Config) string {
+			unitDir := t.TempDir()
+			exe := filepath.Join(t.TempDir(), "v0.4.0", "hostrunner")
+			if err := activation.InstallUnits(unitDir, "/run/d/a", "/run/d/a/hostrunner.sock", exe); err != nil {
+				t.Fatal(err)
+			}
+			return unitDir
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, _ := serve(t, newRelease(t, "v0.5.0", fullArchive(t, "v0.5.0"), ""), "v0.4.0")
+			cfg.UnitDir = tt.setup(t, cfg)
+			if _, err := Run(context.Background(), cfg); err != nil {
+				t.Fatal(err)
+			}
+			assertSwitched(t, cfg, "v0.5.0")
+		})
+	}
+}
+
+// TestRunRemovesNoVersionDirectoryWhenAUnitCannotBeRead checks that an
+// installed unit whose program cannot be read back leaves every old version
+// directory in place, and that the failure is reported with the update done:
+// which versions the units run is not known.
+func TestRunRemovesNoVersionDirectoryWhenAUnitCannotBeRead(t *testing.T) {
+	cfg, _ := serve(t, newRelease(t, "v0.5.0", fullArchive(t, "v0.5.0"), ""), "v0.4.0")
+	root := filepath.Dir(cfg.Dir)
+	if err := os.Mkdir(filepath.Join(root, "v0.3.0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.UnitDir = t.TempDir()
+	unit := filepath.Join(cfg.UnitDir, activation.ServiceUnit("/run/d/a"))
+	if err := os.WriteFile(unit, []byte("[Service]\nExecStart=garbled\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Run(context.Background(), cfg)
+	prefix := "updated to v0.5.0, but could not tell which version directories installed units run, so none is removed: "
+	if err == nil || !strings.HasPrefix(err.Error(), prefix) || !strings.Contains(err.Error(), unit) {
+		t.Fatalf("got %v, want %q and the unit %s", err, prefix+"…", unit)
+	}
+	if want := (Result{Current: "v0.4.0", Latest: "v0.5.0", Outcome: Updated}); got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	assertEntries(t, root, currentLink, "v0.3.0", "v0.4.0", "v0.5.0")
+	assertCurrentLink(t, root, "v0.5.0")
 }
 
 // TestRunKeepsEntriesThatAreNotVersionDirectories checks that the

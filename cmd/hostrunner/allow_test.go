@@ -132,21 +132,6 @@ func storeAllows(t *testing.T, ws, digest string, settings map[string]string) bo
 	return ok
 }
 
-// pendingOf returns the pending request of the runtime directory rd of
-// ws in store, as PendingAll returns it; ok is false when there is none.
-func pendingOf(store allow.Store, ws, rd string) (e allow.Entry, ok bool, err error) {
-	requests, err := store.PendingAll(ws)
-	if err != nil {
-		return allow.Entry{}, false, err
-	}
-	for _, e := range requests {
-		if same, err := allow.SameWorkspace(e.RuntimeDir, rd); err != nil || same {
-			return e, err == nil, err
-		}
-	}
-	return allow.Entry{}, false, nil
-}
-
 // allow in the current directory, after a refused up, records the digest
 // of its rules file with the settings up resolves, and prints what it
 // allowed.

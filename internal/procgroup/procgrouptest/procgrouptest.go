@@ -70,7 +70,8 @@ func Gone(pid int) bool {
 	defer unix.Close(fd)
 	deadline := time.Now().Add(wait)
 	for {
-		n, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, int(max(time.Until(deadline), 0).Milliseconds()))
+		timeoutMs := int(max(time.Until(deadline), 0).Milliseconds())
+		n, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, timeoutMs)
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}

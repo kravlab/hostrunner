@@ -56,7 +56,12 @@ func ReadStanding(path string) (Standing, error) {
 		return Standing{}, fmt.Errorf("the standing approvals %s: %w", hostterm.Display(path), err)
 	}
 	if s.Version != StandingVersion {
-		return Standing{}, fmt.Errorf("the standing approvals %s: version %d, want %d", hostterm.Display(path), s.Version, StandingVersion)
+		return Standing{}, fmt.Errorf(
+			"the standing approvals %s: version %d, want %d",
+			hostterm.Display(path),
+			s.Version,
+			StandingVersion,
+		)
 	}
 	return s, nil
 }

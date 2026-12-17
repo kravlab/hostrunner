@@ -145,6 +145,14 @@ still took arms on the container's socket refuses the arm `up` now sends
 on its approval socket, and `up` fails with `stop the process serving
 <socket> and retry`: run `hostrunner restart` or `hostrunner stop` once.
 
+With `process: per-request`, `update` keeps a version directory while a
+unit installed in `$XDG_RUNTIME_DIR/systemd/user` still runs it: the
+units keep running the version of the `up` that installed them until the
+next `up` or `restart` (see [Process per
+request](#process-per-request)), and a later `update` removes the
+directory once no unit names it. When it cannot read those units, it
+still switches, removes no old version directory and reports the error.
+
 ## Use in a devcontainer
 
 Add to `.devcontainer/devcontainer.json`
@@ -1204,6 +1212,11 @@ SHA-256 of the runtime directory's path:
   (`hostrunner request --runtime-dir <dir>`), one instance per
   connection.
 
+The template runs the executable of the `up` that installed it, so
+`hostrunner update` takes effect at the next `up` or `restart`, as with a
+daemon: `update` keeps the version directory of that executable while a
+unit names it and removes it in a later `update` once no unit does.
+
 Then it reloads the user service manager and starts the socket, all
 within `ready_timeout`. The units end with the login session. Beside the
 runtime directory, out of the container's reach, `up` keeps the
@@ -1219,8 +1232,13 @@ copy of the last allowed rules, with the warning a daemon gives, and
 records the request for `hostrunner allow`; without an allowed copy it
 refuses with 126. It runs the [mount check](#mount-check) itself, looking
 for the armed container at each request; with none running, the request
-is refused as before a daemon attaches. It appends to `daemon.log` in the
-runtime directory, each line with its `request_pid`.
+is refused as before a daemon attaches. It words the refusals of a failed
+check as a daemon does: it identifies the container the client runs in
+among the armed ones it found, for `another container ("<name>")`, and a
+refusal says so while the armed containers belong to more than one
+devcontainer config (see [Diagnostics](#diagnostics)); it raises no other
+warning, and logs none. It appends to `daemon.log` in the runtime
+directory, each line with its `request_pid`.
 
 `--ask` needs an approval session (see [Approvals on the
 host](#approvals-on-the-host)): `hostrunner approve` serves an activation

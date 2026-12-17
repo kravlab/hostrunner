@@ -5,17 +5,16 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
-	"github.com/kravlab/hostrunner/internal/activation"
 	"github.com/kravlab/hostrunner/internal/allow"
 	"github.com/kravlab/hostrunner/internal/hostterm"
 	"github.com/kravlab/hostrunner/internal/rules"
+	"github.com/kravlab/hostrunner/internal/serving"
 	"github.com/kravlab/hostrunner/internal/settings"
 )
 
@@ -94,8 +93,8 @@ func parseWorkspaceArg(fs *flag.FlagSet, args []string, usage string) (string, e
 // it prints what it allowed and then returns the error. Beside each
 // runtime directory it allowed whose activation socket up armed it keeps
 // the content it allowed as the copy of the last allowed rules (see
-// keepRulesCopies); a copy it cannot keep is an error returned likewise,
-// once it printed what it allowed.
+// serving.KeepRulesCopies); a copy it cannot keep is an error returned
+// likewise, once it printed what it allowed.
 func runAllow(cfg allowConfig, stdout io.Writer) error {
 	checked, err := allowRequests(cfg)
 	if err != nil {
@@ -103,10 +102,10 @@ func runAllow(cfg allowConfig, stdout io.Writer) error {
 	}
 	requests := make([]allow.Entry, len(checked))
 	for i, c := range checked {
-		requests[i] = c.entry
+		requests[i] = c.Entry
 	}
 	allowed, allowErr := cfg.store.AllowAll(cfg.workspace, requests)
-	copyErr := keepRulesCopies(allowed, checked)
+	copyErr := serving.KeepRulesCopies(allowed, checked)
 	var b strings.Builder
 	for _, e := range allowed {
 		b.WriteString(allowMessage(cfg.workspace, e))
@@ -115,65 +114,13 @@ func runAllow(cfg allowConfig, stdout io.Writer) error {
 	return errors.Join(allowErr, copyErr, err)
 }
 
-// checkedRequest is a pending request with the content of its rules file
-// as allowRequests checked it against the request.
-type checkedRequest struct {
-	entry   allow.Entry
-	content []byte
-}
-
-// keepRulesCopies keeps, for each of allowed, the allows runAllow recorded,
-// the content of its rules file allowed, the one of the checked request with
-// the same canonical runtime directory (allowRequests checked it against the
-// request; never matched by position), as the copy of the last
-// allowed rules of its runtime directory (activation.RulesCopyFile) when an
-// arm record lies beside that directory (activation.RecordFile), both named
-// by the runtime directory the store returns, allow.Canonical, as up and the
-// request processes name them: up with
-// process: per-request armed its activation socket, whose request
-// processes serve that copy while the rules file holds content not
-// allowed. A runtime directory without one, served by a daemon, gets no
-// copy. It keeps every copy it can and returns the errors of those it
-// cannot, each naming its runtime directory. An allowed entry without a
-// checked request, or a request whose runtime directory cannot be made
-// canonical, is such an error: no copy is written from content not matched.
-func keepRulesCopies(allowed []allow.Entry, checked []checkedRequest) error {
-	var errs []error
-	contents := make(map[string][]byte, len(checked))
-	for _, c := range checked {
-		dir, err := allow.Canonical(c.entry.RuntimeDir)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("keep the copy of the allowed rules of the runtime directory %s: %w", hostterm.Display(c.entry.RuntimeDir), err))
-			continue
-		}
-		contents[dir] = c.content
-	}
-	for _, e := range allowed {
-		_, err := os.Lstat(activation.RecordFile(e.RuntimeDir))
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		content, found := contents[e.RuntimeDir]
-		if err == nil && !found {
-			err = errors.New("no checked request for it")
-		}
-		if err == nil {
-			err = activation.WriteRulesCopy(activation.RulesCopyFile(e.RuntimeDir), e.Digest, content)
-		}
-		if err != nil {
-			errs = append(errs, fmt.Errorf("keep the copy of the allowed rules of the runtime directory %s: %w", hostterm.Display(e.RuntimeDir), err))
-		}
-	}
-	return errors.Join(errs...)
-}
-
 // allowRequests returns what runAllow allows for cfg's workspace: the
 // pending requests in the store, each checked against its rules file as it
 // is now (see staleRequest), each with the content of its rules file as it
 // was checked. No pending request is an error naming
 // `hostrunner up`, which asks for the allow; so is any request whose rules
 // file changed since, every such one named.
-func allowRequests(cfg allowConfig) ([]checkedRequest, error) {
+func allowRequests(cfg allowConfig) ([]serving.CheckedRequest, error) {
 	requests, err := cfg.store.PendingAll(cfg.workspace)
 	if err != nil {
 		return nil, err
@@ -182,7 +129,7 @@ func allowRequests(cfg allowConfig) ([]checkedRequest, error) {
 		return nil, fmt.Errorf("nothing asked to allow %s: start the container first, hostrunner up asks for the allow", hostterm.Display(cfg.workspace))
 	}
 	var changed []string
-	checked := make([]checkedRequest, 0, len(requests))
+	checked := make([]serving.CheckedRequest, 0, len(requests))
 	for _, req := range requests {
 		stale, content, err := staleRequest(req)
 		if err != nil {
@@ -191,7 +138,7 @@ func allowRequests(cfg allowConfig) ([]checkedRequest, error) {
 		if stale != "" {
 			changed = append(changed, stale)
 		}
-		checked = append(checked, checkedRequest{entry: req, content: content})
+		checked = append(checked, serving.CheckedRequest{Entry: req, Content: content})
 	}
 	if len(changed) > 0 {
 		return nil, fmt.Errorf("%s: nothing allowed, run hostrunner up again", strings.Join(changed, "; "))

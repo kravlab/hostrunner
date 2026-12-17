@@ -123,8 +123,14 @@ func TestATakeOverPicksUpTheApprovedRunGoing(t *testing.T) {
 		}{
 			{"once", answerWith("o"), "approved once", "approved once"},
 			{"session", answerWith("s"), "approved for this session (until it ends)", "approved for a session"},
-			{"standing", answerWith("d"), "approved as standing (until hostrunner stops for this devcontainer)", "approved as standing"},
-			{"add a rule", func(t *testing.T, s *session) { s.addRule(t) }, "approved under the new rule", "approved under a new rule"},
+			{
+				"standing", answerWith("d"),
+				"approved as standing (until hostrunner stops for this devcontainer)", "approved as standing",
+			},
+			{
+				"add a rule", func(t *testing.T, s *session) { s.addRule(t) },
+				"approved under the new rule", "approved under a new rule",
+			},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
 				h := m.startRulesDaemon(t, slog.New(slog.DiscardHandler), echoAlone, false)
@@ -137,7 +143,9 @@ func TestATakeOverPicksUpTheApprovedRunGoing(t *testing.T) {
 				waiting := h.ask(t, "touch", "marker")
 				first.waitFor(t, answerPromptText)
 
-				second := launchSession(t, approval.Config{Socket: h.approvalSocket, TailLines: settings.DefaultApproveTailLines, Hub: h.hub})
+				second := launchSession(t, approval.Config{
+					Socket: h.approvalSocket, TailLines: settings.DefaultApproveTailLines, Hub: h.hub(),
+				})
 				second.waitFor(t, takeOverPromptText)
 				second.answer(t, "y")
 				first.waitFor(t, "taken over by another session\n")
@@ -217,7 +225,9 @@ func TestATakeOverOfAHubPicksUpTheApprovedRunGoing(t *testing.T) {
 	waitStarted(t, line)
 	first.waitForOutput(t, 1, "│ before\n")
 
-	second := launchSession(t, approval.Config{Socket: h.approvalSocket, TailLines: settings.DefaultApproveTailLines, Hub: h.hub})
+	second := launchSession(t, approval.Config{
+		Socket: h.approvalSocket, TailLines: settings.DefaultApproveTailLines, Hub: h.hub(),
+	})
 	second.waitFor(t, takeOverPromptText)
 	second.answer(t, "y")
 	first.waitFor(t, "taken over by another session\n")

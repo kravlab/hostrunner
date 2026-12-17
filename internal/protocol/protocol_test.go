@@ -108,7 +108,8 @@ func TestReadFrameAcceptsUpToTheLastFrameType(t *testing.T) {
 	if _, err := ReadFrame(bytes.NewReader([]byte{byte(FrameHeldRevoked), 0, 0, 0, 0})); err != nil {
 		t.Fatalf("FrameHeldRevoked: %v", err)
 	}
-	if _, err := ReadFrame(bytes.NewReader([]byte{byte(FrameHeldRevoked) + 1, 0, 0, 0, 0})); !errors.Is(err, ErrUnknownFrameType) {
+	unknown := bytes.NewReader([]byte{byte(FrameHeldRevoked) + 1, 0, 0, 0, 0})
+	if _, err := ReadFrame(unknown); !errors.Is(err, ErrUnknownFrameType) {
 		t.Fatalf("the type after FrameHeldRevoked: got %v, want ErrUnknownFrameType", err)
 	}
 }
@@ -121,7 +122,8 @@ func TestFrameTypesKeepTheirWireValues(t *testing.T) {
 		FrameRunning: 31, FrameRunningList: 32, FrameStop: 33, FrameStopping: 34,
 		FrameRulesReread: 35, FrameRunStarted: 36, FrameRunOutput: 37, FrameRunEnded: 38,
 		FrameMountCheckFailed: 39, FrameRulesNotAllowed: 40, FrameAddDaemon: 41, FrameDaemonAdded: 42,
-		FrameEnding: 43, FrameDaemonWarning: 44, FrameRelay: 45, FrameHeld: 46, FrameUnanswered: 47, FrameEnqueued: 48, FrameGrant: 49,
+		FrameEnding: 43, FrameDaemonWarning: 44, FrameRelay: 45, FrameHeld: 46,
+		FrameUnanswered: 47, FrameEnqueued: 48, FrameGrant: 49,
 		FrameMoved: 50, FrameMountCheckPassed: 51, FrameHeldRevoked: 52,
 	} {
 		if byte(typ) != want {
@@ -283,7 +285,8 @@ func TestMountCheckFailedRuleWireFormat(t *testing.T) {
 // failed and a passed check.
 func TestMountCheckRelayWireFormat(t *testing.T) {
 	var held Held
-	if err := DecodeJSON(Frame{Type: FrameHeld, Payload: []byte(`{"approvals":[],"served":true,"mount_checks":true}`)}, &held); err != nil {
+	heldFrame := Frame{Type: FrameHeld, Payload: []byte(`{"approvals":[],"served":true,"mount_checks":true}`)}
+	if err := DecodeJSON(heldFrame, &held); err != nil {
 		t.Fatal(err)
 	}
 	if !held.MountChecks {
@@ -297,14 +300,19 @@ func TestMountCheckRelayWireFormat(t *testing.T) {
 		t.Fatalf("an older hub's Held decodes as %+v, want no MountChecks", older)
 	}
 	var m MountCheckFailed
-	if err := DecodeJSON(Frame{Type: FrameMountCheckFailed, Payload: []byte(`{"error":"e","rule":"git","key":{"reason":"writable","container":"c","name":"n","container_path":"/p"},"attach":true}`)}, &m); err != nil {
+	failedFrame := Frame{Type: FrameMountCheckFailed, Payload: []byte(
+		`{"error":"e","rule":"git","key":{"reason":"writable","container":"c","name":"n",` +
+			`"container_path":"/p"},"attach":true}`)}
+	if err := DecodeJSON(failedFrame, &m); err != nil {
 		t.Fatal(err)
 	}
-	if m.Key == nil || *m.Key != (MountFailureKey{Reason: "writable", Container: "c", Name: "n", ContainerPath: "/p"}) || m.Error != "e" || m.Rule != "git" || !m.Attach {
+	wantKey := MountFailureKey{Reason: "writable", Container: "c", Name: "n", ContainerPath: "/p"}
+	if m.Key == nil || *m.Key != wantKey || m.Error != "e" || m.Rule != "git" || !m.Attach {
 		t.Fatalf("got %+v (key %+v)", m, m.Key)
 	}
 	var p MountCheckPassed
-	if err := DecodeJSON(Frame{Type: FrameMountCheckPassed, Payload: []byte(`{"rule":"git","attach":true}`)}, &p); err != nil {
+	passedFrame := Frame{Type: FrameMountCheckPassed, Payload: []byte(`{"rule":"git","attach":true}`)}
+	if err := DecodeJSON(passedFrame, &p); err != nil {
 		t.Fatal(err)
 	}
 	if want := (MountCheckPassed{Rule: "git", Attach: true}); p != want {
@@ -526,7 +534,8 @@ func TestStopWireFormat(t *testing.T) {
 // field out, so that an `up` that predates it reads the answer as before.
 func TestArmedHubWireFormat(t *testing.T) {
 	var got Armed
-	if err := DecodeJSON(Frame{Type: FrameArmed, Payload: []byte(`{"version":1,"restart":false,"hub":true}`)}, &got); err != nil {
+	armed := Frame{Type: FrameArmed, Payload: []byte(`{"version":1,"restart":false,"hub":true}`)}
+	if err := DecodeJSON(armed, &got); err != nil {
 		t.Fatal(err)
 	}
 	if want := (Armed{Version: 1, Hub: true}); got != want {
@@ -546,10 +555,13 @@ func TestArmedHubWireFormat(t *testing.T) {
 // that a daemon's DaemonInfo is unchanged on the wire.
 func TestDaemonInfoHubWireFormat(t *testing.T) {
 	var got DaemonInfo
-	if err := DecodeJSON(Frame{Type: FrameDaemonInfo, Payload: []byte(`{"version":1,"workspace":"/w","container_workspace":"/c","rules_file":"/w/r","hub":true}`)}, &got); err != nil {
+	infoFrame := Frame{Type: FrameDaemonInfo, Payload: []byte(
+		`{"version":1,"workspace":"/w","container_workspace":"/c","rules_file":"/w/r","hub":true}`)}
+	if err := DecodeJSON(infoFrame, &got); err != nil {
 		t.Fatal(err)
 	}
-	if want := (DaemonInfo{Version: 1, Workspace: "/w", ContainerWorkspace: "/c", RulesFile: "/w/r", Hub: true}); !reflect.DeepEqual(got, want) {
+	want := DaemonInfo{Version: 1, Workspace: "/w", ContainerWorkspace: "/c", RulesFile: "/w/r", Hub: true}
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 	encoded, err := json.Marshal(DaemonInfo{Version: 1, Workspace: "/w", ContainerWorkspace: "/c", RulesFile: "/w/r"})

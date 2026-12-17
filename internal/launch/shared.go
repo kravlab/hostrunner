@@ -34,7 +34,7 @@ const stopTimeout = 5 * time.Second
 
 // addShared is UpLocked's start of the daemon with process: shared. It
 // asks the shared process of cfg.Daemon, in the runtime root (the
-// directory of cfg.Dir), to add the daemon serveArgs describes, with the
+// directory of cfg.Dir), to add the daemon ServeArgs describes, with the
 // environment of this up, starting a new process when none listens or the
 // one it reached is ending (see addLocked); then, the lock of the process
 // released so that concurrent ups do not wait for each other's daemon, it
@@ -69,7 +69,7 @@ func addShared(ctx context.Context, cfg Config, socket string, a protocol.Arm) e
 	// more: up watches no end of the daemon, only that of a process it
 	// started (host), and stops the daemon rather than kill the process.
 	s := spawned{what: "daemon", logPath: logPath, kill: func() { stopAdded(cfg.Dir) }, logStart: logStart}
-	req := protocol.AddDaemon{Args: serveArgs(cfg, socket)[1:], Env: os.Environ()}
+	req := protocol.AddDaemon{Args: ServeArgs(cfg, socket)[1:], Env: os.Environ()}
 	host, err := addLocked(ctx, cfg, d, files, req)
 	s.host = host
 	if err != nil {
