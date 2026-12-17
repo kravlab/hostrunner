@@ -67,7 +67,11 @@ func (s *Server) drainedLocked() context.CancelFunc {
 }
 
 // runningList answers FrameRunning: the running commands, oldest first,
-// and the approvals that end with the daemon.
+// and the approvals that end with the daemon. A hub, or a request process,
+// counts the standing approvals of its standing file (see approvals.counts).
+// A file it cannot read is logged, not an error of the answer, so that it
+// cannot keep a stop from reaching the hub: the standing approvals are
+// then left uncounted.
 func (s *Server) runningList() protocol.RunningList {
 	s.mu.Lock()
 	keys := slices.Sorted(maps.Keys(s.running))
@@ -76,27 +80,36 @@ func (s *Server) runningList() protocol.RunningList {
 		commands = append(commands, s.running[k])
 	}
 	s.mu.Unlock()
-	standing, session := s.approvals.counts()
+	standing, session, err := s.approvals.counts()
+	if err != nil {
+		s.log.Warn("standing approvals not read", "error", err)
+	}
 	return protocol.RunningList{Commands: commands, Standing: standing, Session: session}
 }
 
 // stop answers st from the stop on out (pid its process). The first stop
-// is confirmed with FrameStopping once it is in effect and before Serve
-// stops: a drain has closed both sockets by then. Serve stopping closes
-// the connection as it begins, not once it has returned, so the stop
-// learns the daemon is gone from its sockets. A stop without Drain on a
-// draining daemon kills what still runs, unconfirmed; another drain
-// changes nothing.
+// is confirmed with FrameStopping once it is in effect and before Serve,
+// or a hub's ServeApprovals, stops: the stop has closed its sockets by
+// then, draining or not, a daemon's two or a hub's approval socket, so
+// that nothing accepts there once it is confirmed. Stopping closes the
+// connection as it begins, not once Serve or ServeApprovals has returned,
+// so the stop learns the daemon or hub is gone from its sockets. A stop
+// without Drain on a draining daemon kills what still runs, unconfirmed;
+// another drain changes nothing. A hub sets stopping under
+// approvals.takeovers, so that it waits for a take over in progress, which
+// may move the hub, and a take over after it finds the hub stopping
+// (see hub.takeOver): a hub never moves once the stop is confirmed. It
+// holds takeovers for no longer, so not while a drain waits or while it
+// writes to the stopper.
 func (s *Server) stop(out *frameWriter, pid int, st protocol.Stop) {
-	s.mu.Lock()
-	first := !s.stopping
-	s.stopping = true
-	stopServe := s.stopServe
-	s.mu.Unlock()
+	first, stopServe, closeListeners := s.markStopping()
 	switch {
 	case !st.Drain:
 		if first {
 			s.log.Info("stopping on request", "pid", pid)
+			if closeListeners != nil {
+				closeListeners()
+			}
 			_ = out.write(protocol.Frame{Type: protocol.FrameStopping})
 		} else {
 			s.log.Info("stopping on request: killing what still runs", "pid", pid)
@@ -112,9 +125,23 @@ func (s *Server) stop(out *frameWriter, pid int, st protocol.Stop) {
 	}
 }
 
-// drain makes the daemon take no new requests: it closes both sockets and
-// ends the waiting approval requests. Serve keeps running until
-// confirmDrain, and then until no command runs.
+// markStopping sets stopping, taking approvals.takeovers first on a hub
+// (see role.lockStop), and reports whether it was the first stop, with the
+// stopServe and closeListeners to use. A daemon that is no hub moves
+// nothing on a take over, so it takes no lock but mu.
+func (s *Server) markStopping() (first bool, stopServe context.CancelFunc, closeListeners func()) {
+	defer s.role.lockStop()()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	first = !s.stopping
+	s.stopping = true
+	return first, s.stopServe, s.closeListeners
+}
+
+// drain makes the daemon or hub take no new requests: it closes its
+// sockets, a daemon's two or a hub's approval socket, and ends the waiting
+// approval requests. Serve keeps running until confirmDrain, and then until
+// no command runs; a hub's ServeApprovals until confirmDrain.
 func (s *Server) drain() {
 	s.mu.Lock()
 	close(s.draining)
@@ -152,4 +179,11 @@ func (s *Server) isDrainingLocked() bool {
 	default:
 		return false
 	}
+}
+
+// isStopping reports whether a stop request came, draining or not.
+func (s *Server) isStopping() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopping
 }

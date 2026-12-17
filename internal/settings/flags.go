@@ -49,14 +49,29 @@ func (e *FlagError) Error() string { return e.err.Error() }
 // Unwrap returns the problem.
 func (e *FlagError) Unwrap() error { return e.err }
 
+// ParseFlags parses args with fs, the flag set of a command, and refuses a
+// positional argument, which no command takes: the error names it and
+// gives usage.
+func ParseFlags(fs *flag.FlagSet, args []string, usage string) error {
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q; %s", fs.Arg(0), usage)
+	}
+	return nil
+}
+
 // Register adds to fs the flags of the settings serve takes: every key
 // a daemon applies.
 func (f *Flags) Register(fs *flag.FlagSet) { f.register(fs, keysOf(scopeDaemon), scopeDaemon) }
 
 // RegisterUp adds to fs the flags of the settings up takes: those
-// Register adds, and --ready-timeout.
+// Register adds, --ready-timeout and --stop-timeout, which bounds what up
+// stops before it starts a daemon: the daemon --restart replaces, and an
+// activation socket up installed.
 func (f *Flags) RegisterUp(fs *flag.FlagSet) {
-	f.register(fs, keysOf(scopeDaemon, scopeUp), scopeDaemon, scopeUp)
+	f.register(fs, keysOf(scopeDaemon, scopeUp, scopeStop), scopeDaemon, scopeUp, scopeStop)
 }
 
 // RegisterRulesFile adds to fs only the flags that choose the rules
@@ -198,7 +213,8 @@ func (l *list) Set(s string) error {
 
 // Resolve returns the settings of the parsed command line for the
 // workspace at the host path workspace, those ResolveHost does not
-// resolve, each key taken from the highest source that sets it: its
+// resolve and stop_timeout, which up takes too (see scopes.resolvable),
+// each key taken from the highest source that sets it: its
 // flag, its HOSTRUNNER_* variable getenv reads, the workspace settings
 // file (--workspace-settings, else
 // $HOSTRUNNER_WORKSPACE_SETTINGS, else .devcontainer/hostrunner.yaml in
@@ -209,7 +225,7 @@ func (l *list) Set(s string) error {
 // is read, even when the flags set every key. A flag that cannot be
 // applied is a *FlagError.
 func (f *Flags) Resolve(getenv func(string) string, workspace string) (Resolved, error) {
-	in := f.scopes.workspaceSettable()
+	in := f.scopes.resolvable()
 	flags, err := f.given(in)
 	if err != nil {
 		return Resolved{}, err
@@ -231,7 +247,7 @@ func (f *Flags) Resolve(getenv func(string) string, workspace string) (Resolved,
 // running daemon: id_label: ...`). Every other key resolves as Resolve
 // resolves it.
 func (f *Flags) ResolveRestart(getenv func(string) string, workspace string, running map[string]string) (Resolved, error) {
-	in := f.scopes.workspaceSettable()
+	in := f.scopes.resolvable()
 	flags, err := f.given(in)
 	if err != nil {
 		return Resolved{}, err
@@ -373,7 +389,7 @@ func (f *Flags) setChecked(l layer, name, flagName string) error {
 
 // setChoice sets the choice key named name in l to the value of its flag,
 // flagName; a value that is none of the key's values (`--process: invalid
-// value "x" (want own or shared)`) is a *FlagError.
+// value "x" (want own or shared or per-request)`) is a *FlagError.
 func (f *Flags) setChoice(l layer, name, flagName string) error {
 	v, err := mustLookup(name).parse(*f.choices[name])
 	if err != nil {

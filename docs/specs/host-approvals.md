@@ -17,7 +17,7 @@ can only stop and ask in chat; the human then edits the rules file and
 restarts the container, or runs the command by hand. Now the agent can
 ask, with `hostrun --ask`, and a human answers on the host in an approval
 session: refuse, this request only, for this session (until the approval
-session ends), standing (until the daemon stops), or add a rule. The
+session ends), standing (until hostrunner stops for this devcontainer), or add a rule. The
 container cannot reach the channel the human answers on.
 
 In this spec, a **plain refusal** is what `hostrun` without `--ask` gets
@@ -81,8 +81,8 @@ from `protocol.Version` of the container's socket.
   refused it as a refusal does (`denied by rule "git push": …`), with
   ` (guarded)` after `host` for a guarded refusal.
 - Approved: `hostrun: approved on the host: this request only` (`session
-  (until the approval session ends)`, `standing (until the daemon
-  stops)`, `rule added`), then the command's output and exit code as for
+  (until the approval session ends)`, `standing (until hostrunner
+  stops for this devcontainer)`, `rule added`), then the command's output and exit code as for
   an allowed command.
 - Not approved, all 126:
   - `hostrun: refused on the host`, followed by `: <note>` when the human
@@ -161,12 +161,61 @@ from `protocol.Version` of the container's socket.
   session, which learns of the approved runs going (see Approved runs);
   the session approvals of the session taken over end (see Session
   approvals).
+- With `process: per-request` the approval socket is the hub's of the
+  session served: a take over moves the hub to the new session, and the
+  old hub hands it the approval socket itself, still listening
+  (`SCM_RIGHTS`, right after `FrameMoved`), rather than closing it, and
+  the new session's hub serves it. The socket file never leaves its path:
+  a request process that dials it during the take over waits in its
+  backlog and reaches the new session, as with a daemon, rather than
+  finding no session. A hand-over that fails (the new session gone first)
+  is logged, and the old hub closes and removes the socket, the new
+  session listening there anew. A stop of the hub never hands it over.
+- A hub that no session has served yet, as it starts or takes the socket
+  over, holds its answer to a request process's relay until its first
+  session serves it, then answers that a session serves it, so a request
+  that reaches the hub in that window is shown rather than refused as
+  served by no session. The request process tells the hub when it stops
+  waiting for the answer (its request timeout from opening the relay);
+  should no session serve the hub by 2 s before then, the hub answers in
+  time that none serves it. A relay whose connection ends first, or whose
+  hub stops, ends unanswered. Once a session has served it, a hub answers
+  at once, also while no session serves it.
+- A request process holds the standing and session approvals the hub
+  answered its relay with (`Held`), by the hub's numbers, and does not
+  read the standing file again. The hub logs `relay answered`, with the
+  request process's `pid`, once it has answered a relay: a revoke after
+  that line is told that request process. When the session revokes an
+  approval, the hub tells every request process relayed
+  (`FrameHeldRevoked`, `HeldRevoked{n}`) before it answers the session,
+  and the request process holds it no
+  more: no request it decides once it has read the frame is let through
+  by it (logged `standing approval revoked by the hub` or `session
+  approval revoked by the hub`, with `approval` and the hub's `pid`). A
+  command it let through keeps running. The hub records a relay before it
+  reads the approvals it answers with, so a revoke is either left out of
+  that answer or told after it. A relay that does not take the frame
+  within 2 seconds is closed by the hub, as for any frame the hub sends
+  it.
+- When the hub moves (`FrameMoved`), the request process holds the
+  session approvals it was answered with no more, as they ended at the
+  hub with the session taken over: no request it decides from then on,
+  also before it reaches the next hub, is let through by one. It keeps
+  the standing approvals until the next hub answers its relay, whose
+  `Held` then replaces everything it holds.
 
 ## Unanswered requests
 
-- No session serves the daemon: `--ask` is refused at once.
+- No session serves the daemon: `--ask` is refused at once. After a
+  daemon is replaced, that includes the new daemon until the session
+  waiting for the next daemon finds it on its next poll, within about 2 s.
+  With `process: per-request`, a hub no session has served yet waits
+  for its first session before it answers (see Approval socket).
 - A session serves it: the request waits up to its limit, then is refused
-  with "nobody answered" and leaves the session.
+  with "nobody answered" and leaves the session. With `process:
+  per-request`, a limit that runs out before the hub has shown the request
+  ends so too (after the `waiting for approval on the host` line), not as
+  no session, while the relay to the hub serves.
 - A session that leaves without a take-over refuses every request still
   waiting (126 `refused on the host`, logged `session left`); the session
   says how many (`refused 2 waiting requests`).
@@ -200,9 +249,12 @@ from `protocol.Version` of the container's socket.
   it is granted.
 - Held in the daemon's memory only: kept through arms that keep the daemon
   (a rebuild, a restart shorter than the grace), gone with the daemon
-  (step aside, exit). They work without a session.
+  (step aside, exit). They work without a session. With `process:
+  per-request` they live in a standing file beside the runtime directory
+  and end when the activation socket stops.
 - The session lists them and revokes any one; revoking does not stop a
-  running command.
+  running command. With `process: per-request` the request processes
+  relayed through the hub are told too (see Approval socket).
 - It runs as the approved request did: under the rule that refused it,
   with the path failures the human saw passed as given, each for the
   reason the human saw; a path check that fails otherwise, or only
@@ -219,9 +271,9 @@ from `protocol.Version` of the container's socket.
   approvals: [{n, argv, cwd, guarded, session}]}`, session approvals
   included and marked; `Revoke{n}` answered by `Revoked{n, error}`, for
   either kind. The guarded confirmation for `d` reads `Type "yes" to
-  approve it as standing (until the daemon stops): `. A standing approval
-  granted, the session says `approved as standing (until the daemon
-  stops)`.
+  approve it as standing (until hostrunner stops for this devcontainer): `. A standing approval
+  granted, the session says `approved as standing (until hostrunner
+  stops for this devcontainer)`.
 
 ## Session approvals
 
@@ -233,7 +285,8 @@ from `protocol.Version` of the container's socket.
   session that granted it serves the daemon. They end, every one that
   session granted, when it stops serving: it leaves (`quit`, Ctrl+C, end
   of input, `daemons`, its connection failing), is dropped (a write not
-  taken within 2 seconds) or is taken over; and with the daemon. A
+  taken within 2 seconds) or is taken over; and with the daemon (with
+  `process: per-request`, the hub of the approval session). A
   command one let through keeps running.
 - Session approvals and standing approvals share one numbering and one
   list: `standing` shows both, a session approval marked `session`, and
@@ -415,7 +468,7 @@ revoked 1
   daemons of a shared process one by one, as it serves any other.
 - Answers are a letter and Enter: `r` refuse (then an optional note for
   the agent), `o` this request only, `s` for this session (until it
-  ends), `d` standing (until the daemon stops), `a` add a rule, `c` the
+  ends), `d` standing (until hostrunner stops for this devcontainer), `a` add a rule, `c` the
   whole command, `h` help. Input typed before the prompt is discarded; an
   invalid line asks again.
 - `h` prints what each answer offered for the request does, one per
@@ -427,7 +480,8 @@ revoked 1
     s  session: run this command from this directory now and
        whenever asked again, until this session ends
     d  standing: run this command from this directory now and
-       whenever asked again, until the daemon stops
+       whenever asked again, until hostrunner stops for this
+       devcontainer
     a  add a rule to the rules file that allows it, then run it
     c  show every argument of the command whole
     h  this help
@@ -492,7 +546,19 @@ revoked 1
   the outcome of what the human typed: a run's start line (a repeat's,
   or one that started before the session; see Approved runs), a run's
   summary and tail, and the rules-reread lines
-  (`the rules file changed; …`). A request is on screen from its block
+  (`the rules file changed; …`). With `process: per-request` the hub
+  tells the session the same: it rereads the rules file every
+  `poll_interval` (with `reread: true`) and tells a file not allowed,
+  also at its start; a run's start line, output and summary come from its
+  request process, never the log; and the mount check results that request
+  processes forward (attach-time and per-request, a failure with its path
+  and reason, a pass), once per path and reason, again after a pass, when
+  the hub's frame says it takes them; a request process forwards its
+  attach result again to the hub it moves to after a take over. A failure
+  forwarded does not end the requests waiting for an answer, as a
+  daemon's does: each request process refuses its own. Not told: a
+  daemon's warnings, an armed settings change not allowed, a pending
+  request and a re-arm. A request is on screen from its block
   until the daemon has taken its answer (the answer's line printed) or
   it is withdrawn or expires, with every prompt it asks meanwhile (a
   refusal's note, the guarded `yes`, adding a rule, rereading a file
@@ -615,8 +681,14 @@ revoked 1
   only for the rest of that frame, a few KiB at most. So the container
   is never slowed and the session never dropped for run output; the
   2-second limit stays for other frames. Run frames go to the session
-  serving when each is sent; a session that starts serving while a run
-  goes is told of it as it does (see Hand-over).
+  serving when each is sent, a chunk of output when the container began
+  taking it, so a session that starts serving meanwhile is not told what
+  the container already had; with `process: per-request`, where a request
+  process relays its runs through the hub of the approval session, a
+  chunk counts as of when the hub reads it, so a chunk in flight at a
+  take over may reach the session taking over (best effort). A session
+  that starts serving while a run goes is told of it as it does (see
+  Hand-over).
 - Hand-over: a session that starts serving the daemon, by any `Serve` (a
   take over, a daemon nobody served, or the same daemon again after
   `daemons` or once it answers again after a write failed), learns of
@@ -904,8 +976,8 @@ revoked 1
 README: usage of `--ask` and `hostrunner approve`, exit codes, dry run
 and Rules test, the daemon log being readable in the container, what an
 older daemon does with `--ask`; its approval session part names the
-answers `s`, for this session (until it ends), `d`, standing (until the
-daemon stops), `c` and `h`, and shows a command as the `cmd` line does.
+answers `s`, for this session (until it ends), `d`, standing (until hostrunner
+stops for this devcontainer), `c` and `h`, and shows a command as the `cmd` line does.
 The agent instructions' "Host commands (hostrun)": on a refusal hinting
 at `--ask`, re-run with `--ask=<duration>` within the tool timeout; on a refusal by the human or
 no answer, report and wait instead of asking again.

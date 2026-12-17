@@ -12,13 +12,19 @@ import (
 	"github.com/kravlab/hostrunner/internal/protocol"
 )
 
+// The tests of this file run in daemon mode only, or against fakes: with
+// process: per-request, a session serves the hub of the build version of
+// its own `hostrunner approve` (serving.ApprovalHub, given the version in
+// cmd/hostrunner), so its version cannot differ from the session's.
+
 // startVersionedDaemon starts a daemon with the echoOnly rules, its
 // runtime directory at base, reporting the build version version.
 func startVersionedDaemon(t *testing.T, base, version string) harness {
 	t.Helper()
-	return startHarnessAt(t, slog.New(slog.DiscardHandler), base, func(string) (daemon.Policy, []daemon.Option) {
-		return policy(t, echoOnly), []daemon.Option{daemon.WithBuildVersion(version)}
-	})
+	return daemonMode.startHarnessAt(t, slog.New(slog.DiscardHandler), base,
+		func(string) (daemon.Policy, []daemon.Option) {
+			return policy(t, echoOnly), []daemon.Option{daemon.WithBuildVersion(version)}
+		})
 }
 
 // versionWarning is the line a session prints when its daemon's build

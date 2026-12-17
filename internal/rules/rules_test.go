@@ -325,6 +325,99 @@ func TestDigestIdentifiesTheLoadedFile(t *testing.T) {
 	}
 }
 
+// The content FileDigest returns builds, through FromContent, the Policy
+// Load gives the same file: the same digest and the same checks.
+func TestFromContentBuildsThePolicyLoadGives(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "hostrun.yaml"), []byte(exampleConfig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	digest, data, err := FileDigest(os.DirFS(dir), "hostrun.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := FromContent(digest, data)
+	if err != nil {
+		t.Fatalf("FromContent: %v", err)
+	}
+	loaded, err := Load(filepath.Join(dir, "hostrun.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Digest() != loaded.Digest() {
+		t.Errorf("digest %q, want Load's %q", p.Digest(), loaded.Digest())
+	}
+	if _, err := p.Check([]string{"git", "status"}); err != nil {
+		t.Errorf("allowed command denied: %v", err)
+	}
+	if _, err := p.Check([]string{"rm", "-rf", "/"}); err == nil {
+		t.Error("a command no rule allows was allowed")
+	}
+}
+
+// What FileDigest returns for a missing file builds the Policy Load gives
+// it: its digest, and every command denied for want of a rules file.
+func TestFromContentOfAMissingFileDeniesEverything(t *testing.T) {
+	dir := t.TempDir()
+	digest, data, err := FileDigest(os.DirFS(dir), "hostrun.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := FromContent(digest, data)
+	if err != nil {
+		t.Fatalf("FromContent: %v", err)
+	}
+	loaded, err := Load(filepath.Join(dir, "hostrun.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Digest() != loaded.Digest() {
+		t.Errorf("digest %q, want Load's %q", p.Digest(), loaded.Digest())
+	}
+	_, err = p.Check([]string{"git", "status"})
+	if err == nil || err.Error() != "no rules file: every command is denied" {
+		t.Errorf("got %v, want a missing-config denial", err)
+	}
+}
+
+// Content that does not have the digest it comes with is refused, so a
+// damaged copy is never served under the digest it claims: neither other
+// content nor content given with the digest of a missing file.
+func TestFromContentRefusesContentWithAnotherDigest(t *testing.T) {
+	other := ContentDigest([]byte(exampleConfig + "\n# changed\n"))
+	for name, digest := range map[string]string{"another file's": other, "a missing file's": MissingDigest} {
+		if p, err := FromContent(digest, []byte(exampleConfig)); err == nil {
+			t.Errorf("with %s digest: got the Policy %q, want an error", name, p.Digest())
+		}
+	}
+}
+
+// LoadContent loads as Load does and returns the content it loaded, which
+// has the Policy's digest: the file's bytes, and none for a missing file.
+func TestLoadContentReturnsTheContentOfThePolicy(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hostrun.yaml")
+	p, data, err := LoadContent(path)
+	if err != nil || p.Digest() != MissingDigest || len(data) != 0 {
+		t.Fatalf("LoadContent of a missing file = %v, %q, %v; want the digest %q and no content", p, data, err, MissingDigest)
+	}
+	if err := os.WriteFile(path, []byte(exampleConfig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, data, err = LoadContent(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != exampleConfig || p.Digest() != ContentDigest(data) {
+		t.Fatalf("LoadContent = digest %q, content %q; want the file's content and its digest", p.Digest(), data)
+	}
+	if err := os.WriteFile(path, []byte("rules:\n  - command: git\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadContent(path); err == nil || !strings.Contains(err.Error(), path) {
+		t.Fatalf("LoadContent of invalid rules: %v, want an error naming %s", err, path)
+	}
+}
+
 // exampleAllowedGit are the git commands the shipped example allows, one
 // per git rule: the tests of the example share them so a new git rule is
 // added to both checks at once.

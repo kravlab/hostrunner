@@ -34,7 +34,18 @@ const (
 // to log.
 func startMountCheckingDaemon(t *testing.T, log *lockedBuffer) harness {
 	t.Helper()
-	return startDaemonWith(t, slog.New(slog.NewTextHandler(log, nil)), policy(t, echoOnly), daemon.WithMountCheck(mountCheckOffHint, func(context.Context) (daemon.MountRequirementsCheck, error) { return requirementsPass, nil }))
+	return daemonMode.startMountChecking(t, log)
+}
+
+// startMountChecking is startMountCheckingDaemon in mode m: in
+// perRequestMode each request checks the mounts, its attach-time check
+// pending until the test brings its result (harness.mountChecked), in a
+// Server standing in for a request process (see startDaemonInjected).
+func (m mode) startMountChecking(t *testing.T, log *lockedBuffer) harness {
+	t.Helper()
+	pass := func(context.Context) (daemon.MountRequirementsCheck, error) { return requirementsPass, nil }
+	return m.startDaemonInjected(t, slog.New(slog.NewTextHandler(log, nil)), policy(t, echoOnly),
+		daemon.WithMountCheck(mountCheckOffHint, pass))
 }
 
 // writableConfig is the failed check of a container that can write the
@@ -77,47 +88,98 @@ func TestMountCheckPendingRefusesEveryCommand(t *testing.T) {
 
 // A container that can write the daemon's configuration gets every command
 // refused, with no hint at --ask and no host path; the log names the host
-// path, and the session serving the daemon says why.
+// path, and the session serving the daemon says why. In
+// perRequestMode each request process finds the failure as it attaches,
+// and the hub tells its session.
 func TestMountCheckFailedRefusesEveryCommand(t *testing.T) {
-	var log lockedBuffer
-	h := startMountCheckingDaemon(t, &log)
-	s := h.startSession(t)
-	failure := writableConfig(h)
-	h.srv.MountChecked(time.Time{}, failure)
-	s.waitFor(t, mountCheckFailedNotice+failure.Error()+"\n")
-	waitForLog(t, &log, `msg="mount check failed: every command is refused"`)
-	if !strings.Contains(log.String(), failure.Path) {
-		t.Fatalf("the log lacks the host path %s:\n%s", failure.Path, log.String())
-	}
-	refusedByMountCheck(t, h, protocol.ExitRejected, mountCheckWritableText)
-	var refused int
-	for line := range strings.SplitSeq(log.String(), "\n") {
-		if strings.Contains(line, `msg="request rejected"`) && strings.Contains(line, "code=126") && strings.Contains(line, failure.Path) {
-			refused++
+	forEachMode(t, func(t *testing.T, m mode) {
+		var log lockedBuffer
+		h := m.startMountChecking(t, &log)
+		s := h.startSession(t)
+		failure := writableConfig(h)
+		h.mountChecked(failure)
+		refusedByMountCheck(t, h, protocol.ExitRejected, mountCheckWritableText)
+		s.waitFor(t, mountCheckFailedNotice+failure.Error()+"\n")
+		waitForLog(t, &log, `msg="mount check failed: every command is refused"`)
+		if !strings.Contains(log.String(), failure.Path) {
+			t.Fatalf("the log lacks the host path %s:\n%s", failure.Path, log.String())
 		}
+		var refused int
+		for line := range strings.SplitSeq(log.String(), "\n") {
+			if strings.Contains(line, `msg="request rejected"`) && strings.Contains(line, "code=126") &&
+				strings.Contains(line, failure.Path) {
+				refused++
+			}
+		}
+		if refused != 5 {
+			t.Fatalf("%d refusals with the host path logged, want 5:\n%s", refused, log.String())
+		}
+	})
+}
+
+// failAttachCheck brings h the failed attach-time check failure (see
+// harness.mountChecked) and has a request refused for it, so that in
+// perRequestMode a request process makes the check and forwards it to the
+// hub listening on h's approval socket (see harness.listenApprovals); it
+// returns once the hub's hello, as a daemon's, carries the failure
+// (protocol.DaemonInfo.MountCheckFailed).
+func failAttachCheck(t *testing.T, h harness, failure error) {
+	t.Helper()
+	h.mountChecked(failure)
+	if got := h.run(t, containerRoot, "", "echo", "hi"); got.code != protocol.ExitRejected {
+		t.Fatalf("got %+v, want it refused for the failed check", got)
 	}
-	if refused != 5 {
-		t.Fatalf("%d refusals with the host path logged, want 5:\n%s", refused, log.String())
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		conn, err := transport.Unix{Path: h.approvalSocket}.Dial(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		var info protocol.DaemonInfo
+		err = protocol.WriteJSON(conn, protocol.FrameHello, protocol.Hello{Version: protocol.ApprovalVersion})
+		if err == nil {
+			var f protocol.Frame
+			if f, err = protocol.ReadFrame(conn); err == nil {
+				err = protocol.DecodeJSON(f, &info)
+			}
+		}
+		conn.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.MountCheckFailed == failure.Error() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the hello carries the failed check %q, want %q", info.MountCheckFailed, failure.Error())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
-// A session that connects while the check has failed says so at once.
+// A session that connects while the check has failed says so at once: in
+// perRequestMode, once a request process found it, the hub that took it.
 func TestMountCheckFailureIsShownToALaterSession(t *testing.T) {
-	var log lockedBuffer
-	h := startMountCheckingDaemon(t, &log)
-	failure := writableConfig(h)
-	h.srv.MountChecked(time.Time{}, failure)
-	s := h.startSession(t)
-	if out := s.out.String(); !strings.Contains(out, mountCheckFailedNotice+failure.Error()+"\n") {
-		t.Fatalf("the session does not show the failed check:\n%s", out)
-	}
+	forEachMode(t, func(t *testing.T, m mode) {
+		var log lockedBuffer
+		h := m.startMountChecking(t, &log)
+		h.listenApprovals(t)
+		failure := writableConfig(h)
+		failAttachCheck(t, h, failure)
+		s := h.startSession(t)
+		if out := s.out.String(); !strings.Contains(out, mountCheckFailedNotice+failure.Error()+"\n") {
+			t.Fatalf("the session does not show the failed check:\n%s", out)
+		}
+	})
 }
 
 // Mounts the daemon cannot read refuse every command too.
 func TestMountCheckUnreadableRefusesCommands(t *testing.T) {
 	var log lockedBuffer
 	h := startMountCheckingDaemon(t, &log)
-	h.srv.MountChecked(time.Time{}, &mountcheck.UnreadableError{Container: "c0ffee", Err: errors.New("no such container")})
+	unreadable := &mountcheck.UnreadableError{Container: "c0ffee", Err: errors.New("no such container")}
+	h.daemon(t).MountChecked(time.Time{}, unreadable)
 	got := h.run(t, containerRoot, "", "sh", "-c", "touch marker")
 	if want := (result{code: protocol.ExitRejected, stderr: mountCheckUnreadableText}); got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
@@ -135,7 +197,7 @@ func TestMountCheckOtherFailuresRefuseCommands(t *testing.T) {
 	} {
 		var log lockedBuffer
 		h := startMountCheckingDaemon(t, &log)
-		h.srv.MountChecked(time.Time{}, failure)
+		h.daemon(t).MountChecked(time.Time{}, failure)
 		got := h.run(t, containerRoot, "", "sh", "-c", "touch marker")
 		if want := (result{code: protocol.ExitRejected, stderr: text}); got != want {
 			t.Errorf("%v: got %+v, want %+v", failure, got, want)
@@ -148,7 +210,7 @@ func TestMountCheckOtherFailuresRefuseCommands(t *testing.T) {
 func TestMountCheckPassedServesCommands(t *testing.T) {
 	var log lockedBuffer
 	h := startMountCheckingDaemon(t, &log)
-	h.srv.MountChecked(time.Time{}, nil)
+	h.daemon(t).MountChecked(time.Time{}, nil)
 	waitForLog(t, &log, `msg="mount check passed"`)
 	if got := h.run(t, containerRoot, "", "echo", "hi"); got != (result{stdout: "hi\n"}) {
 		t.Fatalf("got %+v, want it to run", got)
@@ -166,11 +228,11 @@ func TestMountCheckPassedServesCommands(t *testing.T) {
 func TestMountCheckPassedAfterAFailureServesCommandsAgain(t *testing.T) {
 	var log lockedBuffer
 	h := startMountCheckingDaemon(t, &log)
-	h.srv.MountChecked(time.Time{}, writableConfig(h))
+	h.daemon(t).MountChecked(time.Time{}, writableConfig(h))
 	if got := h.run(t, containerRoot, "", "echo", "hi"); got.code != protocol.ExitRejected {
 		t.Fatalf("got %+v, want it refused", got)
 	}
-	h.srv.MountChecked(time.Time{}, nil)
+	h.daemon(t).MountChecked(time.Time{}, nil)
 	if got := h.run(t, containerRoot, "", "echo", "hi"); got != (result{stdout: "hi\n"}) {
 		t.Fatalf("got %+v, want it to run again", got)
 	}
@@ -183,15 +245,15 @@ func TestMountCheckIsPendingAgainAfterARearm(t *testing.T) {
 	var log lockedBuffer
 	h := startMountCheckingDaemon(t, &log)
 	first := time.Now()
-	h.srv.MountChecked(first, nil)
+	h.daemon(t).MountChecked(first, nil)
 	if got := h.run(t, containerRoot, "", "echo", "hi"); got != (result{stdout: "hi\n"}) {
 		t.Fatalf("got %+v, want it to run once the check passed", got)
 	}
 	rearmed := first.Add(time.Second)
-	h.srv.MountRearmed(rearmed)
+	h.daemon(t).MountRearmed(rearmed)
 	refusedByMountCheck(t, h, protocol.ExitHostrunError, mountCheckPendingText)
 	waitForLog(t, &log, `msg="mount check pending: re-armed"`)
-	h.srv.MountChecked(rearmed, nil)
+	h.daemon(t).MountChecked(rearmed, nil)
 	if got := h.run(t, containerRoot, "", "echo", "hi"); got != (result{stdout: "hi\n"}) {
 		t.Fatalf("got %+v, want it to run once the check of the re-arm passed", got)
 	}
@@ -206,16 +268,16 @@ func TestMountCheckResultOfAnEarlierArmIsIgnored(t *testing.T) {
 	s := h.startSession(t)
 	first := time.Now()
 	rearmed := first.Add(time.Second)
-	h.srv.MountRearmed(rearmed)
-	h.srv.MountChecked(first, nil)
-	h.srv.MountChecked(first, writableConfig(h))
+	h.daemon(t).MountRearmed(rearmed)
+	h.daemon(t).MountChecked(first, nil)
+	h.daemon(t).MountChecked(first, writableConfig(h))
 	refusedByMountCheck(t, h, protocol.ExitHostrunError, mountCheckPendingText)
 	if strings.Contains(log.String(), "mount check failed") || strings.Contains(s.out.String(), mountCheckFailedNotice) {
 		t.Fatalf("a failure of an earlier arm was reported:\nlog:\n%s\nsession:\n%s", log.String(), s.out.String())
 	}
 
-	h.srv.MountChecked(rearmed, nil)
-	h.srv.MountRearmed(first)
+	h.daemon(t).MountChecked(rearmed, nil)
+	h.daemon(t).MountRearmed(first)
 	if got := h.run(t, containerRoot, "", "echo", "hi"); got != (result{stdout: "hi\n"}) {
 		t.Fatalf("got %+v, want it to run: the late re-arm is older than the passed check", got)
 	}
@@ -227,34 +289,36 @@ func TestMountCheckDoesNotRefuseAnArm(t *testing.T) {
 	var log lockedBuffer
 	h := startMountCheckingDaemon(t, &log)
 	h.arm(t, protocol.Arm{})
-	h.srv.MountChecked(time.Time{}, writableConfig(h))
+	h.daemon(t).MountChecked(time.Time{}, writableConfig(h))
 	h.arm(t, protocol.Arm{})
 }
 
 // A session older than the frame of a failed check takes an unknown frame
 // for an error, so it is sent none.
 func TestMountCheckFailureIsNotSentToAnOlderSession(t *testing.T) {
-	var log lockedBuffer
-	h := startMountCheckingDaemon(t, &log)
-	conn := h.serveRaw(t)
-	h.srv.MountChecked(time.Time{}, writableConfig(h))
-	waitForLog(t, &log, `msg="mount check failed: every command is refused"`)
-	if err := protocol.WriteFrame(conn, protocol.Frame{Type: protocol.FrameStanding}); err != nil {
-		t.Fatal(err)
-	}
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if f, err := protocol.ReadFrame(conn); err != nil || f.Type != protocol.FrameStandingList {
-		t.Fatalf("frame %v, err %v; want the standing list", f.Type, err)
-	}
-	_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-	if f, err := protocol.ReadFrame(conn); !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("frame %v, err %v; want none", f.Type, err)
-	}
+	forEachMode(t, func(t *testing.T, m mode) {
+		var log lockedBuffer
+		h := m.startMountChecking(t, &log)
+		conn := h.serveRaw(t)
+		failAttachCheck(t, h, writableConfig(h))
+		waitForLog(t, &log, `msg="mount check failed: every command is refused"`)
+		if err := protocol.WriteFrame(conn, protocol.Frame{Type: protocol.FrameStanding}); err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if f, err := protocol.ReadFrame(conn); err != nil || f.Type != protocol.FrameStandingList {
+			t.Fatalf("frame %v, err %v; want the standing list", f.Type, err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		if f, err := protocol.ReadFrame(conn); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("frame %v, err %v; want none", f.Type, err)
+		}
+	})
 }
 
 // A daemon that does not check mounts serves commands before any check.
 func TestWithoutMountCheckCommandsRun(t *testing.T) {
-	h := startDaemon(t, policy(t, echoOnly))
+	h := daemonMode.startDaemon(t, policy(t, echoOnly))
 	if got := h.run(t, containerRoot, "", "echo", "hi"); got != (result{stdout: "hi\n"}) {
 		t.Fatalf("got %+v, want it to run", got)
 	}
@@ -266,13 +330,13 @@ func TestWithoutMountCheckCommandsRun(t *testing.T) {
 func TestMountCheckFailureRefusesWaitingRequests(t *testing.T) {
 	var log lockedBuffer
 	h := startMountCheckingDaemon(t, &log)
-	h.srv.MountChecked(time.Time{}, nil)
+	h.daemon(t).MountChecked(time.Time{}, nil)
 	s := h.startSession(t)
 	current := h.ask(t, "touch", "marker")
 	s.waitFor(t, answerPromptText)
 	queued := h.ask(t, "touch", "queued")
 	s.waitFor(t, "\a")
-	h.srv.MountChecked(time.Time{}, writableConfig(h))
+	h.daemon(t).MountChecked(time.Time{}, writableConfig(h))
 	for ch, waiting := range map[<-chan result]string{current: waitingNoRule, queued: strings.Replace(waitingNoRule, "marker", "queued", 1)} {
 		got := awaitResult(t, ch)
 		if want := (result{code: protocol.ExitRejected, stderr: waiting + mountCheckWritableText}); got != want {
@@ -328,19 +392,22 @@ func assertNoFrameBeforeStandingList(t *testing.T, conn net.Conn) {
 // A session that said Hello before the check failed learns of the failure
 // as it starts serving the daemon, when it reads the frame.
 func TestMountCheckFailureIsSentAsASessionStartsServing(t *testing.T) {
-	var log lockedBuffer
-	h := startMountCheckingDaemon(t, &log)
-	failure := writableConfig(h)
-	conn := helloThenServe(t, h, func() { h.srv.MountChecked(time.Time{}, failure) }, protocol.Serve{MountCheck: true})
-	f, err := protocol.ReadFrame(conn)
-	var m protocol.MountCheckFailed
-	if err == nil && f.Type == protocol.FrameMountCheckFailed {
-		err = protocol.DecodeJSON(f, &m)
-	}
-	if err != nil || f.Type != protocol.FrameMountCheckFailed || m.Error != failure.Error() {
-		t.Fatalf("frame %v %q, err %v; want the failed check %q", f.Type, f.Payload, err, failure.Error())
-	}
-	assertNoFrameBeforeStandingList(t, conn)
+	forEachMode(t, func(t *testing.T, mo mode) {
+		var log lockedBuffer
+		h := mo.startMountChecking(t, &log)
+		h.listenApprovals(t)
+		failure := writableConfig(h)
+		conn := helloThenServe(t, h, func() { failAttachCheck(t, h, failure) }, protocol.Serve{MountCheck: true})
+		f, err := protocol.ReadFrame(conn)
+		var m protocol.MountCheckFailed
+		if err == nil && f.Type == protocol.FrameMountCheckFailed {
+			err = protocol.DecodeJSON(f, &m)
+		}
+		if err != nil || f.Type != protocol.FrameMountCheckFailed || m.Error != failure.Error() {
+			t.Fatalf("frame %v %q, err %v; want the failed check %q", f.Type, f.Payload, err, failure.Error())
+		}
+		assertNoFrameBeforeStandingList(t, conn)
+	})
 }
 
 // A session that does not read the frame of a failed check is sent none
@@ -350,7 +417,8 @@ func TestMountCheckFailureIsNotSentTwiceOrToAnOlderSession(t *testing.T) {
 	var log lockedBuffer
 	h := startMountCheckingDaemon(t, &log)
 	failure := writableConfig(h)
-	older := helloThenServe(t, h, func() { h.srv.MountChecked(time.Time{}, failure) }, protocol.Serve{Notices: true, Runs: true})
+	older := helloThenServe(t, h, func() { h.daemon(t).MountChecked(time.Time{}, failure) },
+		protocol.Serve{Notices: true, Runs: true})
 	assertNoFrameBeforeStandingList(t, older)
 	told := helloThenServe(t, h, func() {}, protocol.Serve{TakeOver: true, MountCheck: true})
 	assertNoFrameBeforeStandingList(t, told)

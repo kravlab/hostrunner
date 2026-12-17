@@ -1,4 +1,4 @@
-package main
+package serving
 
 import (
 	"context"
@@ -31,7 +31,7 @@ const (
 )
 
 // liveMountConfig is mountCheckConfig whose rules file also allows `touch`.
-func liveMountConfig(t *testing.T) serveConfig {
+func liveMountConfig(t *testing.T) Config {
 	t.Helper()
 	cfg := mountCheckConfig(t)
 	if err := os.WriteFile(cfg.RulesFile, []byte(touchRules), 0o600); err != nil {
@@ -43,8 +43,8 @@ func liveMountConfig(t *testing.T) serveConfig {
 // readOnlyFile mounts the host file source read-only in the container
 // workspace of cfg, under its base name, as a devcontainer does for a file
 // it keeps out of reach.
-func readOnlyFile(cfg serveConfig, source string) watch.Mount {
-	return watch.Mount{Source: source, Destination: cfg.containerWorkspace + "/" + filepath.Base(source), ReadOnly: true}
+func readOnlyFile(cfg Config, source string) watch.Mount {
+	return watch.Mount{Source: source, Destination: cfg.ContainerWorkspace + "/" + filepath.Base(source), ReadOnly: true}
 }
 
 // writable returns m mounted read-write.
@@ -66,7 +66,7 @@ func mountPoints(mounts ...watch.Mount) []watch.MountPoint {
 // armedContainer starts serve for cfg over rt, runs rt's container "c" with
 // mounts and returns once serve runs the commands its rules allow, past
 // its first mount check.
-func armedContainer(t *testing.T, cfg serveConfig, rt *watchtest.Runtime, mounts ...watch.Mount) {
+func armedContainer(t *testing.T, cfg Config, rt *watchtest.Runtime, mounts ...watch.Mount) {
 	t.Helper()
 	startServe(t, cfg, rt)
 	rt.SetMounts("c", mounts...)
@@ -80,13 +80,13 @@ func armedContainer(t *testing.T, cfg serveConfig, rt *watchtest.Runtime, mounts
 // refusal of a command because the container can write the host path
 // that lies suffix below its workspace: 126, naming the path in the
 // container, not the host's, and how to turn the check off.
-func requireRefusedAsWritable(t *testing.T, cfg serveConfig, code int, stderr, suffix string) {
+func requireRefusedAsWritable(t *testing.T, cfg Config, code int, stderr, suffix string) {
 	t.Helper()
-	if want := cfg.containerWorkspace + suffix; code != protocol.ExitRejected || !strings.Contains(stderr, want) {
+	if want := cfg.ContainerWorkspace + suffix; code != protocol.ExitRejected || !strings.Contains(stderr, want) {
 		t.Errorf("got %d, %q; want %d naming %s", code, stderr, protocol.ExitRejected, want)
 	}
-	if strings.Contains(stderr, cfg.workspace) {
-		t.Errorf("the refusal %q names the host workspace %s", stderr, cfg.workspace)
+	if strings.Contains(stderr, cfg.Workspace) {
+		t.Errorf("the refusal %q names the host workspace %s", stderr, cfg.Workspace)
 	}
 	if !strings.Contains(stderr, "mount_check: false in the host settings file, HOSTRUNNER_MOUNT_CHECK=false or --no-mount-check") {
 		t.Errorf("the refusal %q does not say how to turn the check off", stderr)
@@ -95,9 +95,9 @@ func requireRefusedAsWritable(t *testing.T, cfg serveConfig, code int, stderr, s
 
 // requireMarker fails the test unless the command `touch name` has run on
 // the host of cfg, or, with want false, unless it has not.
-func requireMarker(t *testing.T, cfg serveConfig, name string, want bool) {
+func requireMarker(t *testing.T, cfg Config, name string, want bool) {
 	t.Helper()
-	_, err := os.Stat(filepath.Join(cfg.workspace, name))
+	_, err := os.Stat(filepath.Join(cfg.Workspace, name))
 	if got := err == nil; got != want {
 		t.Fatalf("%s exists on the host: %v (%v); want %v", name, got, err, want)
 	}
@@ -113,15 +113,15 @@ func requireMarker(t *testing.T, cfg serveConfig, name string, want bool) {
 func TestServeWatchRefusesRequestsOnceALiveMountCanWriteTheConfig(t *testing.T) {
 	tests := []struct {
 		name   string
-		adjust func(cfg *serveConfig)
-		mounts func(cfg serveConfig) []watch.Mount
+		adjust func(cfg *Config)
+		mounts func(cfg Config) []watch.Mount
 		after  func(mounts []watch.Mount) []watch.MountPoint // the live mount table once it changed
 		want   string                                        // the container path the refusal names, under the container workspace
 	}{
 		{
 			name:   "the .devcontainer mount dropped",
-			adjust: func(*serveConfig) {},
-			mounts: func(cfg serveConfig) []watch.Mount {
+			adjust: func(*Config) {},
+			mounts: func(cfg Config) []watch.Mount {
 				return []watch.Mount{workspaceMount(cfg), readOnlyDevcontainer(cfg)}
 			},
 			after: func(mounts []watch.Mount) []watch.MountPoint { return mountPoints(mounts[0]) },
@@ -129,8 +129,8 @@ func TestServeWatchRefusesRequestsOnceALiveMountCanWriteTheConfig(t *testing.T) 
 		},
 		{
 			name:   "the .devcontainer mount turned read-write",
-			adjust: func(*serveConfig) {},
-			mounts: func(cfg serveConfig) []watch.Mount {
+			adjust: func(*Config) {},
+			mounts: func(cfg Config) []watch.Mount {
 				return []watch.Mount{workspaceMount(cfg), readOnlyDevcontainer(cfg)}
 			},
 			after: func(mounts []watch.Mount) []watch.MountPoint {
@@ -140,10 +140,10 @@ func TestServeWatchRefusesRequestsOnceALiveMountCanWriteTheConfig(t *testing.T) 
 		},
 		{
 			name: "the mount of a rules file outside it dropped",
-			adjust: func(cfg *serveConfig) {
-				cfg.RulesFile = moveFile(t, cfg.RulesFile, filepath.Join(cfg.workspace, "rules.yaml"))
+			adjust: func(cfg *Config) {
+				cfg.RulesFile = moveFile(t, cfg.RulesFile, filepath.Join(cfg.Workspace, "rules.yaml"))
 			},
-			mounts: func(cfg serveConfig) []watch.Mount {
+			mounts: func(cfg Config) []watch.Mount {
 				return []watch.Mount{workspaceMount(cfg), readOnlyDevcontainer(cfg), readOnlyFile(cfg, cfg.RulesFile)}
 			},
 			after: func(mounts []watch.Mount) []watch.MountPoint { return mountPoints(mounts[:2]...) },
@@ -151,10 +151,10 @@ func TestServeWatchRefusesRequestsOnceALiveMountCanWriteTheConfig(t *testing.T) 
 		},
 		{
 			name: "the mount of a rules file outside it turned read-write",
-			adjust: func(cfg *serveConfig) {
-				cfg.RulesFile = moveFile(t, cfg.RulesFile, filepath.Join(cfg.workspace, "rules.yaml"))
+			adjust: func(cfg *Config) {
+				cfg.RulesFile = moveFile(t, cfg.RulesFile, filepath.Join(cfg.Workspace, "rules.yaml"))
 			},
-			mounts: func(cfg serveConfig) []watch.Mount {
+			mounts: func(cfg Config) []watch.Mount {
 				return []watch.Mount{workspaceMount(cfg), readOnlyDevcontainer(cfg), readOnlyFile(cfg, cfg.RulesFile)}
 			},
 			after: func(mounts []watch.Mount) []watch.MountPoint {
@@ -164,13 +164,13 @@ func TestServeWatchRefusesRequestsOnceALiveMountCanWriteTheConfig(t *testing.T) 
 		},
 		{
 			name: "the mount of a workspace settings file outside it dropped",
-			adjust: func(cfg *serveConfig) {
-				cfg.workspaceSettings = filepath.Join(cfg.workspace, "hostrunner.yaml")
+			adjust: func(cfg *Config) {
+				cfg.workspaceSettings = filepath.Join(cfg.Workspace, "hostrunner.yaml")
 				if err := os.WriteFile(cfg.workspaceSettings, nil, 0o600); err != nil {
 					t.Fatal(err)
 				}
 			},
-			mounts: func(cfg serveConfig) []watch.Mount {
+			mounts: func(cfg Config) []watch.Mount {
 				return []watch.Mount{workspaceMount(cfg), readOnlyDevcontainer(cfg), readOnlyFile(cfg, cfg.workspaceSettings)}
 			},
 			after: func(mounts []watch.Mount) []watch.MountPoint { return mountPoints(mounts[:2]...) },
@@ -214,7 +214,9 @@ func TestServeWatchRefusesAWritableMountOfAProtectedDirectoryElsewhere(t *testin
 	}
 	rt.SetMountTable("c", mountPoints(ws, dc, elsewhere)...)
 	code, stderr := runServedOutput(cfg, "touch", "marker")
-	if code != protocol.ExitRejected || !strings.Contains(stderr, "/mnt/config") || strings.Contains(stderr, cfg.workspace) {
+	if code != protocol.ExitRejected ||
+		!strings.Contains(stderr, "/mnt/config") ||
+		strings.Contains(stderr, cfg.Workspace) {
 		t.Errorf("got %d, %q; want %d naming /mnt/config, not the host workspace", code, stderr, protocol.ExitRejected)
 	}
 	requireMarker(t, cfg, "marker", false)
@@ -267,12 +269,12 @@ func (r *tableSwapRuntime) count() int {
 
 // startServeOn runs serve --watch of cfg over rt, which any runtime may
 // be, until the test ends, once its sockets accept connections.
-func startServeOn(t *testing.T, cfg serveConfig, rt watch.Runtime) {
+func startServeOn(t *testing.T, cfg Config, rt watch.Runtime) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	exited := make(chan struct{})
 	go func() {
-		_ = serve(ctx, cfg, slog.New(slog.DiscardHandler), []watch.Runtime{rt})
+		_ = Serve(ctx, cfg, slog.New(slog.DiscardHandler), []watch.Runtime{rt})
 		close(exited)
 	}()
 	t.Cleanup(func() {
@@ -404,8 +406,8 @@ func TestServeWatchRefusesRequestsWhileTheLiveMountTableCannotBeRead(t *testing.
 		if code != protocol.ExitRejected || !strings.Contains(stderr, "the daemon cannot read the mounts of the container c to check them") {
 			t.Errorf("%q: got %d, %q; want %d, the mounts unreadable", argv, code, stderr, protocol.ExitRejected)
 		}
-		if strings.Contains(stderr, cfg.workspace) {
-			t.Errorf("%q: the refusal %q names the host workspace %s", argv, stderr, cfg.workspace)
+		if strings.Contains(stderr, cfg.Workspace) {
+			t.Errorf("%q: the refusal %q names the host workspace %s", argv, stderr, cfg.Workspace)
 		}
 	}
 	requireMarker(t, cfg, "marker", false)
@@ -422,17 +424,17 @@ func TestServeWatchRefusesRequestsWhileTheLiveMountTableCannotBeRead(t *testing.
 func TestServeWatchChecksARestartedContainerByItsNewProcess(t *testing.T) {
 	tests := []struct {
 		name     string
-		restart  func(cfg serveConfig, rt *watchtest.Runtime) // between the stop and the start
+		restart  func(cfg Config, rt *watchtest.Runtime) // between the stop and the start
 		wantCode int
 	}{
 		{
 			name:     "with the mounts it had",
-			restart:  func(serveConfig, *watchtest.Runtime) {},
+			restart:  func(Config, *watchtest.Runtime) {},
 			wantCode: 0,
 		},
 		{
 			name: "with mounts that can write its config",
-			restart: func(cfg serveConfig, rt *watchtest.Runtime) {
+			restart: func(cfg Config, rt *watchtest.Runtime) {
 				rt.SetMounts("c", workspaceMount(cfg))
 				rt.SetMountTable("c", mountPoints(workspaceMount(cfg))...)
 			},
@@ -490,7 +492,7 @@ type humanSession struct {
 
 // startHumanSession starts an approval session for the daemon of cfg and
 // waits until it serves it; it ends with the test.
-func startHumanSession(t *testing.T, cfg serveConfig) *humanSession {
+func startHumanSession(t *testing.T, cfg Config) *humanSession {
 	t.Helper()
 	pr, pw := io.Pipe()
 	s := &humanSession{in: pw, out: &logBuffer{}}
@@ -545,7 +547,7 @@ type servedResult struct {
 
 // askServed runs argv with --ask in the container workspace of cfg's serve
 // in the background; the result arrives on the channel.
-func askServed(cfg serveConfig, argv ...string) <-chan servedResult {
+func askServed(cfg Config, argv ...string) <-chan servedResult {
 	ch := make(chan servedResult, 1)
 	go func() {
 		code, stderr := runServedOutput(cfg, append([]string{"--ask"}, argv...)...)
@@ -619,10 +621,10 @@ func TestServeWatchChecksTheRepeatsOfAStandingApproval(t *testing.T) {
 	if got := awaitServed(t, ch); got.code != 0 {
 		t.Fatalf("got %d, %q; want the approved command to run", got.code, got.stderr)
 	}
-	s.waitFor(t, "approved as standing (until the daemon stops) · run ")
+	s.waitFor(t, "approved as standing (until hostrunner stops for this devcontainer) · run ")
 	s.waitFor(t, " ──\n")
 	requireMarker(t, cfg, "marker", true)
-	if err := os.Remove(filepath.Join(cfg.workspace, "marker")); err != nil {
+	if err := os.Remove(filepath.Join(cfg.Workspace, "marker")); err != nil {
 		t.Fatal(err)
 	}
 

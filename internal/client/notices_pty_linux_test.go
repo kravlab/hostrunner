@@ -14,6 +14,10 @@ import (
 	"github.com/kravlab/hostrunner/internal/protocol"
 )
 
+// The tests of this file have no mode: they run a session on a terminal
+// against a fake daemon, and test only how the session prints a notice
+// over a command typed in part.
+
 // openTerminal opens a pseudo-terminal and returns its two sides: the
 // terminal, which a session reads the human from, and the side the test
 // types on. Both are closed when the test ends. A system that cannot open

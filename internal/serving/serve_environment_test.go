@@ -1,4 +1,4 @@
-package main
+package serving
 
 import (
 	"bytes"
@@ -16,11 +16,11 @@ import (
 
 // printenvConfig is the config of a serve without watch whose rules allow
 // printenv.
-func printenvConfig(t *testing.T) serveConfig {
+func printenvConfig(t *testing.T) Config {
 	t.Helper()
 	cfg := watchConfig(t)
 	cfg.watch = false
-	cfg.RulesFile = filepath.Join(cfg.workspace, "hostrun.yaml")
+	cfg.RulesFile = filepath.Join(cfg.Workspace, "hostrun.yaml")
 	if err := os.WriteFile(cfg.RulesFile, []byte("rules:\n  - command: printenv\n    args: any\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -37,7 +37,15 @@ func TestServeRunsCommandsWithTheGivenEnvironment(t *testing.T) {
 	tr := transport.Unix{Path: cfg.socket}
 	printenv := func(name string) (string, int) {
 		var stdout bytes.Buffer
-		code := client.Run(context.Background(), tr, []string{"printenv", name}, cfg.containerWorkspace, strings.NewReader(""), &stdout, io.Discard)
+		code := client.Run(
+			context.Background(),
+			tr,
+			[]string{"printenv", name},
+			cfg.ContainerWorkspace,
+			strings.NewReader(""),
+			&stdout,
+			io.Discard,
+		)
 		return stdout.String(), code
 	}
 

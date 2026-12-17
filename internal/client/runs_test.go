@@ -34,24 +34,29 @@ const durationPattern = `(\d+\.\ds|\d+m\d\ds|\d+h\d\dm)`
 // The container gets the command's output and exit code as without a
 // session, and the daemon log gains none of the output.
 func TestAnApprovedRunIsSummarised(t *testing.T) {
-	var log lockedBuffer
-	h := startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoAlone))
-	s := h.startSession(t)
-	// The output is not in the argv, which the log holds.
-	ch := h.ask(t, "sh", "-c", "echo out$((6*7)); echo out$((6*7)); echo err$((6*7)) >&2; exit 3")
-	s.waitFor(t, answerPromptText)
-	s.answer(t, "o")
-	got := awaitResult(t, ch)
-	want := result{code: 3, stdout: "out42\nout42\n", stderr: "hostrun: waiting for approval on the host: no rule allows \"sh -c\"\nhostrun: approved on the host: this request only\nerr42\n"}
-	if got != want {
-		t.Fatalf("got %+v, want %+v", got, want)
-	}
-	s.waitFor(t, "approved once · run 1\n")
-	s.waitForMatch(t, regexp.QuoteMeta(`── run 1 · sh -c 'echo out$((6*7)); echo out$((6*7)); echo err$((6*7)) >&2; exit 3' · exit 3 · `)+durationPattern+` · 3 lines ──\n`)
-	waitForLog(t, &log, `msg="command finished"`)
-	if strings.Contains(log.String(), "out42") || strings.Contains(log.String(), "err42") {
-		t.Fatalf("the daemon log holds the command's output:\n%s", log.String())
-	}
+	forEachMode(t, func(t *testing.T, m mode) {
+		var log lockedBuffer
+		h := m.startLoggingDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), policy(t, echoAlone))
+		s := h.startSession(t)
+		// The output is not in the argv, which the log holds.
+		ch := h.ask(t, "sh", "-c", "echo out$((6*7)); echo out$((6*7)); echo err$((6*7)) >&2; exit 3")
+		s.waitFor(t, answerPromptText)
+		s.answer(t, "o")
+		got := awaitResult(t, ch)
+		want := result{code: 3, stdout: "out42\nout42\n", stderr: "hostrun: waiting for approval on the host: " +
+			"no rule allows \"sh -c\"\nhostrun: approved on the host: this request only\nerr42\n"}
+		if got != want {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+		s.waitFor(t, "approved once · run 1\n")
+		s.waitForMatch(t, regexp.QuoteMeta(
+			`── run 1 · sh -c 'echo out$((6*7)); echo out$((6*7)); echo err$((6*7)) >&2; exit 3' · exit 3 · `)+
+			durationPattern+` · 3 lines ──\n`)
+		waitForLog(t, &log, `msg="command finished"`)
+		if strings.Contains(log.String(), "out42") || strings.Contains(log.String(), "err42") {
+			t.Fatalf("the daemon log holds the command's output:\n%s", log.String())
+		}
+	})
 }
 
 // summaryPattern matches the summary line of run n of argvLine, as the
@@ -63,24 +68,26 @@ func summaryPattern(n int, argvLine, outcome, lines string) string {
 // Runs are numbered 1, 2, 3… apart from requests: a refused request gets
 // no run.
 func TestRunNumbersAreApartFromRequestNumbers(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
-	s := h.startSession(t)
-	ch := h.ask(t, "touch", "refused")
-	s.waitFor(t, "── request 1 ──")
-	s.waitFor(t, answerPromptText)
-	s.refuse(t)
-	awaitResult(t, ch)
-	for i, name := range []string{"first", "second"} {
-		ch := h.ask(t, "touch", name)
-		s.waitFor(t, fmt.Sprintf("── request %d ──", i+2))
+	forEachMode(t, func(t *testing.T, m mode) {
+		h := m.startDaemon(t, policy(t, echoAlone))
+		s := h.startSession(t)
+		ch := h.ask(t, "touch", "refused")
+		s.waitFor(t, "── request 1 ──")
 		s.waitFor(t, answerPromptText)
-		s.answer(t, "o")
-		if got := awaitResult(t, ch); got.code != 0 {
-			t.Fatalf("got %+v, want it approved", got)
+		s.refuse(t)
+		awaitResult(t, ch)
+		for i, name := range []string{"first", "second"} {
+			ch := h.ask(t, "touch", name)
+			s.waitFor(t, fmt.Sprintf("── request %d ──", i+2))
+			s.waitFor(t, answerPromptText)
+			s.answer(t, "o")
+			if got := awaitResult(t, ch); got.code != 0 {
+				t.Fatalf("got %+v, want it approved", got)
+			}
+			s.waitFor(t, fmt.Sprintf("approved once · run %d\n", i+1))
+			s.waitForMatch(t, summaryPattern(i+1, "touch "+name, "exit 0", "0 lines"))
 		}
-		s.waitFor(t, fmt.Sprintf("approved once · run %d\n", i+1))
-		s.waitForMatch(t, summaryPattern(i+1, "touch "+name, "exit 0", "0 lines"))
-	}
+	})
 }
 
 // startRunsFake starts a fake daemon that reports approved runs and a
@@ -196,96 +203,106 @@ func TestASessionSaysADaemonWithoutRunsSendsNoRunOutput(t *testing.T) {
 	}
 }
 
-// A daemon that reports approved runs says so; the session says nothing
-// of run output.
+// A daemon, or in perRequestMode a hub, that reports approved runs says
+// so; the session says nothing of run output.
 func TestASessionOfADaemonWithRunsSaysNothingOfThem(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
-	s := h.startSession(t)
-	if out := s.out.String(); strings.Contains(out, "no run output") {
-		t.Fatalf("the session printed %q", out)
-	}
+	forEachMode(t, func(t *testing.T, m mode) {
+		h := m.startDaemon(t, policy(t, echoAlone))
+		s := h.startSession(t)
+		if out := s.out.String(); strings.Contains(out, "no run output") {
+			t.Fatalf("the session printed %q", out)
+		}
+	})
 }
 
 // A session that does not ask for approved runs, as one older than them,
 // gets no run frames: the next frame after an answer's answers what it
 // asks next, and none follows.
 func TestRunFramesAreNotSentToAnOlderSession(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
-	conn := h.serveRaw(t)
-	ch := h.ask(t, "sh", "-c", "echo hi")
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	f, err := protocol.ReadFrame(conn)
-	var req protocol.ApprovalRequest
-	if err != nil || f.Type != protocol.FrameApprovalRequest || protocol.DecodeJSON(f, &req) != nil {
-		t.Fatalf("frame %v, err %v; want the request", f.Type, err)
-	}
-	sendFrame(t, conn, protocol.FrameAnswer, protocol.Answer{ID: req.ID, Scope: protocol.ScopeOnce})
-	if f, err := protocol.ReadFrame(conn); err != nil || f.Type != protocol.FrameAnswered {
-		t.Fatalf("frame %v, err %v; want the answer confirmed", f.Type, err)
-	}
-	if got := awaitResult(t, ch); got.code != 0 || got.stdout != "hi\n" {
-		t.Fatalf("got %+v, want the approved command's output", got)
-	}
-	if err := protocol.WriteFrame(conn, protocol.Frame{Type: protocol.FrameStanding}); err != nil {
-		t.Fatal(err)
-	}
-	if f, err := protocol.ReadFrame(conn); err != nil || f.Type != protocol.FrameStandingList {
-		t.Fatalf("frame %v, err %v; want the standing list", f.Type, err)
-	}
-	_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-	if f, err := protocol.ReadFrame(conn); !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("frame %v, err %v; want none", f.Type, err)
-	}
+	forEachMode(t, func(t *testing.T, m mode) {
+		h := m.startDaemon(t, policy(t, echoAlone))
+		conn := h.serveRaw(t)
+		ch := h.ask(t, "sh", "-c", "echo hi")
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		f, err := protocol.ReadFrame(conn)
+		var req protocol.ApprovalRequest
+		if err != nil || f.Type != protocol.FrameApprovalRequest || protocol.DecodeJSON(f, &req) != nil {
+			t.Fatalf("frame %v, err %v; want the request", f.Type, err)
+		}
+		sendFrame(t, conn, protocol.FrameAnswer, protocol.Answer{ID: req.ID, Scope: protocol.ScopeOnce})
+		if f, err := protocol.ReadFrame(conn); err != nil || f.Type != protocol.FrameAnswered {
+			t.Fatalf("frame %v, err %v; want the answer confirmed", f.Type, err)
+		}
+		if got := awaitResult(t, ch); got.code != 0 || got.stdout != "hi\n" {
+			t.Fatalf("got %+v, want the approved command's output", got)
+		}
+		if err := protocol.WriteFrame(conn, protocol.Frame{Type: protocol.FrameStanding}); err != nil {
+			t.Fatal(err)
+		}
+		if f, err := protocol.ReadFrame(conn); err != nil || f.Type != protocol.FrameStandingList {
+			t.Fatalf("frame %v, err %v; want the standing list", f.Type, err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		if f, err := protocol.ReadFrame(conn); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("frame %v, err %v; want none", f.Type, err)
+		}
+	})
 }
 
 // Commands the rules allow, with --ask or without, and dry runs are not
 // approved runs: the session shows none of them, and numbers the next
 // approved run 1.
 func TestOnlyApprovedRunsAreShown(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
-	s := h.startSession(t)
-	for _, argv := range [][]string{{"echo", "plain"}, {"--ask", "echo", "asked"}, {"--dry-run", "echo", "probed"}, {"--dry-run", "touch", "probed"}} {
-		h.run(t, containerRoot, "", argv...)
-	}
-	ch := h.ask(t, "touch", "marker")
-	s.waitFor(t, answerPromptText)
-	s.answer(t, "o")
-	awaitResult(t, ch)
-	s.waitFor(t, "approved once · run 1\n")
-	s.waitForMatch(t, summaryPattern(1, "touch marker", "exit 0", "0 lines"))
-	time.Sleep(50 * time.Millisecond)
-	if n := strings.Count(s.out.String(), "── run "); n != 1 {
-		t.Fatalf("the session printed %d summaries, want 1:\n%s", n, s.out.String())
-	}
+	forEachMode(t, func(t *testing.T, m mode) {
+		h := m.startDaemon(t, policy(t, echoAlone))
+		s := h.startSession(t)
+		for _, argv := range [][]string{
+			{"echo", "plain"}, {"--ask", "echo", "asked"}, {"--dry-run", "echo", "probed"}, {"--dry-run", "touch", "probed"},
+		} {
+			h.run(t, containerRoot, "", argv...)
+		}
+		ch := h.ask(t, "touch", "marker")
+		s.waitFor(t, answerPromptText)
+		s.answer(t, "o")
+		awaitResult(t, ch)
+		s.waitFor(t, "approved once · run 1\n")
+		s.waitForMatch(t, summaryPattern(1, "touch marker", "exit 0", "0 lines"))
+		time.Sleep(50 * time.Millisecond)
+		if n := strings.Count(s.out.String(), "── run "); n != 1 {
+			t.Fatalf("the session printed %d summaries, want 1:\n%s", n, s.out.String())
+		}
+	})
 }
 
 // The run of an "add a rule" answer is an approved run; later runs the new
 // rule allows are not.
 func TestAnAddedRulesRunIsShown(t *testing.T) {
-	h := startRulesDaemon(t, slog.New(slog.DiscardHandler), echoAlone, false)
-	s := h.startSession(t)
-	ch := h.ask(t, "touch", "marker")
-	s.addRule(t)
-	if got := awaitResult(t, ch); got.code != 0 {
-		t.Fatalf("got %+v, want it run under the new rule", got)
-	}
-	s.waitFor(t, "approved under the new rule · run 1\n")
-	s.waitForMatch(t, summaryPattern(1, "touch marker", "exit 0", "0 lines"))
-	if got := h.run(t, containerRoot, "", "touch", "marker"); got.code != 0 {
-		t.Fatalf("got %+v, want the new rule to allow it", got)
-	}
-	ch = h.ask(t, "touch", "other")
-	s.waitFor(t, answerPromptText)
-	s.answer(t, "o")
-	awaitResult(t, ch)
-	s.waitFor(t, "approved once · run 2\n")
+	forEachMode(t, func(t *testing.T, m mode) {
+		h := m.startRulesDaemon(t, slog.New(slog.DiscardHandler), echoAlone, false)
+		s := h.startSession(t)
+		ch := h.ask(t, "touch", "marker")
+		s.addRule(t)
+		if got := awaitResult(t, ch); got.code != 0 {
+			t.Fatalf("got %+v, want it run under the new rule", got)
+		}
+		s.waitFor(t, "approved under the new rule · run 1\n")
+		s.waitForMatch(t, summaryPattern(1, "touch marker", "exit 0", "0 lines"))
+		if got := h.run(t, containerRoot, "", "touch", "marker"); got.code != 0 {
+			t.Fatalf("got %+v, want the new rule to allow it", got)
+		}
+		ch = h.ask(t, "touch", "other")
+		s.waitFor(t, answerPromptText)
+		s.answer(t, "o")
+		awaitResult(t, ch)
+		s.waitFor(t, "approved once · run 2\n")
+	})
 }
 
 // A run that never starts after its approval ends with a failure to
 // start: a start that fails (its program gone meanwhile), or a check that
 // refuses it when it is checked again (its directory gone meanwhile).
 func TestARunThatNeverStartsIsSummarised(t *testing.T) {
-	for _, tt := range []struct {
+	tests := []struct {
 		name, cwd, argvLine string
 		argv                []string
 		remove              string // made before asking, removed before answering
@@ -302,36 +319,39 @@ func TestARunThatNeverStartsIsSummarised(t *testing.T) {
 			want:    result{code: protocol.ExitRejected, stderr: waitingNoRule + "hostrun: approved on the host: this request only\nhostrun: working directory " + containerRoot + "/gone is not available on the host\n"},
 			outcome: "not started: working directory " + containerRoot + "/gone is not available on the host",
 		},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			h := startDaemon(t, policy(t, echoAlone))
-			path := filepath.Join(h.hostRoot, tt.remove)
-			if err := os.Mkdir(path, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if tt.remove == "run.sh" {
-				if err := os.Remove(path); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(path, []byte("#!/bin/sh\necho ran\n"), 0o755); err != nil {
-					t.Fatal(err)
-				}
-			}
-			s := h.startSession(t)
-			ch := make(chan result, 1)
-			go func() { ch <- h.run(t, tt.cwd, "", append([]string{"--ask"}, tt.argv...)...) }()
-			s.waitFor(t, answerPromptText)
-			if err := os.RemoveAll(path); err != nil {
-				t.Fatal(err)
-			}
-			s.answer(t, "o")
-			if got := awaitResult(t, ch); got != tt.want {
-				t.Fatalf("got %+v, want %+v", got, tt.want)
-			}
-			s.waitFor(t, "approved once · run 1\n")
-			s.waitForMatch(t, summaryPattern(1, tt.argvLine, tt.outcome, "0 lines"))
-		})
 	}
+	forEachMode(t, func(t *testing.T, m mode) {
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				h := m.startDaemon(t, policy(t, echoAlone))
+				path := filepath.Join(h.hostRoot, tt.remove)
+				if err := os.Mkdir(path, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if tt.remove == "run.sh" {
+					if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(path, []byte("#!/bin/sh\necho ran\n"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				s := h.startSession(t)
+				ch := make(chan result, 1)
+				go func() { ch <- h.run(t, tt.cwd, "", append([]string{"--ask"}, tt.argv...)...) }()
+				s.waitFor(t, answerPromptText)
+				if err := os.RemoveAll(path); err != nil {
+					t.Fatal(err)
+				}
+				s.answer(t, "o")
+				if got := awaitResult(t, ch); got != tt.want {
+					t.Fatalf("got %+v, want %+v", got, tt.want)
+				}
+				s.waitFor(t, "approved once · run 1\n")
+				s.waitForMatch(t, summaryPattern(1, tt.argvLine, tt.outcome, "0 lines"))
+			})
+		}
+	})
 }
 
 // askStreaming runs hostrun --ask argv on h until ctx ends, and returns
@@ -352,26 +372,28 @@ func (h harness) askStreaming(t *testing.T, ctx context.Context, argv ...string)
 // An approved run cancelled because its client went away says so in its
 // summary; the client exits as when interrupted.
 func TestARunCancelledForItsClientIsSummarised(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
-	s := h.startSession(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	line, ch := h.askStreaming(t, ctx, "sh", "-c", "echo started; exec sleep 60")
-	s.waitFor(t, answerPromptText)
-	s.answer(t, "o")
-	<-line
-	cancel()
-	if got := awaitResult(t, ch); got.code != exitInterrupted {
-		t.Fatalf("got %+v, want it interrupted", got)
-	}
-	s.waitFor(t, "approved once · run 1\n")
-	s.waitForMatch(t, summaryPattern(1, "sh -c 'echo started; exec sleep 60'", "cancelled: client gone", "1 line"))
+	forEachMode(t, func(t *testing.T, m mode) {
+		h := m.startDaemon(t, policy(t, echoAlone))
+		s := h.startSession(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		line, ch := h.askStreaming(t, ctx, "sh", "-c", "echo started; exec sleep 60")
+		s.waitFor(t, answerPromptText)
+		s.answer(t, "o")
+		<-line
+		cancel()
+		if got := awaitResult(t, ch); got.code != exitInterrupted {
+			t.Fatalf("got %+v, want it interrupted", got)
+		}
+		s.waitFor(t, "approved once · run 1\n")
+		s.waitForMatch(t, summaryPattern(1, "sh -c 'echo started; exec sleep 60'", "cancelled: client gone", "1 line"))
+	})
 }
 
 // An approved run cancelled because the daemon stops says so in its
 // summary, before the session says the daemon ended.
 func TestARunCancelledForTheDaemonStoppingIsSummarised(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
+	h := daemonMode.startDaemon(t, policy(t, echoAlone))
 	s := h.startSession(t)
 	line, ch := h.askStreaming(t, context.Background(), "sh", "-c", "echo started; exec sleep 60")
 	s.waitFor(t, answerPromptText)
@@ -435,7 +457,7 @@ func (o *pausedOutput) pause() (blocked <-chan struct{}, resume func()) {
 // than a session is given for other frames, and the run's container gets
 // all of its output at full speed.
 func TestASessionFallingBehindLosesOutputNotItsConnection(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
+	h := daemonMode.startDaemon(t, policy(t, echoAlone))
 	out := &pausedOutput{lockedBuffer: &lockedBuffer{}}
 	s := launchSessionTo(t, approval.Config{Socket: h.approvalSocket}, out.lockedBuffer, out)
 	s.waitFor(t, "waiting for requests")

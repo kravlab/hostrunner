@@ -4,7 +4,7 @@
 // config_file and devcontainer_id, each optional, checked as package
 // selector checks them); and what tunes stop, restart and
 // approve: where they look for daemons, how long they wait for one to
-// stop, and how many tail lines approve shows.
+// stop (as up does), and how many tail lines approve shows.
 //
 // Each key comes from the highest source that sets it (ADR 0008): the
 // command's flags (Flags), the HOSTRUNNER_* variables, the workspace
@@ -71,16 +71,17 @@ type Settings struct {
 	// for what remains of it then. Up's own, not passed to the daemon.
 	ReadyTimeout time.Duration
 	// Process (process) is whether up starts the daemon in a process of its
-	// own (ProcessOwn) or adds it to the shared process of its build
-	// (ProcessShared, the default); the daemon takes it too, to compare it
-	// with the one the arm carries.
+	// own (ProcessOwn), adds it to the shared process of its build
+	// (ProcessShared, the default) or keeps no daemon (ProcessPerRequest);
+	// the daemon takes it too, to compare it with the one the arm carries.
 	Process Process
 	// RuntimeRoot (runtime_root) is where stop, restart and approve look
 	// for daemons' runtime directories; empty when no source gives one
 	// and XDG_RUNTIME_DIR is unset.
 	RuntimeRoot string
-	// StopTimeout (stop_timeout) is how long stop and restart wait for a
-	// daemon to close its sockets once it has stopped.
+	// StopTimeout (stop_timeout) is how long stop, restart and up wait for
+	// a daemon to close its sockets once it has stopped; up also bounds
+	// the stop and removal of an activation socket it installed with it.
 	StopTimeout time.Duration
 	// ApproveTailLines (approve_tail_lines) is how many of an approved
 	// run's last lines of output approve shows under its summary; 0 shows
@@ -104,15 +105,18 @@ type Settings struct {
 	DevcontainerID string
 }
 
-// Process is the value of the setting process: where up runs the daemon.
+// Process is the value of the setting process: where up runs the daemon,
+// or that no daemon is kept and each request gets a process of its own.
 type Process string
 
 // The values of the setting process: ProcessOwn starts a daemon in a
 // process of its own, ProcessShared adds it to the shared process of its
-// build.
+// build, ProcessPerRequest keeps no daemon: each request runs in a process
+// of its own.
 const (
-	ProcessOwn    Process = "own"
-	ProcessShared Process = "shared"
+	ProcessOwn        Process = "own"
+	ProcessShared     Process = "shared"
+	ProcessPerRequest Process = "per-request"
 )
 
 // Resolved is what resolving settings found: the Settings and, besides
@@ -135,6 +139,9 @@ type Resolved struct {
 // RulesFileKey is the name of the key rules_file, which resolve treats
 // apart from the others: only it has a default that depends on files.
 const RulesFileKey = "rules_file"
+
+// RereadKey is the name of the key reread.
+const RereadKey = "reread"
 
 // mountCheckKey is the name of the key mount_check, which restart also
 // takes and the refusals of a failed mount check name (see
@@ -191,12 +198,11 @@ const DefaultStopTimeout = 10 * time.Second
 const DefaultApproveTailLines = 3
 
 // flagDefaults are the defaults the flags' help shows, those of
-// defaults, DefaultStopTimeout and the keys' own (def): --runtime-root,
-// whose default depends on XDG_RUNTIME_DIR, and --rules-file, whose
-// default depends on the workspace, name theirs in their usage instead.
+// defaults and the keys' own (def): --runtime-root, whose default
+// depends on XDG_RUNTIME_DIR, and --rules-file, whose default depends on
+// the workspace, name theirs in their usage instead.
 func flagDefaults() Settings {
 	s := defaults("")
-	s.StopTimeout = DefaultStopTimeout
 	applyDefs(&s, keys)
 	return s
 }
@@ -295,14 +301,15 @@ const (
 	scopeDaemon      scope = iota // serve, and up, which resolves it and passes it to serve
 	scopeUp                       // up alone: it tunes up, not the daemon
 	scopeRuntimeRoot              // stop, restart and approve
-	scopeStop                     // stop and restart
+	scopeStop                     // stop, restart and up
 	scopeApprove                  // approve alone
 )
 
 // commonOnly says whether only the common part of the host settings file
 // may set the keys of s: their commands (stop, restart, approve) know no
 // workspace when they read them (ADR 0008), so the workspace settings file
-// and a workspace section refuse them.
+// and a workspace section refuse them, also to up, which takes
+// stop_timeout too.
 func (s scope) commonOnly() bool {
 	return s == scopeRuntimeRoot || s == scopeStop || s == scopeApprove
 }
@@ -408,7 +415,7 @@ var keys = []key{
 		field: func(s *Settings) any { return &s.Grace },
 	},
 	{
-		name: "reread", kind: kindBool, scope: scopeDaemon,
+		name: RereadKey, kind: kindBool, scope: scopeDaemon,
 		usage: "reread the rules file by itself once it changes",
 		field: func(s *Settings) any { return &s.Reread },
 	},
@@ -461,9 +468,10 @@ var keys = []key{
 	},
 	{
 		name: processKey, kind: kindChoice, scope: scopeDaemon, outsideAllow: true,
-		values: []string{string(ProcessOwn), string(ProcessShared)},
-		usage:  "whether the daemon runs in a process of its own or in the shared process of its build",
-		field:  func(s *Settings) any { return &s.Process },
+		values: []string{string(ProcessOwn), string(ProcessShared), string(ProcessPerRequest)},
+		usage: "whether the daemon runs in a process of its own or in the shared process of its build, " +
+			"or no daemon is kept and each request runs in a process of its own",
+		field: func(s *Settings) any { return &s.Process },
 	},
 	{
 		name: "runtime_root", kind: kindAbsPath, scope: scopeRuntimeRoot,
@@ -474,6 +482,7 @@ var keys = []key{
 		name: "stop_timeout", kind: kindDuration, scope: scopeStop,
 		usage: "how long to wait for a stopped daemon to close its sockets",
 		field: func(s *Settings) any { return &s.StopTimeout },
+		def:   DefaultStopTimeout,
 	},
 	{
 		name: "approve_tail_lines", kind: kindCount, scope: scopeApprove,
@@ -505,9 +514,18 @@ func (in scopes) commonOnly() scopes {
 }
 
 // workspaceSettable returns the scopes of in whose keys a workspace may
-// set, those Resolve resolves: for restart, the new daemon's.
+// set: for restart, the new daemon's.
 func (in scopes) workspaceSettable() scopes {
 	return slices.DeleteFunc(slices.Clone(in), scope.commonOnly)
+}
+
+// resolvable returns the scopes of in whose keys Resolve and
+// ResolveRestart resolve: those a workspace may set and stop_timeout,
+// which up takes too; runtime_root and approve's keys are ResolveHost's
+// alone. stop_timeout stays a key only the common part of the host
+// settings file may set (see key.allowedIn).
+func (in scopes) resolvable() scopes {
+	return slices.DeleteFunc(slices.Clone(in), func(s scope) bool { return s == scopeRuntimeRoot || s == scopeApprove })
 }
 
 // restartScopes are the scopes of the keys restart takes: those of stop,
@@ -576,9 +594,9 @@ func mustLookup(name string) key {
 func Usage() string { return usageOf(keysOf(scopeDaemon)) }
 
 // UpUsage is Usage for the flags RegisterUp adds, as up's usage line
-// shows them: those of Usage, including [--process <own|shared>], and
-// [--ready-timeout <duration>].
-func UpUsage() string { return usageOf(keysOf(scopeDaemon, scopeUp)) }
+// shows them: those of Usage, including [--process <own|shared|per-request>],
+// [--ready-timeout <duration>] and [--stop-timeout <duration>].
+func UpUsage() string { return usageOf(keysOf(scopeDaemon, scopeUp, scopeStop)) }
 
 // StopUsage is the usage of the flags RegisterStop adds: [--settings
 // <path>] [--runtime-root <path>] [--stop-timeout <duration>].
@@ -620,7 +638,7 @@ const (
 )
 
 // usageOf is k's flag as a usage line shows it: [--grace <duration>]; a
-// choice lists its values: [--process <own|shared>]; a key's own arg
+// choice lists its values: [--process <own|shared|per-request>]; a key's own arg
 // replaces its kind, and a list's flag repeats: [--id-label
 // <name=value>]....
 func (k key) usageOf() string {
@@ -655,7 +673,7 @@ var errNegative = errors.New("must not be negative")
 // parse reads raw, the text a variable or a file gives, as a value of
 // k's kind that k's own check (valid) accepts; the error describes the
 // problem without naming the source. A kindChoice value must be one of
-// k's values: `invalid value "x" (want own or shared)`.
+// k's values: `invalid value "x" (want own or shared or per-request)`.
 func (k key) parse(raw string) (any, error) {
 	v, err := k.kind.parse(raw, k.values)
 	if err != nil {
@@ -739,7 +757,9 @@ func apply(s *Settings, l layer) {
 // file is chosen (see rulesfile.Choose) only when no source sets
 // rules_file, whatever path it names; the older file it leaves unread is
 // IgnoredRules of the result. running, when not nil, is a layer above the
-// variables and below the flags.
+// variables and below the flags. The default of a key is that of
+// defaults, else its own (def) when in takes it, so that a command holds
+// no own default of a key it does not take.
 func resolve(in scopes, flags layer, hostNamed, workspaceNamed, workspace string, getenv func(string) string, running *sourced) (Resolved, error) {
 	common, section, err := readHostFile(in, hostNamed, workspace, getenv)
 	if err != nil {
@@ -754,6 +774,7 @@ func resolve(in scopes, flags layer, hostNamed, workspaceNamed, workspace string
 		return Resolved{}, err
 	}
 	s := defaults(workspace)
+	applyDefs(&s, keysOf(in...))
 	sources := []sourced{common, section, wsFile, {vars, key.variable}}
 	var ignored []string
 	if running != nil {

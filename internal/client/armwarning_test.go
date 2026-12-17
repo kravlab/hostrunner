@@ -17,9 +17,20 @@ import (
 	"github.com/kravlab/hostrunner/internal/rules"
 )
 
+// The tests of this file run in daemon mode only: they arm a daemon from
+// `hostrunner up` (FrameArm). With process: per-request up writes an arm
+// record and, for a change not allowed, arms no hub and fails
+// (launch.Prepared.keepAllowed); a hub armed only answers, recording no
+// change not allowed (daemon.Server.arm).
+
 // armedSettings are the daemon settings of the changes these tests arm,
-// other than allowSettings, the ones their daemons run with.
+// other than the ones their daemons run with: the settings of their allow
+// store (allowStore.settings) or ownSettings.
 var armedSettings = map[string]string{"reread": "false"}
+
+// ownSettings are the daemon settings of the daemons of these tests that
+// check their allow in no allow store.
+var ownSettings = map[string]string{"reread": "true"}
 
 // changeNotAllowedText is the warning of a change of the rules or the
 // daemon settings to those of the given digest that `hostrunner up` found
@@ -44,7 +55,7 @@ func changeNotCheckedText(digest string) string {
 		"), but its allow cannot be checked, so the daemon keeps the old ones; a human on the host looks at the daemon log"
 }
 
-// startArmedDaemon starts a daemon serving echoRules with allowSettings,
+// startArmedDaemon starts a daemon serving echoRules with its store's settings,
 // whose allow store allows nothing, and arms it with a change of other
 // settings not allowed. It returns the daemon, its store and the digest
 // of the change.
@@ -109,10 +120,10 @@ func TestNoWarningAfterAnArmWithoutAChangeNotAllowed(t *testing.T) {
 func TestArmedEditNotAllowedIsWarnedOfWithoutReread(t *testing.T) {
 	a := newAllowStore(t)
 	h := startRulesDaemon(t, slog.New(slog.DiscardHandler), echoRules, false,
-		daemon.WithSettings(allowSettings), daemon.WithAllowed(a.check))
+		daemon.WithSettings(a.settings), daemon.WithAllowed(a.check))
 	writeRules(t, h.rulesFile, touchRules)
 	digest := rules.ContentDigest([]byte(touchRules))
-	h.armNotAllowed(t, digest, allowSettings)
+	h.armNotAllowed(t, digest, a.settings)
 	if got := h.run(t, containerRoot, "", "echo", "old"); got != (result{stdout: "old\n", stderr: notAllowedWarningLine(digest)}) {
 		t.Fatalf("got %+v, want the warning of the rules file", got)
 	}
@@ -123,8 +134,8 @@ func TestArmedEditNotAllowedIsWarnedOfWithoutReread(t *testing.T) {
 // An edit the daemon refused and an arm with the same edit not allowed
 // are warned of once.
 func TestArmedEditTheDaemonRefusedIsWarnedOfOnce(t *testing.T) {
-	h, _, _, digest := pendingEdit(t)
-	h.armNotAllowed(t, digest, allowSettings)
+	h, a, _, digest := pendingEdit(t)
+	h.armNotAllowed(t, digest, a.settings)
 	if got := h.run(t, containerRoot, "", "echo", "old"); got != (result{stdout: "old\n", stderr: notAllowedWarningLine(digest)}) {
 		t.Fatalf("got %+v, want one warning of the rules file", got)
 	}
@@ -151,17 +162,17 @@ func TestArmedChangeWhoseAllowCannotBeCheckedIsWarnedOfInItsOwnWords(t *testing.
 	})
 	t.Run("rules file", func(t *testing.T) {
 		h := startRulesDaemon(t, slog.New(slog.DiscardHandler), echoRules, false,
-			daemon.WithSettings(allowSettings), broken)
+			daemon.WithSettings(ownSettings), broken)
 		writeRules(t, h.rulesFile, touchRules)
 		digest := rules.ContentDigest([]byte(touchRules))
-		h.armNotAllowed(t, digest, allowSettings)
+		h.armNotAllowed(t, digest, ownSettings)
 		if got := h.run(t, containerRoot, "", "echo", "old"); got != (result{stdout: "old\n", stderr: notCheckedWarningLine(digest)}) {
 			t.Fatalf("got %+v, want the warning of a change not checked", got)
 		}
 	})
 	t.Run("settings", func(t *testing.T) {
 		h := startRulesDaemon(t, slog.New(slog.DiscardHandler), echoRules, false,
-			daemon.WithSettings(allowSettings), broken)
+			daemon.WithSettings(ownSettings), broken)
 		digest := rules.ContentDigest([]byte(echoRules))
 		h.armNotAllowed(t, digest, armedSettings)
 		if got := h.run(t, containerRoot, "", "echo", "old"); got != (result{stdout: "old\n", stderr: "hostrun: warning: " + changeNotCheckedText(digest) + "\n"}) {
@@ -224,25 +235,26 @@ func armNotAllowedLog(digest string, settingsDiffer bool) string {
 func TestArmedChangeNotAllowedIsLoggedAndShownInTheSession(t *testing.T) {
 	digest := rules.ContentDigest([]byte(touchRules))
 	for _, tt := range []struct {
-		name     string
-		settings map[string]string
-		differ   bool
-		notice   string
+		name   string
+		differ bool // the settings armed are armedSettings, else the daemon's own
+		notice string
 	}{
-		{"other settings", armedSettings, true, "\n" + changeNotAllowedText(digest) + "\n"},
-		{"the daemon's settings", allowSettings, false, notAllowedNotice(digest)},
+		{"other settings", true, "\n" + changeNotAllowedText(digest) + "\n"},
+		{"the daemon's settings", false, notAllowedNotice(digest)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var log lockedBuffer
 			a := newAllowStore(t)
 			h := a.startDaemon(t, slog.New(slog.NewTextHandler(&log, nil)), echoRules)
 			s := h.startSession(t)
+			settings := armedSettings
 			if !tt.differ {
 				// With the daemon's own settings, up reports the rules file
 				// as it found it: holding the edit.
 				writeRules(t, h.rulesFile, touchRules)
+				settings = a.settings
 			}
-			h.armNotAllowed(t, digest, tt.settings)
+			h.armNotAllowed(t, digest, settings)
 			waitForLog(t, &log, armNotAllowedLog(digest, tt.differ))
 			s.waitFor(t, tt.notice)
 		})
@@ -252,7 +264,7 @@ func TestArmedChangeNotAllowedIsLoggedAndShownInTheSession(t *testing.T) {
 // A change an arm reports not allowed whose allow cannot be checked is
 // shown in the session as not checked.
 func TestArmedChangeNotCheckedIsShownInTheSession(t *testing.T) {
-	h := startRereadingDaemon(t, slog.New(slog.DiscardHandler), echoRules, daemon.WithSettings(allowSettings),
+	h := startRereadingDaemon(t, slog.New(slog.DiscardHandler), echoRules, daemon.WithSettings(ownSettings),
 		daemon.WithAllowed(func(allow.Scope) (bool, error) { return false, errors.New("the allow store is broken") }))
 	s := h.startSession(t)
 	digest := rules.ContentDigest([]byte(touchRules))
@@ -270,7 +282,7 @@ func TestArmedEditTheDaemonRefusedIsShownInTheSessionOnce(t *testing.T) {
 	writeRules(t, h.rulesFile, touchRules)
 	digest := rules.ContentDigest([]byte(touchRules))
 	s.waitFor(t, notAllowedNotice(digest))
-	h.armNotAllowed(t, digest, allowSettings)
+	h.armNotAllowed(t, digest, a.settings)
 	// A later edit is told after the arm's notice, if there is one.
 	writeRules(t, h.rulesFile, handDate)
 	got := s.waitFor(t, notAllowedNotice(rules.ContentDigest([]byte(handDate))))
@@ -284,10 +296,10 @@ func TestArmedEditTheDaemonRefusedIsShownInTheSessionOnce(t *testing.T) {
 // edit not allowed, with the daemon's own settings, shows it no more: the
 // session is shown it once.
 func TestArmedEditRefusedBeforeTheSessionStartedIsShownInTheSessionOnce(t *testing.T) {
-	h, _, _, digest := pendingEdit(t)
+	h, a, _, digest := pendingEdit(t)
 	s := h.startSession(t)
 	s.waitFor(t, notAllowedNotice(digest))
-	h.armNotAllowed(t, digest, allowSettings)
+	h.armNotAllowed(t, digest, a.settings)
 	// A later edit is told after the arm's notice, if there is one.
 	writeRules(t, h.rulesFile, handDate)
 	got := s.waitFor(t, notAllowedNotice(rules.ContentDigest([]byte(handDate))))
@@ -331,7 +343,7 @@ func TestArmedEditTheDaemonRefusesLaterIsNoticedOnce(t *testing.T) {
 	conn := helloThenServe(t, h, func() {}, readsNotAllowedOnly)
 	replaceRules(t, h.rulesFile, filepath.Base(h.rulesFile), "")
 	digest := rules.ContentDigest([]byte(touchRules))
-	h.armNotAllowed(t, digest, allowSettings)
+	h.armNotAllowed(t, digest, a.settings)
 	replaceRules(t, h.rulesFile, "", touchRules)
 	waitForLog(t, &log, notAllowedLog+h.rulesFile+" digest="+digest)
 	// A later edit is noticed after any notice of the first one.
@@ -373,10 +385,10 @@ func TestTheSameArmedChangeIsNoticedOnce(t *testing.T) {
 // with the daemon's own settings, is noticed again when it is made again
 // after the rules file went back to the rules served.
 func TestArmedEditUndoneIsNoticedAgainWhenMadeAgain(t *testing.T) {
-	h, _, log, digest := pendingEdit(t)
+	h, a, log, digest := pendingEdit(t)
 	conn := helloThenServe(t, h, func() {}, readsNotAllowedOnly)
 	checkNotices(t, noticesUntil(t, conn, digest), protocol.RulesNotAllowed{Digest: digest})
-	h.armNotAllowed(t, digest, allowSettings)
+	h.armNotAllowed(t, digest, a.settings)
 	replaceRules(t, h.rulesFile, "", echoRules)
 	waitForLog(t, log, `msg="rules change undone: the file holds the rules served" file=`+h.rulesFile)
 	replaceRules(t, h.rulesFile, "", touchRules)

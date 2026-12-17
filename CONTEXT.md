@@ -117,8 +117,20 @@ added to within the ready timeout of the `up` that started it
 ends on its own.
 _Avoid_: global daemon
 
+**Activation socket**:
+The socket of one devcontainer that the host system holds when
+`process` is `per-request`, starting a request process for each
+connection; it lives until a stop or the end of the human's login
+session.
+_Avoid_: socket unit, daemonless daemon
+
+**Request process**:
+A host process an activation socket starts for one connection,
+which serves that one request as a daemon would and ends with it.
+
 **Arm**:
 The signal `hostrunner up` gives the daemon, on its approval
+socket, or records for the request processes of its activation
 socket, each time the devcontainer tooling brings a container
 of its workspace up, carrying the digest of the rules and all the
 daemon settings it resolved, `process` included; the container cannot
@@ -161,16 +173,18 @@ the daemon exits.
 
 **Step aside**:
 The daemon's answer to an arm it will not follow: it stops,
-and `hostrunner up` starts a new daemon.
+and `hostrunner up` starts a new daemon, or, when up's process
+changes to per-request, installs an activation socket in its place.
 _Avoid_: restart (a human's decision, not the daemon's)
 
 **Stop**:
-A human on the host ending a daemon.
+A human on the host ending a daemon or an activation socket.
 _Avoid_: kill, shutdown
 
 **Restart**:
 A human on the host replacing a daemon with a new one for
-the same runtime directory.
+the same runtime directory, or an activation socket with one
+stopped and created again with the current settings.
 _Avoid_: step aside (the daemon's own decision), reload
 
 **Reread**:
@@ -180,7 +194,9 @@ _Avoid_: reload, restart (a human replacing the daemon)
 
 **Drain**:
 The state of a daemon that a stop or restart waits for: it
-takes no new requests and finishes the running ones.
+takes no new requests and finishes the running ones; likewise
+an activation socket whose socket is stopped while its request
+processes finish.
 
 **Startup timeout**:
 How long a waiting daemon waits for its armed container
@@ -193,9 +209,10 @@ adds to a shared process, to listen; a shared process that
 tunes `up`, not the daemon.
 
 **Stop timeout**:
-How long a stop or restart waits for a daemon it stopped,
-past any drain, to close its sockets; it tunes the stop, not
-the daemon.
+How long a stop, restart or `up` waits for what it stopped
+to end: a daemon, past any drain, to close its sockets, an
+activation socket to stop and be removed; it tunes the stop,
+not the daemon.
 
 **Runtime directory**:
 The host directory, one per devcontainer, that holds a
@@ -257,13 +274,22 @@ file, its digest and the daemon settings but `process`, for
 `hostrunner allow` to allow.
 _Avoid_: approval request (one command waiting for a human's answer)
 
+**Copy of the allowed rules**:
+The content of a runtime directory's rules file last allowed, kept
+beside that runtime directory out of the containers' reach, which its
+request processes serve while the rules file holds content not allowed.
+_Avoid_: rules cache, rules snapshot, backup rules
+
 **Mount check**:
-The daemon's check, on attach and again before each request, that its
-armed containers cannot write the files that configure the workspace's
-devcontainer and daemon, through a bind mount or a volume that binds a
-host directory, and that it meets the mount requirements of the rules
-that start the request. A human on the host may turn it off for a
-workspace (`mount_check`); the container cannot.
+The check, by the daemon on attach and again before each request, or
+by a request process before its request, that the armed containers
+cannot write the files that configure the workspace's devcontainer and
+daemon, through a bind mount or a volume that binds a host directory,
+for a request process also that they cannot reach the files it runs
+with (its environment, the arm, the copy of the allowed rules) even
+read-only, and that it meets the mount requirements of the rules that
+start the request. A human on the host may turn it off for a workspace
+(`mount_check`); the container cannot.
 _Avoid_: read-only check, writable warning
 
 **Live mount table**:
@@ -322,7 +348,8 @@ Refused by a deny pattern; one kind of guarded refusal.
 
 **Standing approval**:
 An approval of one argv from one container directory that lets
-it through until its daemon ends or the human revokes it.
+it through until its daemon ends or its activation socket stops,
+or the human revokes it.
 _Avoid_: lifetime approval, grant
 
 **Session approval**:
@@ -345,5 +372,12 @@ warning about the armed containers.
 _Avoid_: message, event
 
 **Approval socket**:
-The daemon's socket for approval sessions, beside its runtime
-directory and outside the container's reach.
+The socket for approval sessions beside a runtime directory,
+outside the container's reach: the daemon's, or, with an
+activation socket, the approval session's own.
+
+**Hub**:
+With `process: per-request`, the approval session's server on the
+approval socket. Request processes relay their approvals to it, and it
+forwards them to its session; when another approval session takes over,
+it moves to that session.

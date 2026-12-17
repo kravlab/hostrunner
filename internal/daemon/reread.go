@@ -20,7 +20,8 @@ import (
 // A file that does not load keeps the rules served and is logged once
 // for its content; a missing one loads as rules that deny every command.
 // Either way the session serving the daemon is told, if it reads that
-// (protocol.Serve.Notices).
+// (protocol.Serve.Notices). Serve watches the file, and so does
+// ServeApprovals for a hub (see WithHub), whose session is told alike.
 // Without WithApprovals or WithReread it does nothing.
 func WithRereadEvery(interval time.Duration) Option {
 	return func(s *Server) { s.rereadEvery = interval }
@@ -48,6 +49,25 @@ func WithAllowed(allowed func(allow.Scope) (bool, error)) Option {
 // request that fails is logged and changes nothing else.
 func WithAllowRequest(request func(digest string) error) Option {
 	return func(s *Server) { s.allowRequest = request }
+}
+
+// WithRulesNotAllowed makes the Server report, from the start, that its
+// rules file holds content of digest, which a human on the host has not
+// allowed and the Server does not serve: a request process serving the copy
+// of the last allowed rules (ADR 0014) over content not allowed makes its
+// Server so, and so does the hub of an approval session (see WithHub) made
+// as the copy is served, so that its session is told of the content as it
+// starts serving and its rules watcher does not report it again. The Server
+// reports the content as it reports a refusal of its watcher, for the warning
+// it gives the hostrun of every exchange while the content stays not allowed
+// (see pendingAllowWarning); the allow check (see WithAllowed) judges whether
+// it is allowed still. Unlike that
+// refusal, it logs nothing and records no allow request (see
+// WithAllowRequest): the request process that found the content not
+// allowed does, once (a Server of its own serves each request, so it
+// could not tell that an earlier one reported it).
+func WithRulesNotAllowed(digest string) Option {
+	return func(s *Server) { s.notAllowed = notAllowedReport{digest: digest, check: checkNotAllowed} }
 }
 
 // WithAllowRecorder makes the Server record an allow of the rules file
@@ -97,8 +117,10 @@ func statRules(path string) fileState {
 }
 
 // watchRules looks at the rules file every rereadEvery until ctx is done
-// and rereads it when it changed (see rereadChanged). The first look
-// always reads it, so an edit made before Serve started is not missed.
+// and rereads it when it changed (see rereadChanged). Serve runs it for a
+// daemon, ServeApprovals for a hub, each until it returns. The first look
+// always reads it, so an edit made before Serve or ServeApprovals started
+// is not missed.
 // While content not allowed is pending (see WithAllowed), every look
 // reads the file, changed or not, so an allow made meanwhile is taken at
 // the next look.
@@ -207,6 +229,15 @@ func (e *notAllowedError) Error() string {
 // Unwrap returns errNotAllowed or the error of the check.
 func (e *notAllowedError) Unwrap() error { return e.err }
 
+// RulesNotAllowedLog is the message logged when the rules file holds
+// content not allowed and the old rules stay, by the Server's refusal and
+// by a request process that serves the copy of the last allowed rules.
+const RulesNotAllowedLog = "rules changed but not allowed: the old rules stay until `" + protocol.AllowCommand + "`"
+
+// AllowRequestNotRecordedLog is the message logged when the allow request
+// for content not allowed cannot be recorded.
+const AllowRequestNotRecordedLog = "allow request not recorded"
+
 // notAllowedReport is the content of the rules file the Server last
 // refused as not allowed (see refuseNotAllowed), pending until the file
 // holds the rules served or a reread serves new ones.
@@ -261,10 +292,10 @@ func (s *Server) recordRefusal(digest string) (refusal *notAllowedError, changed
 		s.log.Warn("rules change not checked: the old rules stay", "file", s.approvals.rulesFile, "digest", digest, "error", checkErr)
 		return refusal, true
 	}
-	s.log.Warn("rules changed but not allowed: the old rules stay until `"+protocol.AllowCommand+"`", "file", s.approvals.rulesFile, "digest", digest)
+	s.log.Warn(RulesNotAllowedLog, "file", s.approvals.rulesFile, "digest", digest)
 	if s.allowRequest != nil {
 		if err := s.allowRequest(digest); err != nil {
-			s.log.Warn("allow request not recorded", "file", s.approvals.rulesFile, "digest", digest, "error", err)
+			s.log.Warn(AllowRequestNotRecordedLog, "file", s.approvals.rulesFile, "digest", digest, "error", err)
 		}
 	}
 	return refusal, true

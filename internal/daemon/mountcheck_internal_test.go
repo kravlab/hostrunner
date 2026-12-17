@@ -86,6 +86,18 @@ func TestFailureKeyNamesTheStageOfItsFailure(t *testing.T) {
 		},
 		{"requirement uncheckable", errors.New("boom"), stageRequirements, "git", mountRequirementUncheckable},
 		{"writable", writableAt("/host/app"), stageProtected, "", mountWritable},
+		{
+			"reachable",
+			&mountcheck.ReachableError{
+				Container:     "c0ffee",
+				Path:          "/host/app.env",
+				Source:        "/host/app",
+				ContainerPath: "/workspaces/app.env",
+			},
+			stageProtected,
+			"",
+			mountReachable,
+		},
 		{"unreadable", unreadable, stageProtected, "", mountUnreadable},
 		{"uncheckable", errors.New("boom"), stageProtected, "", mountUncheckable},
 	}
@@ -265,7 +277,7 @@ func approvedRunLastCheck(
 	t.Cleanup(cancel)
 	daemonEnd, client := net.Pipe()
 	t.Cleanup(func() { client.Close() })
-	go s.handle(daemonCtx, daemonEnd)
+	go s.ServeConn(daemonCtx, daemonEnd)
 	if err := protocol.WriteJSON(client, protocol.FrameAsk, protocol.Ask{Request: echoRequest("echo", "hi")}); err != nil {
 		t.Fatal(err)
 	}
@@ -424,6 +436,14 @@ func namedFailures() []namedFailure {
 	protected := func(failure error) MountCheck { return protectedStage(func(context.Context) error { return failure }) }
 	writable := &mountcheck.WritableError{Container: "c0ffee", Name: "app-1", ConfigFile: configLabel, Path: "/host/app/.devcontainer", Source: "/host/app", ContainerPath: "/workspaces/app/.devcontainer"}
 	unnamed := &mountcheck.WritableError{Container: "c0ffee", ConfigFile: configLabel, Path: "/host/app/.devcontainer", Source: "/host/app", ContainerPath: "/workspaces/app/.devcontainer"}
+	reachable := &mountcheck.ReachableError{
+		Container:     "c0ffee",
+		Name:          "app-1",
+		ConfigFile:    configLabel,
+		Path:          "/host/app.env",
+		Source:        "/host/app",
+		ContainerPath: "/workspaces/app.env",
+	}
 	unreadable := &mountcheck.UnreadableError{Container: "c0ffee", Name: "app-1", ConfigFile: configLabel, Err: errors.New("no such process")}
 	unresolvable := &mountcheck.UnresolvableError{Container: "c0ffee", Name: "app-1", ConfigFile: configLabel, Path: "/host/app/link", Err: errors.New("too many levels of symbolic links")}
 	notMounted := &mountcheck.NotMountedError{RequirementFailure: requirement(".git")}
@@ -441,6 +461,13 @@ func namedFailures() []namedFailure {
 			"writable unnamed", unnamed, protected(unnamed),
 			`the container c0ffee can write /workspaces/app/.devcontainer, so it could change the daemon's configuration: every command is refused until it is mounted read-only` + off,
 			`another container (c0ffee) can write /workspaces/app/.devcontainer, so it could change the daemon's configuration: every command is refused until it is mounted read-only` + off,
+		},
+		{
+			"reachable", reachable, protected(reachable),
+			`the container "app-1" can reach /workspaces/app.env, which holds the files the request process runs with ` +
+				`(its environment, arm record, rules copy): every command is refused until no mount reaches it` + off,
+			`another container ("app-1") can reach /workspaces/app.env, which holds the files the request process runs with ` +
+				`(its environment, arm record, rules copy): every command is refused until no mount reaches it` + off,
 		},
 		{
 			"unreadable", unreadable, protected(unreadable),
@@ -800,7 +827,7 @@ func TestEveryMountCheckOfARequestNamesAnotherContainer(t *testing.T) {
 		}, failingAfter(1, writable.failure)},
 		{"right before a repeat starts", func(t *testing.T, s *Server) []protocol.Frame {
 			req := echoRequest("echo", "hi")
-			if _, ok := s.approvals.grant(req, false, pathPasses{}, nil); !ok {
+			if _, ok, _ := s.approvals.grant(req, false, pathPasses{}, nil); !ok {
 				t.Fatal("the standing approval was not granted")
 			}
 			return <-served(t, s, protocol.FrameRequest, req)

@@ -1,4 +1,4 @@
-package main
+package serving
 
 import (
 	"context"
@@ -467,7 +467,7 @@ const severalConfigsWarning = "the armed containers belong to more than one devc
 // writable, and "two", named app-two, which mounts it read-only. An
 // approval session serves the daemon before they start; startTwoConfigs
 // returns it once it has been shown the several-configs warning.
-func startTwoConfigs(t *testing.T, cfg serveConfig) *humanSession {
+func startTwoConfigs(t *testing.T, cfg Config) *humanSession {
 	t.Helper()
 	rt := &watchtest.Runtime{}
 	startServe(t, cfg, rt)
@@ -482,8 +482,8 @@ func startTwoConfigs(t *testing.T, cfg serveConfig) *humanSession {
 	for _, c := range containers {
 		rt.SetName(c.id, c.name)
 		rt.SetLabels(c.id, map[string]string{
-			selector.LocalFolderLabel: cfg.workspace,
-			selector.ConfigFileLabel:  filepath.Join(cfg.workspace, ".devcontainer", c.id, "devcontainer.json"),
+			selector.LocalFolderLabel: cfg.Workspace,
+			selector.ConfigFileLabel:  filepath.Join(cfg.Workspace, ".devcontainer", c.id, "devcontainer.json"),
 		})
 		rt.SetMounts(c.id, c.mounts...)
 		rt.Start(c.id)
@@ -526,7 +526,7 @@ func TestServeWatchRefusalSaysAnotherConfigsContainerIsArmed(t *testing.T) {
 	if want := "another devcontainer config's container is armed: --config-file or --devcontainer-id on hostrunner up selects one config"; !strings.Contains(stderr, want) {
 		t.Errorf("the refusal %q does not say %q", stderr, want)
 	}
-	if strings.Contains(stderr, cfg.workspace) {
-		t.Errorf("the refusal %q names the host workspace %s", stderr, cfg.workspace)
+	if strings.Contains(stderr, cfg.Workspace) {
+		t.Errorf("the refusal %q names the host workspace %s", stderr, cfg.Workspace)
 	}
 }

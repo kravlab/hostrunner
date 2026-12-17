@@ -39,6 +39,29 @@ func TestFlagsSetOnlyTheKeysGiven(t *testing.T) {
 	}
 }
 
+// ParseFlags parses the flags and refuses a positional argument, naming it
+// and giving the usage.
+func TestParseFlagsRefusesPositionalArguments(t *testing.T) {
+	newSet := func() (*flag.FlagSet, *bool) {
+		fs := flag.NewFlagSet("cmd", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		return fs, fs.Bool("v", false, "")
+	}
+	fs, v := newSet()
+	if err := settings.ParseFlags(fs, []string{"-v"}, "usage: cmd"); err != nil || !*v {
+		t.Fatalf("got %v, v=%v; want the flag parsed", err, *v)
+	}
+	fs, _ = newSet()
+	err := settings.ParseFlags(fs, []string{"-v", "extra"}, "usage: cmd")
+	if want := `unexpected argument "extra"; usage: cmd`; err == nil || err.Error() != want {
+		t.Fatalf("got %v; want %q", err, want)
+	}
+	fs, _ = newSet()
+	if err := settings.ParseFlags(fs, []string{"-x"}, "usage: cmd"); err == nil {
+		t.Fatal("got nil; want the flag error")
+	}
+}
+
 func TestNoRereadOverTheDefault(t *testing.T) {
 	got, err := parse(t, "--no-reread").Resolve(env(nil), noWorkspace)
 	if err != nil || got.Reread {
@@ -147,7 +170,8 @@ func TestRegisterRulesFileAddsTheFlagsThatChooseTheRulesFile(t *testing.T) {
 }
 
 // Register adds the flags of the keys serve takes; RegisterUp adds
-// --ready-timeout too, up's own.
+// --ready-timeout too, up's own, and --stop-timeout, which up takes as
+// stop and restart do.
 func TestRegisterUpAddsTheReadyTimeout(t *testing.T) {
 	names := func(register func(*settings.Flags, *flag.FlagSet)) map[string]bool {
 		var f settings.Flags
@@ -166,8 +190,8 @@ func TestRegisterUpAddsTheReadyTimeout(t *testing.T) {
 	if serve["ready-timeout"] {
 		t.Error("Register: got --ready-timeout, which serve does not take")
 	}
-	if up := names((*settings.Flags).RegisterUp); !up["ready-timeout"] || len(up) != len(serve)+1 {
-		t.Errorf("RegisterUp: got %v, want the flags of Register and --ready-timeout", up)
+	if up := names((*settings.Flags).RegisterUp); !up["ready-timeout"] || !up["stop-timeout"] || len(up) != len(serve)+2 {
+		t.Errorf("RegisterUp: got %v, want the flags of Register, --ready-timeout and --stop-timeout", up)
 	}
 
 	var f settings.Flags
@@ -179,7 +203,7 @@ func TestRegisterUpAddsTheReadyTimeout(t *testing.T) {
 	}
 	got, err := f.Resolve(env(nil), noWorkspace)
 	want := defaults
-	want.ReadyTimeout = time.Minute
+	want.ReadyTimeout, want.StopTimeout = time.Minute, settings.DefaultStopTimeout
 	if err != nil || !reflect.DeepEqual(got.Settings, want) {
 		t.Fatalf("got %+v, %v; want %+v", got, err, want)
 	}

@@ -10,6 +10,9 @@ import (
 	"github.com/kravlab/hostrunner/internal/client"
 )
 
+// The tests of this file have no mode: client.WarnWritableRules checks the
+// permissions of the rules file in the container and asks no daemon.
+
 // rulesWorkspace creates a workspace with .devcontainer holding the named
 // files (hostrunner-rules.yaml when none is named) and a subdirectory, and
 // returns the subdirectory and the .devcontainer path.

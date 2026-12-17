@@ -57,9 +57,13 @@ func chunks(lines []string) []protocol.RunOutput {
 	return out
 }
 
+// The three tests below run in daemon mode only: the idle prompt, the
+// usage of the session's commands and the runs it keeps are the session's
+// own (internal/approval), which asks the daemon or hub nothing for them.
+
 // The idle prompt's command list names out and runs.
 func TestTheIdlePromptNamesOutAndRuns(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
+	h := daemonMode.startDaemon(t, policy(t, echoAlone))
 	s := h.startSession(t)
 	want := "waiting for requests · commands: standing, revoke <n>, out [n], runs, daemons, quit\n"
 	if out := s.out.String(); !strings.Contains(out, want) {
@@ -71,7 +75,7 @@ func TestTheIdlePromptNamesOutAndRuns(t *testing.T) {
 // that is not a number prints its usage, and out N for a run never given
 // says there is no such run.
 func TestOutAndRunsBeforeAnyRun(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
+	h := daemonMode.startDaemon(t, policy(t, echoAlone))
 	s := h.startSession(t)
 	s.waitFor(t, idlePromptText)
 	for _, tt := range []struct{ line, want string }{
@@ -93,7 +97,7 @@ func TestOutAndRunsBeforeAnyRun(t *testing.T) {
 // A command that takes no argument, given one, prints its usage and
 // does nothing.
 func TestACommandWithoutArgumentsRefusesOne(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
+	h := daemonMode.startDaemon(t, policy(t, echoAlone))
 	s := h.startSession(t)
 	s.waitFor(t, idlePromptText)
 	for _, name := range []string{"standing", "runs", "daemons", "quit"} {
@@ -106,24 +110,31 @@ func TestACommandWithoutArgumentsRefusesOne(t *testing.T) {
 // out prints an approved run's output, as the container got it, below
 // its summary line.
 func TestOutPrintsAnApprovedRunsOutput(t *testing.T) {
-	h := startDaemon(t, policy(t, echoAlone))
-	s := h.startSession(t)
-	ch := h.ask(t, "sh", "-c", "echo one; echo two")
-	s.waitFor(t, answerPromptText)
-	s.answer(t, "o")
-	if got := awaitResult(t, ch); got.code != 0 {
-		t.Fatalf("got %+v, want it approved", got)
-	}
-	summary := summaryPattern(1, "sh -c 'echo one; echo two'", "exit 0", "2 lines")
-	s.waitForMatch(t, summary)
-	s.waitFor(t, idlePromptText)
-	for _, line := range []string{"out", "out 1"} {
-		s.answer(t, line)
-		if got := s.waitForMatch(t, summary+regexp.QuoteMeta("│ one\n│ two\n> ")); !regexp.MustCompile("^" + summary).MatchString(got) {
-			t.Fatalf("%s: the session printed %q", line, got)
+	forEachMode(t, func(t *testing.T, m mode) {
+		h := m.startDaemon(t, policy(t, echoAlone))
+		s := h.startSession(t)
+		ch := h.ask(t, "sh", "-c", "echo one; echo two")
+		s.waitFor(t, answerPromptText)
+		s.answer(t, "o")
+		if got := awaitResult(t, ch); got.code != 0 {
+			t.Fatalf("got %+v, want it approved", got)
 		}
-	}
+		summary := summaryPattern(1, "sh -c 'echo one; echo two'", "exit 0", "2 lines")
+		s.waitForMatch(t, summary)
+		s.waitFor(t, idlePromptText)
+		for _, line := range []string{"out", "out 1"} {
+			s.answer(t, line)
+			got := s.waitForMatch(t, summary+regexp.QuoteMeta("│ one\n│ two\n> "))
+			if !regexp.MustCompile("^" + summary).MatchString(got) {
+				t.Fatalf("%s: the session printed %q", line, got)
+			}
+		}
+	})
 }
+
+// The tests below run against a fake daemon (startRunsFake,
+// fakeDaemonsWith): they are of the session alone, which shows what any
+// daemon or hub sends it, so they have no mode.
 
 // out prints the last run's kept output, out N run N's, of both streams in
 // the order their lines began, marked as the tail marks them.

@@ -19,6 +19,12 @@ import (
 	"github.com/kravlab/hostrunner/internal/transport"
 )
 
+// The tests of this file run in daemon mode only: with process:
+// per-request, `hostrunner stop` stops the activation socket and kills its
+// request processes through systemctl of the user's service manager
+// (stop's stopActivation, launch.ActivationSocket), which
+// internal/stop/activation_test.go covers with a fake systemctl.
+
 // launchStop runs `hostrunner stop` as cfg configures it, answering on
 // the returned session's in, and returns at once; interrupts reach it
 // through cfg.Interrupts.
@@ -95,8 +101,11 @@ func TestStopWithoutADaemonForTheCurrentDirectoryListsThem(t *testing.T) {
 	h := startEchoDaemon(t, slog.New(slog.DiscardHandler), base)
 
 	out, err := runStop(t, stop.Config{Root: root, Cwd: t.TempDir()})
-	if err == nil || !strings.Contains(err.Error(), "no daemon serves") {
+	if err == nil || !strings.Contains(err.Error(), "no daemon or activation socket serves ") {
 		t.Fatalf("got %v, want no daemon for the directory", err)
+	}
+	if !strings.Contains(out, "daemons and activation sockets:\n") {
+		t.Fatalf("printed %q, want the list headed by daemons and activation sockets", out)
 	}
 	if !strings.Contains(out, base+"   "+h.hostRoot) {
 		t.Fatalf("printed %q, want the daemons found", out)
@@ -111,7 +120,7 @@ func TestStopRefusesSeveralDaemonsForTheCurrentDirectory(t *testing.T) {
 	fakeDaemonFor(t, twin, h.hostRoot)
 
 	out, err := runStop(t, stop.Config{Root: root, Cwd: h.hostRoot})
-	if err == nil || !strings.Contains(err.Error(), "2 daemons serve") {
+	if err == nil || !strings.Contains(err.Error(), "2 daemons or activation sockets serve") {
 		t.Fatalf("got %v, want several daemons for the directory", err)
 	}
 	if !strings.Contains(out, base+"   "+h.hostRoot) || !strings.Contains(out, twin+"   "+h.hostRoot) {
@@ -401,7 +410,7 @@ func (h harness) gone(t *testing.T) {
 func TestStopWithoutAnyDaemonSaysSo(t *testing.T) {
 	root := t.TempDir()
 	out, err := runStop(t, stop.Config{Root: root, Cwd: root})
-	if err == nil || err.Error() != "no daemons run under "+root {
+	if err == nil || err.Error() != "no daemons or activation sockets run under "+root {
 		t.Fatalf("got %v, want no daemons", err)
 	}
 	if out != "" {
@@ -417,7 +426,7 @@ func TestStopAllGoesOnPastADaemonThatFails(t *testing.T) {
 	h1.startSleeper(t)
 
 	out, err := runStop(t, stop.Config{Root: root, All: true})
-	if err == nil || err.Error() != "1 of 2 daemons not stopped" {
+	if err == nil || err.Error() != "1 of 2 not stopped" {
 		t.Fatalf("got %v, want one daemon not stopped; printed %q", err, out)
 	}
 	if !strings.Contains(out, "hostrunner: "+base1+" runs commands: give --kill or --wait to stop it\n") || !strings.Contains(out, "hostrunner: stopped "+base2+"\n") {

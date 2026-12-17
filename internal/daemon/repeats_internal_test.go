@@ -13,7 +13,7 @@ import (
 // got once the run is over.
 func runRepeat(t *testing.T, s *Server, req protocol.Request) []protocol.Frame {
 	t.Helper()
-	if _, ok := s.approvals.grant(req, false, pathPasses{}, nil); !ok {
+	if _, ok, _ := s.approvals.grant(req, false, pathPasses{}, nil); !ok {
 		t.Fatal("the standing approval was not granted")
 	}
 	ctx, cancel := context.WithCancel(context.Background())

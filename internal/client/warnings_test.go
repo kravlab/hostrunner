@@ -12,6 +12,12 @@ import (
 	"github.com/kravlab/hostrunner/internal/watch"
 )
 
+// The tests of this file run in daemon mode only, or against a fake: a
+// session is told the warnings of the server it serves (daemon.WithWarnings),
+// which serving gives a daemon and a request process, not the hub of a
+// per-request session (serving.ApprovalHub); docs/specs/host-approvals.md
+// lists a daemon's warnings as not told.
+
 // The texts of the two warnings the container watcher gives, as it gives
 // them: of armed containers of several devcontainer configs, and of a
 // container selector that picks none of the workspace's containers.
@@ -45,7 +51,8 @@ func (h *heldWarnings) current() []daemon.Warning {
 // hold now are held's.
 func startWarningDaemon(t *testing.T, held *heldWarnings) harness {
 	t.Helper()
-	return startDaemonWith(t, slog.New(slog.DiscardHandler), policy(t, echoOnly), daemon.WithWarnings(held.current))
+	return daemonMode.startDaemonWith(t, slog.New(slog.DiscardHandler), policy(t, echoOnly),
+		daemon.WithWarnings(held.current))
 }
 
 // A warning that comes after a session's hello, before it serves the
@@ -57,7 +64,7 @@ func TestWarningIsSentAsASessionStartsServing(t *testing.T) {
 	warning := daemon.Warning{Text: severalConfigsText, Kind: watch.WarningSeveralConfigs}
 	conn := helloThenServe(t, h, func() {
 		held.set(warning)
-		h.srv.Warned(warning)
+		h.daemon(t).Warned(warning)
 	}, protocol.Serve{Warnings: true})
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	f, err := protocol.ReadFrame(conn)
@@ -111,7 +118,7 @@ func TestSessionReadsTheDaemonsWarnings(t *testing.T) {
 	s := h.startSession(t)
 	warning := daemon.Warning{Text: picksNothingText, Kind: watch.WarningPicksNothing}
 	held.set(warning)
-	h.srv.Warned(warning)
+	h.daemon(t).Warned(warning)
 	s.waitFor(t, picksNothingText+"\n")
 }
 

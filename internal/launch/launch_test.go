@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kravlab/hostrunner/internal/activation/activationtest"
 	"github.com/kravlab/hostrunner/internal/allow"
 	"github.com/kravlab/hostrunner/internal/allow/allowtest"
 	"github.com/kravlab/hostrunner/internal/client"
@@ -30,6 +31,7 @@ import (
 	"github.com/kravlab/hostrunner/internal/rules"
 	"github.com/kravlab/hostrunner/internal/settings"
 	"github.com/kravlab/hostrunner/internal/shared"
+	"github.com/kravlab/hostrunner/internal/testbin"
 	"github.com/kravlab/hostrunner/internal/transport"
 	"github.com/kravlab/hostrunner/internal/watch"
 )
@@ -50,6 +52,7 @@ const runUpEnv = "HOSTRUNNER_LAUNCH_RUN_UP"
 const addSharedEnv = "HOSTRUNNER_LAUNCH_ADD_SHARED"
 
 func TestMain(m *testing.M) {
+	activationtest.Main()
 	switch {
 	case os.Getenv(addSharedEnv) != "":
 		if err := shared.Add(context.Background(), os.Getenv(addSharedEnv), protocol.AddDaemon{}); err != nil {
@@ -75,6 +78,8 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 		os.Exit(0)
+	case os.Getenv(requestEnv) != "" && len(os.Args) > 1 && os.Args[1] == "request":
+		runFakeRequest()
 	case os.Getenv(fakeDaemonEnv) != "":
 		runFakeDaemon(os.Getenv(fakeDaemonEnv))
 		return
@@ -202,7 +207,7 @@ func (d fakeDaemon) answerApprovalSocket(socket string) {
 }
 
 // arm answers the arm f on c, logging it to fake.armed. Like the real
-// daemon (armHandler in cmd/hostrunner, which a change of the comparison
+// daemon (armHandler in internal/serving, which a change of the comparison
 // must keep it in step with) it compares the arm's rules digest with the
 // rules it started with, the arm's --no-reread with its own, and each
 // setting the arm carries with the one it parsed from its flags, and, on
@@ -265,17 +270,14 @@ var staticBinary = sync.OnceValues(func() (string, error) {
 		return "", err
 	}
 	staticDir = dir
-	src := filepath.Join(dir, "main.go")
+	src := filepath.Join(dir, "static.go")
 	if err := os.WriteFile(src, []byte("package main\nfunc main() {}\n"), 0o600); err != nil {
 		return "", err
 	}
-	bin := filepath.Join(dir, "static")
-	cmd := exec.Command("go", "build", "-o", bin, src)
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return "", &exec.ExitError{Stderr: out}
+	if err := testbin.Build(dir, []string{src}); err != nil {
+		return "", err
 	}
-	return bin, nil
+	return filepath.Join(dir, "static"), nil
 })
 
 // hostrunnerDir holds the hostrunner binary; TestMain removes it.
@@ -289,11 +291,10 @@ var hostrunnerBinary = sync.OnceValues(func() (string, error) {
 		return "", err
 	}
 	hostrunnerDir = dir
-	bin := filepath.Join(dir, "hostrunner")
-	if out, err := exec.Command("go", "build", "-o", bin, "github.com/kravlab/hostrunner/cmd/hostrunner").CombinedOutput(); err != nil {
-		return "", &exec.ExitError{Stderr: out}
+	if err := testbin.Build(dir, []string{"./cmd/hostrunner"}); err != nil {
+		return "", err
 	}
-	return bin, nil
+	return filepath.Join(dir, "hostrunner"), nil
 })
 
 // mustHostrunner returns the hostrunner binary (see hostrunnerBinary).
@@ -810,7 +811,7 @@ func TestServeArgsGiveEverySetting(t *testing.T) {
 		cfg := base
 		cfg.Reread, cfg.MountCheck, cfg.Process = tt.reread, tt.mountCheck, tt.process
 		want := append(slices.Clone(start), tt.flags...)
-		if got := serveArgs(cfg, "/run/h.sock"); !slices.Equal(got, want) {
+		if got := ServeArgs(cfg, "/run/h.sock"); !slices.Equal(got, want) {
 			t.Errorf("reread %v, mount check %v, process %s: got %q, want %q", tt.reread, tt.mountCheck, tt.process, got, want)
 		}
 	}
@@ -820,7 +821,7 @@ func TestServeArgsGiveEverySetting(t *testing.T) {
 // the daemon gets no --workspace-settings and resolves the file itself.
 func TestServeArgsOmitAnUnnamedWorkspaceSettingsFile(t *testing.T) {
 	cfg := Config{Workspace: "/home/u/app", ContainerWorkspace: "/workspaces/app", Settings: settings.Settings{RulesFile: "/r.yaml"}}
-	if got := serveArgs(cfg, "/run/h.sock"); slices.Contains(got, "--workspace-settings") {
+	if got := ServeArgs(cfg, "/run/h.sock"); slices.Contains(got, "--workspace-settings") {
 		t.Fatalf("got %q, want no --workspace-settings", got)
 	}
 }
@@ -856,7 +857,7 @@ func TestServeArgsGiveTheSetPartsOfTheContainerSelector(t *testing.T) {
 			cfg := base
 			cfg.IDLabels, cfg.ConfigFile, cfg.DevcontainerID = tt.idLabels, tt.configFile, tt.id
 			want := append(slices.Clone(start), tt.flags...)
-			if got := serveArgs(cfg, "/run/h.sock"); !slices.Equal(got, want) {
+			if got := ServeArgs(cfg, "/run/h.sock"); !slices.Equal(got, want) {
 				t.Errorf("got %q, want %q", got, want)
 			}
 		})
@@ -1057,7 +1058,7 @@ func TestArmCarriesTheDaemonSettings(t *testing.T) {
 	}
 }
 
-// The daemon up starts, parsing the flags serveArgs gives it as serve
+// The daemon up starts, parsing the flags ServeArgs gives it as serve
 // does, has the settings up resolved, its container selector included, so
 // its first arm does not make it step aside.
 func TestServeArgsResolveToUpsSettings(t *testing.T) {
@@ -1086,7 +1087,7 @@ func TestServeArgsResolveToUpsSettings(t *testing.T) {
 		fs.Bool("watch", false, "")
 		var sf settings.Flags
 		sf.Register(fs)
-		if err := fs.Parse(serveArgs(cfg, "/run/h.sock")[1:]); err != nil {
+		if err := fs.Parse(ServeArgs(cfg, "/run/h.sock")[1:]); err != nil {
 			t.Fatalf("%s: %v", tt.name, err)
 		}
 		got, err := sf.ResolveAsGiven(func(string) string { return "" }, cfg.Workspace)
@@ -3939,7 +3940,11 @@ func addFailingDaemon(t *testing.T, a Config) Config {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := shared.Add(ctx, control, protocol.AddDaemon{Args: serveArgs(c, Socket(c.Dir))[1:], Env: os.Environ()}); err != nil {
+	if err := shared.Add(
+		ctx,
+		control,
+		protocol.AddDaemon{Args: ServeArgs(c, Socket(c.Dir))[1:], Env: os.Environ()},
+	); err != nil {
 		t.Fatalf("add the daemon of %s: %v", c.Dir, err)
 	}
 	return c

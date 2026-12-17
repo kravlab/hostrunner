@@ -1,4 +1,4 @@
-package main
+package serving
 
 import (
 	"log/slog"
@@ -12,6 +12,7 @@ import (
 	"github.com/kravlab/hostrunner/internal/allow/allowtest"
 	"github.com/kravlab/hostrunner/internal/protocol"
 	"github.com/kravlab/hostrunner/internal/rules"
+	"github.com/kravlab/hostrunner/internal/serving/servingtest"
 	"github.com/kravlab/hostrunner/internal/watch"
 	"github.com/kravlab/hostrunner/internal/watch/watchtest"
 )
@@ -34,16 +35,16 @@ const (
 // gitMountConfig is liveMountConfig whose rules also hold gitRule, over a
 // workspace with a .git directory holding a config file and a hooks
 // directory.
-func gitMountConfig(t *testing.T) serveConfig {
+func gitMountConfig(t *testing.T) Config {
 	t.Helper()
 	cfg := liveMountConfig(t)
 	if err := os.WriteFile(cfg.RulesFile, []byte(touchRules+gitRule), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(cfg.workspace, ".git", "hooks"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(cfg.Workspace, ".git", "hooks"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(cfg.workspace, ".git", "config"), nil, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(cfg.Workspace, ".git", "config"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return cfg
@@ -51,16 +52,16 @@ func gitMountConfig(t *testing.T) serveConfig {
 
 // gitDirMount mounts the .git directory of cfg's workspace writable over
 // the workspace mount, a mount point of its own.
-func gitDirMount(cfg serveConfig) watch.Mount {
-	return watch.Mount{Source: filepath.Join(cfg.workspace, ".git"), Destination: cfg.containerWorkspace + "/.git"}
+func gitDirMount(cfg Config) watch.Mount {
+	return watch.Mount{Source: filepath.Join(cfg.Workspace, ".git"), Destination: cfg.ContainerWorkspace + "/.git"}
 }
 
 // readOnlyGit mounts name, below the .git directory of cfg's workspace,
 // read-only at its place in the container.
-func readOnlyGit(cfg serveConfig, name string) watch.Mount {
+func readOnlyGit(cfg Config, name string) watch.Mount {
 	return watch.Mount{
-		Source:      filepath.Join(cfg.workspace, ".git", name),
-		Destination: cfg.containerWorkspace + "/.git/" + name,
+		Source:      filepath.Join(cfg.Workspace, ".git", name),
+		Destination: cfg.ContainerWorkspace + "/.git/" + name,
 		ReadOnly:    true,
 	}
 }
@@ -68,7 +69,7 @@ func readOnlyGit(cfg serveConfig, name string) watch.Mount {
 // gitMounts are the mounts of a container that meets the git rule's
 // requirements, besides the workspace and its read-only .devcontainer:
 // .git a mount of its own, its config and hooks read-only.
-func gitMounts(cfg serveConfig) []watch.Mount {
+func gitMounts(cfg Config) []watch.Mount {
 	return []watch.Mount{
 		workspaceMount(cfg), readOnlyDevcontainer(cfg),
 		gitDirMount(cfg), readOnlyGit(cfg, "config"), readOnlyGit(cfg, "hooks"),
@@ -80,22 +81,22 @@ func gitMounts(cfg serveConfig) []watch.Mount {
 // naming the container path that lies suffix below the container
 // workspace and reason, not the host workspace, and how to turn the check
 // off.
-func requireRefusedByRequirement(t *testing.T, cfg serveConfig, code int, stderr, suffix, reason string) {
+func requireRefusedByRequirement(t *testing.T, cfg Config, code int, stderr, suffix, reason string) {
 	t.Helper()
-	requireRefusedAt(t, cfg, code, stderr, cfg.containerWorkspace+suffix, reason)
+	requireRefusedAt(t, cfg, code, stderr, cfg.ContainerWorkspace+suffix, reason)
 }
 
 // requireRefusedAt fails the test unless code and stderr are the refusal of
 // a command by a mount requirement of the git rule: 126, naming the
 // container path want and reason, not the host workspace, and how to turn
 // the check off.
-func requireRefusedAt(t *testing.T, cfg serveConfig, code int, stderr, want, reason string) {
+func requireRefusedAt(t *testing.T, cfg Config, code int, stderr, want, reason string) {
 	t.Helper()
 	if code != protocol.ExitRejected || !strings.Contains(stderr, want+reason) {
 		t.Errorf("got %d, %q; want %d naming %s and %q", code, stderr, protocol.ExitRejected, want, reason)
 	}
-	if strings.Contains(stderr, cfg.workspace) {
-		t.Errorf("the refusal %q names the host workspace %s", stderr, cfg.workspace)
+	if strings.Contains(stderr, cfg.Workspace) {
+		t.Errorf("the refusal %q names the host workspace %s", stderr, cfg.Workspace)
 	}
 	if !strings.Contains(stderr, "a human on the host can turn the mount check off: mount_check: false in the host settings file, HOSTRUNNER_MOUNT_CHECK=false or --no-mount-check") {
 		t.Errorf("the refusal %q does not say how to turn the check off", stderr)
@@ -157,7 +158,7 @@ func TestServeWatchRunsACommandOfAnotherRuleWithoutTheGitMounts(t *testing.T) {
 const gitAmendRule = "  - command: git commit amend\n    args: any\n"
 
 // gitAmendConfig is gitMountConfig whose rules also hold gitAmendRule.
-func gitAmendConfig(t *testing.T) serveConfig {
+func gitAmendConfig(t *testing.T) Config {
 	t.Helper()
 	cfg := gitMountConfig(t)
 	if err := os.WriteFile(cfg.RulesFile, []byte(touchRules+gitRule+gitAmendRule), 0o600); err != nil {
@@ -201,13 +202,13 @@ func TestServeWatchDryRunOfALongerRulesCommandPassesWhenTheShorterRulesMountsAre
 func TestServeWatchDryRunReportsTheRefusalOfAMountRequirement(t *testing.T) {
 	tests := []struct {
 		name   string
-		mounts func(cfg serveConfig) []watch.Mount
+		mounts func(cfg Config) []watch.Mount
 		suffix string // of the container path the refusal names
 		reason string
 	}{
 		{
 			name: ".git not a mount of its own",
-			mounts: func(cfg serveConfig) []watch.Mount {
+			mounts: func(cfg Config) []watch.Mount {
 				return []watch.Mount{workspaceMount(cfg), readOnlyDevcontainer(cfg), readOnlyGit(cfg, "config"), readOnlyGit(cfg, "hooks")}
 			},
 			suffix: "/.git",
@@ -215,7 +216,7 @@ func TestServeWatchDryRunReportsTheRefusalOfAMountRequirement(t *testing.T) {
 		},
 		{
 			name:   ".git/hooks writable",
-			mounts: func(cfg serveConfig) []watch.Mount { return gitMounts(cfg)[:4] },
+			mounts: func(cfg Config) []watch.Mount { return gitMounts(cfg)[:4] },
 			suffix: "/.git/hooks",
 			reason: notReadOnlyReason,
 		},
@@ -294,10 +295,10 @@ func TestServeWatchChecksTheMountRequirementsOfStandingApprovalRepeats(t *testin
 	if got := awaitServed(t, ch); got.code != 0 {
 		t.Fatalf("got %d, %q; want the approved command to run", got.code, got.stderr)
 	}
-	s.waitFor(t, "approved as standing (until the daemon stops) · run ")
+	s.waitFor(t, "approved as standing (until hostrunner stops for this devcontainer) · run ")
 	s.waitFor(t, " ──\n")
 	requireMarker(t, cfg, "marker", true)
-	if err := os.RemoveAll(filepath.Join(cfg.workspace, "marker")); err != nil {
+	if err := os.RemoveAll(filepath.Join(cfg.Workspace, "marker")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -371,7 +372,7 @@ func TestServeServesAChangeOfMountsOnlyOnceAllowed(t *testing.T) {
 	if err := os.WriteFile(cfg.RulesFile, []byte(withoutMounts), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	store, err := allow.Open(envOf(map[string]string{"XDG_DATA_HOME": t.TempDir()}))
+	store, err := allow.Open(servingtest.EnvOf(map[string]string{"XDG_DATA_HOME": t.TempDir()}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -385,9 +386,7 @@ func TestServeServesAChangeOfMountsOnlyOnceAllowed(t *testing.T) {
 		t.Fatalf("got %d, %q; want 0 under the rules without mounts", code, stderr)
 	}
 	withMounts := touchRules + gitRule
-	if err := os.WriteFile(cfg.RulesFile, []byte(withMounts), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	editRules(t, cfg.RulesFile, withMounts, 0o600)
 	log.waitFor(t, "rules changed but not allowed")
 	if digest := rules.ContentDigest([]byte(withMounts)); !strings.Contains(log.String(), "digest="+digest) {
 		t.Errorf("the log does not name the digest %s of the edit:\n%s", digest, log.String())
@@ -403,7 +402,7 @@ func TestServeServesAChangeOfMountsOnlyOnceAllowed(t *testing.T) {
 			requireRefusedByRequirement(t, cfg, code, stderr, "/.git", notMountedReason)
 			break
 		}
-		if err := os.RemoveAll(filepath.Join(cfg.workspace, "marker")); err != nil {
+		if err := os.RemoveAll(filepath.Join(cfg.Workspace, "marker")); err != nil {
 			t.Fatal(err)
 		}
 		if time.Now().After(deadline) {
@@ -434,7 +433,8 @@ func TestServeWatchTellsTheApprovalSessionOnceOfAFailedMountRequirement(t *testi
 	}
 	s.waitFor(t, mountCheckNotice+"container c (no config file label): cannot tell whether")
 	out := s.out.String()
-	want := gitRequirementNotice + "container c (no config file label): .git is not a mount of its own: nothing is mounted at " + cfg.containerWorkspace + "/.git"
+	want := gitRequirementNotice + "container c (no config file label): .git is not a mount of its own: " +
+		"nothing is mounted at " + cfg.ContainerWorkspace + "/.git"
 	if n := strings.Count(out, want); n != 1 {
 		t.Errorf("the session was told %d times of the failed requirement %q, want once:\n%s", n, want, out)
 	}
@@ -491,11 +491,11 @@ func TestServeWatchRefusesAGitCommandOnceTheGitConfigMountVanished(t *testing.T)
 // cfg's workspace writable at /p instead of the workspace itself, with the
 // workspace's .devcontainer read-only over it, and the container path of
 // the workspace's .git below it.
-func parentMounts(cfg serveConfig) (mounts []watch.Mount, gitPath string) {
-	ws := "/p/" + filepath.Base(cfg.workspace)
+func parentMounts(cfg Config) (mounts []watch.Mount, gitPath string) {
+	ws := "/p/" + filepath.Base(cfg.Workspace)
 	return []watch.Mount{
-		{Source: filepath.Dir(cfg.workspace), Destination: "/p"},
-		{Source: filepath.Join(cfg.workspace, ".devcontainer"), Destination: ws + "/.devcontainer", ReadOnly: true},
+		{Source: filepath.Dir(cfg.Workspace), Destination: "/p"},
+		{Source: filepath.Join(cfg.Workspace, ".devcontainer"), Destination: ws + "/.devcontainer", ReadOnly: true},
 	}, ws + "/.git"
 }
 
@@ -518,7 +518,7 @@ func TestServeWatchRefusesAGitCommandWhenTheWorkspaceParentIsMountedWithoutGit(t
 func TestServeWatchRunsAGitCommandWhenGitIsMountedUnderTheWorkspaceParent(t *testing.T) {
 	cfg := gitMountConfig(t)
 	mounts, gitPath := parentMounts(cfg)
-	git := watch.Mount{Source: filepath.Join(cfg.workspace, ".git"), Destination: gitPath, ReadOnly: true}
+	git := watch.Mount{Source: filepath.Join(cfg.Workspace, ".git"), Destination: gitPath, ReadOnly: true}
 	rt := &watchtest.Runtime{}
 	armedContainer(t, cfg, rt, append(mounts, git)...)
 	if code, stderr := runServedOutput(cfg, "git", "init", "-q", "marker"); code != 0 {

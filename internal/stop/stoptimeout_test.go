@@ -1,63 +1,24 @@
 package stop_test
 
 import (
-	"net"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/kravlab/hostrunner/internal/launch"
-	"github.com/kravlab/hostrunner/internal/protocol"
+	"github.com/kravlab/hostrunner/internal/fakedaemon"
 	"github.com/kravlab/hostrunner/internal/stop"
-	"github.com/kravlab/hostrunner/internal/transport"
 )
 
-// startStuckDaemon starts, for a new runtime directory, a daemon that
-// answers every connection to its approval socket, confirms a stop, but
-// closes neither the socket nor the connection; it returns the
-// directory.
+// startStuckDaemon creates a new runtime directory, serves a stuck daemon
+// on it (fakedaemon.ServeStuck) and returns the directory.
 func startStuckDaemon(t *testing.T) string {
 	t.Helper()
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	l, err := transport.Unix{Path: launch.ApprovalSocket(dir)}.Listen()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { l.Close() })
-	serve := func(conn net.Conn) { // until the stop hangs up
-		defer conn.Close()
-		answers := map[protocol.FrameType]func() error{
-			protocol.FrameHello: func() error {
-				return protocol.WriteJSON(conn, protocol.FrameDaemonInfo, protocol.DaemonInfo{Version: protocol.ApprovalVersion, Stops: true})
-			},
-			protocol.FrameRunning: func() error {
-				return protocol.WriteJSON(conn, protocol.FrameRunningList, protocol.RunningList{})
-			},
-			protocol.FrameStop: func() error { return protocol.WriteJSON(conn, protocol.FrameStopping, struct{}{}) },
-		}
-		for {
-			f, err := protocol.ReadFrame(conn)
-			if err != nil {
-				return
-			}
-			if answer := answers[f.Type]; answer == nil || answer() != nil {
-				return
-			}
-		}
-	}
-	go func() {
-		for {
-			conn, err := l.Accept()
-			if err != nil {
-				return
-			}
-			go serve(conn)
-		}
-	}()
+	fakedaemon.ServeStuck(t, dir)
 	return dir
 }
 

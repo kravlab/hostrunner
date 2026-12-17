@@ -91,6 +91,7 @@ stopped_inspection_max_age: 7s
 ask_timeout: 20m
 request_timeout: 30s
 ready_timeout: 1m
+stop_timeout: 2m
 mount_check: false
 `)
 	got, err := parseUp(t, "--settings", path).Resolve(env(nil), noWorkspace)
@@ -103,6 +104,7 @@ mount_check: false
 		AskTimeout:     20 * time.Minute,
 		RequestTimeout: 30 * time.Second,
 		ReadyTimeout:   time.Minute,
+		StopTimeout:    2 * time.Minute,
 		Process:        settings.ProcessShared,
 	}
 	want.StoppedInspectionMaxAge = 7 * time.Second

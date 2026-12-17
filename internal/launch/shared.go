@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -33,7 +34,7 @@ const stopTimeout = 5 * time.Second
 
 // addShared is UpLocked's start of the daemon with process: shared. It
 // asks the shared process of cfg.Daemon, in the runtime root (the
-// directory of cfg.Dir), to add the daemon serveArgs describes, with the
+// directory of cfg.Dir), to add the daemon ServeArgs describes, with the
 // environment of this up, starting a new process when none listens or the
 // one it reached is ending (see addLocked); then, the lock of the process
 // released so that concurrent ups do not wait for each other's daemon, it
@@ -68,7 +69,7 @@ func addShared(ctx context.Context, cfg Config, socket string, a protocol.Arm) e
 	// more: up watches no end of the daemon, only that of a process it
 	// started (host), and stops the daemon rather than kill the process.
 	s := spawned{what: "daemon", logPath: logPath, kill: func() { stopAdded(cfg.Dir) }, logStart: logStart}
-	req := protocol.AddDaemon{Args: serveArgs(cfg, socket)[1:], Env: os.Environ()}
+	req := protocol.AddDaemon{Args: ServeArgs(cfg, socket)[1:], Env: os.Environ()}
 	host, err := addLocked(ctx, cfg, d, files, req)
 	s.host = host
 	if err != nil {
@@ -123,21 +124,34 @@ func requestStop(ctx context.Context, socket string) error {
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = c.SetDeadline(deadline)
 	}
-	if _, err := daemonlist.Hello(c); err != nil {
+	if err := stopExchange(c); err != nil {
 		return err
 	}
-	if err := protocol.WriteJSON(c, protocol.FrameStop, protocol.Stop{}); err != nil {
+	_, err = io.Copy(io.Discard, c)
+	return err
+}
+
+// stopExchange is the stop exchange `hostrunner stop` has with a daemon or
+// a hub on conn: the hello, then FrameStop, which kills what it runs, and
+// its FrameStopping, which confirms the stop; any other answer is the error
+// it carries (see daemonlist.ErrorOf). It sets no deadline: each caller
+// bounds the exchange on conn as it bounds its stop (see requestStop,
+// confirmStop), and decides what to wait for once the stop is confirmed.
+func stopExchange(conn net.Conn) error {
+	if _, err := daemonlist.Hello(conn); err != nil {
 		return err
 	}
-	f, err := protocol.ReadFrame(c)
+	if err := protocol.WriteJSON(conn, protocol.FrameStop, protocol.Stop{}); err != nil {
+		return err
+	}
+	f, err := protocol.ReadFrame(conn)
 	if err != nil {
 		return err
 	}
 	if f.Type != protocol.FrameStopping {
 		return daemonlist.ErrorOf(f)
 	}
-	_, err = io.Copy(io.Discard, c)
-	return err
+	return nil
 }
 
 // endingRetry is how long addLocked waits before it adds again after the

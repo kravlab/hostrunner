@@ -213,9 +213,7 @@ type Config struct {
 // that picks none of the workspace's containers Grace after the arm is
 // warned of once per arm, and the watcher keeps waiting (see Warning).
 type Watcher struct {
-	runtimes  []Runtime
-	cfg       Config
-	log       *slog.Logger
+	inspector
 	armSignal chan struct{}    // tells Run about an arm
 	failing   map[Runtime]bool // runtimes whose last query failed; Run's goroutine only
 
@@ -234,6 +232,15 @@ type Watcher struct {
 	// warnings is the warnings of the latest arm, which Warnings reads;
 	// each arm resets it.
 	warnings []Warning
+}
+
+// inspector queries runtimes and reads live mount tables by cfg, keeping
+// no state of its own: what a Watcher's polls and Live calls and FindArmed's
+// one-shot lookup share.
+type inspector struct {
+	runtimes []Runtime
+	cfg      Config
+	log      *slog.Logger
 }
 
 // attachment is the armed containers of one attach, each with the
@@ -266,17 +273,23 @@ func (w *Watcher) setStopped(armedAt time.Time, stopped bool) {
 
 // New returns a Watcher over runtimes, armed now.
 func New(runtimes []Runtime, cfg Config, log *slog.Logger) *Watcher {
-	if cfg.Selector == nil {
-		cfg.Selector = workspaceSelector(cfg.Workspace)
-	}
+	cfg = cfg.withDefaultSelector()
 	return &Watcher{
-		runtimes:  runtimes,
-		cfg:       cfg,
-		log:       log,
+		inspector: inspector{runtimes: runtimes, cfg: cfg, log: log},
 		armSignal: make(chan struct{}, 1),
 		failing:   make(map[Runtime]bool),
 		armedAt:   time.Now(),
 	}
+}
+
+// withDefaultSelector returns c with the container selector of its
+// workspace without settings (see workspaceSelector) when it has no
+// Selector, and c as it is otherwise: New and FindArmed both start from it.
+func (c Config) withDefaultSelector() Config {
+	if c.Selector == nil {
+		c.Selector = workspaceSelector(c.Workspace)
+	}
+	return c
 }
 
 // workspaceSelector returns the container selector of workspace without
@@ -699,8 +712,8 @@ func containersOf(ts []tracked) []Container {
 // more keeps its data, inspected at the inspection's time, and gets no Live
 // either. If no runtime answers, each keeps its data and gets why as its
 // Live.Err.
-func (w *Watcher) refresh(ctx context.Context, armed []tracked, stale []int, noProcessID bool) {
-	inspected := merge(time.Now(), w.pollRuntimes(ctx))
+func (in *inspector) refresh(ctx context.Context, armed []tracked, stale []int, noProcessID bool) {
+	inspected := merge(time.Now(), in.pollRuntimes(ctx))
 	for _, i := range stale {
 		if !inspected.answered {
 			armed[i].Live = &LiveMounts{Err: inspected.err}
@@ -715,7 +728,7 @@ func (w *Watcher) refresh(ctx context.Context, armed []tracked, stale []int, noP
 		armed[i] = inspected.tracked(j)
 		switch {
 		case armed[i].Runs():
-			armed[i].Live = w.mountTable(ctx, armed[i])
+			armed[i].Live = in.mountTable(ctx, armed[i])
 		case noProcessID && armed[i].Running:
 			armed[i].Live = &LiveMounts{Err: ErrNoProcessID}
 		}
@@ -724,8 +737,8 @@ func (w *Watcher) refresh(ctx context.Context, armed []tracked, stale []int, noP
 
 // mountTable reads the live mount table of t's process through t's
 // runtime, within QueryTimeout.
-func (w *Watcher) mountTable(ctx context.Context, t tracked) *LiveMounts {
-	qctx, cancel := context.WithTimeout(ctx, w.cfg.QueryTimeout)
+func (in *inspector) mountTable(ctx context.Context, t tracked) *LiveMounts {
+	qctx, cancel := context.WithTimeout(ctx, in.cfg.QueryTimeout)
 	defer cancel()
 	points, err := t.rt.MountTable(qctx, t.Pid)
 	if err != nil {
@@ -796,13 +809,13 @@ type runtimeAnswer struct {
 // containers of the container selector's filter, and returns their
 // answers in the order of the runtimes, each with only the containers the
 // selector picks. It keeps no state, so it is safe for concurrent use.
-func (w *Watcher) pollRuntimes(ctx context.Context) []runtimeAnswer {
-	answers := make([]runtimeAnswer, 0, len(w.runtimes))
-	for _, rt := range w.runtimes {
-		qctx, cancel := context.WithTimeout(ctx, w.cfg.QueryTimeout)
-		found, err := rt.Containers(qctx, w.cfg.Selector.Filter())
+func (in *inspector) pollRuntimes(ctx context.Context) []runtimeAnswer {
+	answers := make([]runtimeAnswer, 0, len(in.runtimes))
+	for _, rt := range in.runtimes {
+		qctx, cancel := context.WithTimeout(ctx, in.cfg.QueryTimeout)
+		found, err := rt.Containers(qctx, in.cfg.Selector.Filter())
 		cancel()
-		found = slices.DeleteFunc(found, func(c Container) bool { return !w.cfg.Selector.Picks(c.Labels) })
+		found = slices.DeleteFunc(found, func(c Container) bool { return !in.cfg.Selector.Picks(c.Labels) })
 		answers = append(answers, runtimeAnswer{rt: rt, containers: found, err: err})
 	}
 	return answers

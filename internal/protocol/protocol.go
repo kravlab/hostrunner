@@ -58,6 +58,29 @@
 // FrameError. The container's socket refuses FrameArm, so only the host
 // arms the daemon.
 //
+// With an activation socket no daemon listens on the approval socket:
+// the approval session does, through its hub, which a session connects
+// to as to a daemon. A request process that finds it there opens with
+// FrameRelay, answered by FrameHeld, and the hub's session then serves it
+// through the hub: the request process sends the hub the frames a daemon
+// sends the session serving it, and the hub acknowledges each request it
+// forwarded with FrameEnqueued, then answers it with FrameAnswer, or
+// with FrameUnanswered when it ended unanswered there (see Relay); the
+// request process has the hub grant a standing or session approval with
+// FrameGrant, and, when the hub says it takes them (Held.MountChecks),
+// tells it the results of its mount checks with FrameMountCheckFailed and
+// FrameMountCheckPassed, which the hub tells its session of as a daemon
+// does of its own. The hub tells each request process relayed with
+// FrameHeldRevoked that its session revoked an approval it held as the
+// relay opened (HeldRevoked), so that it no longer lets anything through
+// there either. A session that takes over the hub's session is told
+// FrameMoved, and so is each request process: the session, handed the
+// approval socket itself, still listening, right after the frame
+// (Moved.Listener), then serves it with its own hub, where the request
+// processes open a relay again, with their waiting requests, which keep
+// their numbers there (Moved, ApprovalRequest.HubID), and the result of their
+// attach-time mount check again, as on every relay they open.
+//
 // The control socket of a shared process speaks its own frames, with its
 // own version (SharedVersion): a connection carries one FrameAddDaemon,
 // answered by FrameDaemonAdded, FrameEnding or FrameError.
@@ -71,6 +94,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -149,7 +173,34 @@ const (
 	// process: frame numbers are wire values, so new frames go last.
 	FrameDaemonWarning // daemon → session, JSON DaemonWarning: a warning the daemon logged about its containers, to a session that said it reads this (Serve.Warnings)
 
-	lastFrameType = FrameDaemonWarning
+	// Frames of the approval socket between a request process and the hub
+	// of the approval session that listens on it (see Relay); a daemon
+	// refuses them.
+	FrameRelay      // request process → hub, JSON Relay: the hub's session is to serve the request process
+	FrameHeld       // hub → request process, JSON Held: the relay is taken, with the held approvals that apply
+	FrameUnanswered // hub → request process, JSON Unanswered: a request relayed ended unanswered at the hub
+	FrameEnqueued   // hub → request process, JSON Enqueued: a request relayed is shown to the hub's session
+	// FrameGrant: request process → hub, JSON Grant: a standing or session
+	// approval the human gave, to grant as its command starts.
+	FrameGrant
+	// FrameMoved: hub → session, JSON Moved, or → request process, no payload:
+	// another session took the hub's session over, and the approval socket is
+	// no longer the hub's (see Relay, Serve).
+	FrameMoved
+
+	// Frames of a relay added after FrameMoved, which a hub takes only once
+	// it says so in FrameHeld (Held.MountChecks).
+	// FrameMountCheckPassed: request process → hub, JSON MountCheckPassed: a
+	// stage of a mount check of the request process passed.
+	FrameMountCheckPassed
+
+	// Frames of a relay added after FrameMountCheckPassed.
+	// FrameHeldRevoked: hub → request process, JSON HeldRevoked: the hub's
+	// session revoked an approval the relay was answered with (Held), which
+	// lets nothing through any more.
+	FrameHeldRevoked
+
+	lastFrameType = FrameHeldRevoked
 )
 
 // Exit codes for failures of hostrun itself rather than of the command,
@@ -217,10 +268,16 @@ type ArmNotAllowed struct {
 
 // Armed answers Arm. Restart means the daemon steps aside: it will not
 // follow this arm (its rules are stale, or its watch has ended) and is
-// stopping, so `up` must start a new one once the socket is free.
+// stopping, so `up` must start a new one once the socket is free. Hub
+// means the answer is not a daemon's but that of the hub of an approval
+// session listening on the approval socket of an activation socket
+// (ADR 0014), which serves no container and holds no socket of the
+// container's, so it never steps aside; a daemon leaves it out, and an
+// `up` that predates it ignores it.
 type Armed struct {
 	Version int  `json:"version"`
 	Restart bool `json:"restart"`
+	Hub     bool `json:"hub,omitempty"`
 }
 
 // Allowed answers a dry run whose command passed every check before its
@@ -319,7 +376,7 @@ type Scope string
 const (
 	ScopeOnce     Scope = "once"     // this request only
 	ScopeSession  Scope = "session"  // a session approval: until the session that granted it stops serving
-	ScopeStanding Scope = "standing" // a standing approval: until the daemon stops
+	ScopeStanding Scope = "standing" // a standing approval: until hostrunner stops for this devcontainer
 	ScopeRule     Scope = "rule"     // a rule added to the rules file
 )
 
@@ -328,7 +385,7 @@ const (
 var scopeReach = map[Scope]string{
 	ScopeOnce:     "this request only",
 	ScopeSession:  "session (until the approval session ends)",
-	ScopeStanding: "standing (until the daemon stops)",
+	ScopeStanding: "standing (until hostrunner stops for this devcontainer)",
 	ScopeRule:     "rule added",
 }
 
@@ -365,7 +422,12 @@ const ApprovalVersion = 1
 
 // Serve asks the daemon to be served by the session; TakeOver replaces
 // the session that serves it, which is told so (FrameTakenOver) and whose
-// waiting requests pass to the new one with the rest of their limit.
+// waiting requests pass to the new one with the rest of their limit. A
+// hub (see Relay) answers a take over with FrameMoved (Moved) instead of
+// FrameServing: it stops accepting on the approval socket and hands the
+// socket, still listening, to the new session (Moved.Listener), which is
+// to serve it with a hub of its own, and tells its request processes to
+// move there with their waiting requests.
 // Notices says the session reads FrameRulesReread: an older session takes
 // a frame it does not know for an error, so a daemon sends it none. Runs
 // says, for the same reason, that it reads the frames of approved runs
@@ -495,9 +557,45 @@ func (n RulesNotAllowed) Text() string {
 // daemon cannot check, it is that rule's command, and the daemon refuses
 // only the commands of that rule until a later check of them passes, Error
 // then not naming the rule. A session that predates Rule ignores it.
+//
+// A request process sends it to its hub on a relay (see Relay) too, with
+// the fields below, which a hub never sends its session. Key is the path
+// and reason of the failure, by which the hub tells its session of each
+// failure once, as a daemon tells it of its own. Attach marks the failure
+// of the check the request process made as it attached, before its
+// request, which the hub keeps as its own (DaemonInfo.MountCheckFailed),
+// as a daemon keeps that of its attach. The request process sends it on
+// every relay it opens, the one to the next hub after a move (FrameMoved)
+// too, which starts with no result of its own.
 type MountCheckFailed struct {
-	Error string `json:"error"`
-	Rule  string `json:"rule,omitempty"`
+	Error  string           `json:"error"`
+	Rule   string           `json:"rule,omitempty"`
+	Key    *MountFailureKey `json:"key,omitempty"`
+	Attach bool             `json:"attach,omitempty"`
+}
+
+// MountFailureKey is the path and reason of a failed mount check: two
+// failures with the same key, and the same MountCheckFailed.Rule, are the
+// same failure, whatever else their Error says. Reason is why the check
+// failed (e.g. "writable"); Container and Name, the failing container's ID
+// and name, when the failure names one; ContainerPath, where in the
+// container the check failed, when it fails at a path.
+type MountFailureKey struct {
+	Reason        string `json:"reason"`
+	Container     string `json:"container,omitempty"`
+	Name          string `json:"name,omitempty"`
+	ContainerPath string `json:"container_path,omitempty"`
+}
+
+// MountCheckPassed tells a hub, on a relay, that a stage of a mount check
+// a request process made passed: that of its mount requirements of rule
+// Rule, or, when Rule is empty, that of the protected paths; with Attach,
+// the check it made as it attached, which the hub keeps as its own, as
+// MountCheckFailed.Attach. After it, the hub tells its session of a
+// failure of that stage again, as a daemon does after a check passed.
+type MountCheckPassed struct {
+	Rule   string `json:"rule,omitempty"`
+	Attach bool   `json:"attach,omitempty"`
 }
 
 // DaemonWarning tells the session serving the daemon of a warning about
@@ -553,14 +651,21 @@ type Hello struct {
 // that `hostrunner up` can tell whether what it serves is allowed; a daemon
 // older than the field reports none, and an older session ignores it.
 // Process is the kind of process the daemon actually runs in, "own" or
-// "shared" (the values of settings.Process; not the process setting,
-// which may name another); a daemon older than the field reports none,
-// and an older session ignores it.
+// "shared", or "per-request" for a request process (the values of
+// settings.Process; not the process setting, which may name another); a
+// daemon older than the field reports none, and an older session ignores
+// it.
 // Warnings are the texts of the warnings about the daemon's containers
 // that hold now, those of its latest arm, as the daemon logged them, for
 // a session that starts serving after they were sent (see
 // FrameDaemonWarning); a daemon older than the field, or one that warns
 // of nothing, reports none, and an older session ignores it.
+// Hub means the answer is not a daemon's but that of the hub of an
+// approval session listening on the approval socket of an activation
+// socket (ADR 0014), which a session serves as a daemon but which serves
+// no container, so that `hostrunner up` does not take it for a daemon
+// serving allowed rules; a daemon leaves it out, and an older session or
+// `up` ignores it (see Armed.Hub).
 type DaemonInfo struct {
 	Version            int               `json:"version"`
 	Workspace          string            `json:"workspace"`
@@ -578,6 +683,7 @@ type DaemonInfo struct {
 	MountCheckFailed   string            `json:"mount_check_failed,omitempty"`
 	Process            string            `json:"process,omitempty"`
 	Warnings           []string          `json:"warnings,omitempty"`
+	Hub                bool              `json:"hub,omitempty"`
 }
 
 // RunningList answers FrameRunning: the commands the daemon runs, and
@@ -609,7 +715,10 @@ type Stop struct {
 // as in Waiting, each also naming the kind of list that gave it where that
 // matters; Guards are the guarded reasons, one line each ("explicitly
 // denied: …"), empty unless approving it needs a second confirmation;
-// TimeoutMs is the time left to answer it, in milliseconds.
+// TimeoutMs is the time left to answer it, in milliseconds. HubID is set
+// only by a request process that sends a hub a request again after the
+// hub before moved (FrameMoved; see Relay): the number that hub gave it
+// (Enqueued.HubID), which the next hub keeps as its own.
 type ApprovalRequest struct {
 	ID        uint64   `json:"id"`
 	Argv      []string `json:"argv"`
@@ -617,6 +726,7 @@ type ApprovalRequest struct {
 	Reasons   []string `json:"reasons"`
 	Guards    []string `json:"guards,omitempty"`
 	TimeoutMs int64    `json:"timeout_ms"`
+	HubID     uint64   `json:"hub_id,omitempty"`
 }
 
 // Answer is the human's answer to the approval request ID: an approval of
@@ -714,6 +824,133 @@ const (
 	WithdrawnExpired    EndReason = "expired"                       // its limit ran out
 	WithdrawnStopping   EndReason = "ended: the daemon is stopping" // the daemon drains; a session that predates it shows the text as is
 	WithdrawnMountCheck EndReason = "ended: the mount check failed" // the check of the armed container's mounts failed; likewise
+)
+
+// Relay opens a request process's connection to the approval socket of
+// its runtime directory, where, with an activation socket, the hub of an
+// approval session listens: a daemon.Server that serves no container,
+// only the session's approvals. The hub answers FrameHeld, and from then
+// on it is to the request process what a session serving it is to a
+// daemon: the request process sends it the frames a daemon sends the
+// session serving it (FrameApprovalRequest, FrameWithdrawn, …), naming
+// its requests by its own ids, and the hub, which forwards each to its
+// own session as its own request, acknowledges each with FrameEnqueued
+// once it showed it, or with FrameUnanswered when it cannot, as a daemon
+// refuses it at once, and then sends back FrameAnswer once the human
+// answered, or FrameUnanswered once the request ended unanswered at the
+// hub. Version is ApprovalVersion; the hub refuses another with
+// FrameError. Deadline is when the request process stops waiting for
+// FrameHeld: a hub that no session has served yet holds its answer until
+// its first session serves it, but answers by then (see Held); a zero
+// Deadline is answered at once.
+type Relay struct {
+	Version  int       `json:"version"`
+	Deadline time.Time `json:"deadline,omitzero"`
+}
+
+// Held answers Relay with the standing and session approvals the hub
+// holds, which let commands through in the request process as a daemon's
+// do until the hub tells it one is revoked (FrameHeldRevoked), the
+// session approvals until the hub moves (FrameMoved), and whether a session
+// serves the hub (Served): only then does a refusal hint at --ask. A hub that
+// no session has served yet, as it starts or takes the approval socket over,
+// holds Held until its first session serves it, then answers Served; should
+// none serve it before the request process stops waiting (Relay.Deadline), it
+// answers in time, not Served. Once a session has served it, a hub answers at
+// once. MountChecks says that the hub takes the results
+// of the request process's mount checks (FrameMountCheckFailed, with its
+// relay fields, and FrameMountCheckPassed): a hub that predates it refuses
+// those frames and ends the relay, so a request process sends it none.
+type Held struct {
+	Approvals   []HeldApproval `json:"approvals"`
+	Served      bool           `json:"served"`
+	MountChecks bool           `json:"mount_checks,omitempty"`
+}
+
+// HeldApproval is a standing or session approval and the path failures
+// it passes as given: those the human saw when granting it.
+type HeldApproval struct {
+	Standing
+	Passes []PathPass `json:"passes,omitempty"`
+}
+
+// HeldRevoked tells a request process (FrameHeldRevoked) that the hub's
+// session revoked approval N, by the number the hub gave it in Held
+// (Standing.N): the request process holds it no more, so that no request
+// it decides from then on is let through by it, as none is in the hub. A
+// command it let through before keeps running. The hub tells every relay
+// it took, whether or not its Held carried N: a relay taken as N was
+// revoked may have been answered with it. A hub sends it on no relay
+// after FrameMoved.
+type HeldRevoked struct {
+	N uint64 `json:"n"`
+}
+
+// PathPass is a path failure an approval passes as given: the argument at
+// argv index Index, failing its path check for Message.
+type PathPass struct {
+	Index   int    `json:"index"`
+	Message string `json:"message"`
+}
+
+// Enqueued tells a request process that the hub showed its request ID to
+// the hub's session as the hub's request HubID, the number the human and
+// the hub's log know it by, and the request process's log names it by.
+type Enqueued struct {
+	ID    uint64 `json:"id"`
+	HubID uint64 `json:"hub_id"`
+}
+
+// Moved tells the session that took over a hub's session (FrameMoved)
+// the last request number the hub gave, LastRequest: the session's own
+// hub numbers its new requests after it, and keeps the numbers of the
+// requests the request processes send it again (ApprovalRequest.HubID),
+// so a request keeps its number across the move. Listener says that the
+// hub hands its approval socket over, still listening, so that the
+// session's hub serves it rather than listening anew: right after the
+// frame the hub sends one byte carrying the socket's descriptor
+// (SCM_RIGHTS), which the session reads with transport.ReceiveListener
+// before anything else on the connection. Without it the hub has closed
+// and removed the socket, and the session listens there anew.
+type Moved struct {
+	LastRequest uint64 `json:"last_request"`
+	Listener    bool   `json:"listener,omitempty"`
+}
+
+// Grant asks the hub to grant a standing or session approval, as Kind
+// says, of Argv from the container directory Cwd, guarded or not, passing
+// as given the path failures Passes: the request process sends it once
+// the command the human approved with that answer, the hub's request
+// Request, passed every check, right before it starts, as a daemon grants
+// one then. The hub answers nothing: a session approval belongs to the
+// session serving the hub, and none is granted while none serves.
+type Grant struct {
+	Request uint64     `json:"request"`
+	Argv    []string   `json:"argv"`
+	Cwd     string     `json:"cwd"`
+	Guarded bool       `json:"guarded,omitempty"`
+	Passes  []PathPass `json:"passes,omitempty"`
+	Kind    Scope      `json:"kind"`
+}
+
+// Unanswered tells a request process that the hub ended its request ID
+// unanswered, for Reason; it takes no answer any more.
+type Unanswered struct {
+	ID     uint64           `json:"id"`
+	Reason UnansweredReason `json:"reason"`
+}
+
+// UnansweredReason is why the hub ended a request unanswered, as
+// Unanswered gives it: the request process refuses its client as a daemon
+// does for that reason.
+type UnansweredReason string
+
+// Reasons the hub ends a request unanswered.
+const (
+	UnansweredNoSession   UnansweredReason = "no session"   // no session serves the hub
+	UnansweredTooLarge    UnansweredReason = "too large"    // the request exceeds a frame
+	UnansweredSessionLeft UnansweredReason = "session left" // the session serving the hub left
+	UnansweredStopping    UnansweredReason = "stopping"     // the hub stops
 )
 
 // SharedVersion is the version of the control socket's protocol, which

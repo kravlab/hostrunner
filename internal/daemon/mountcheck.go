@@ -29,6 +29,8 @@ const (
 	mountUnreadableMessageForm  = "the daemon cannot read the mounts of %s to check them: every command is refused"
 	mountUncheckableMessageForm = "the daemon cannot check the mounts of %s: every command is refused"
 	mountWritableMessageForm    = "%s can write %s, so it could change the daemon's configuration: every command is refused until it is mounted read-only"
+	mountReachableMessageForm   = "%s can reach %s, which holds the files the request process runs with " +
+		"(its environment, arm record, rules copy): every command is refused until no mount reaches it"
 	// Of a failed mount requirement: the container, the container path,
 	// then the rule.
 	mountNotMountedMessageForm  = "%s does not have %s as a mount point of its own, which rule %q requires: the command is refused until it is mounted"
@@ -146,6 +148,10 @@ type mountChecker interface {
 	// the caller (see mountState.reporting), until the returned function is
 	// called.
 	holdReports() (release func())
+	// relayAttach tells the hub a request process relays through, each time
+	// it joins one, the result of the attach-time check (see
+	// mountState.relayAttach).
+	relayAttach()
 }
 
 // noMountCheck is the mountChecker of a Server that does not check the
@@ -183,6 +189,10 @@ func (noMountCheck) requestRefusal(context.Context, requester, []ruleRequirement
 	return nil
 }
 
+// relayAttach tells the hub nothing: no check ran as the request process
+// attached.
+func (noMountCheck) relayAttach() {}
+
 // mountState is the result of the latest check of the armed container's
 // mounts (see WithMountCheck), the mountChecker of a Server that checks
 // them.
@@ -199,7 +209,9 @@ type mountState struct {
 	liveCheck MountCheck
 	// requestsStarted counts the live checks started: each takes the next
 	// number as it starts, which orders their results (see
-	// requestChecked).
+	// requestChecked). A hub, which makes none, counts the results its
+	// request processes forward instead, each taking the next number as
+	// it arrives (see requestRelayed and attachRelayed).
 	requestsStarted atomic.Uint64
 
 	mu sync.Mutex
@@ -226,6 +238,11 @@ type mountState struct {
 	// its commands; the zero key once a check of a request that has them
 	// passed them, none before any was checked. Guarded by reporting.
 	ruleFailures map[string]recordedFailure
+	// attachFailure is, for a hub, the path and reason of the latest
+	// attach-time check one of its request processes forwarded that
+	// failed; the zero key once one passed, or before any failed (see
+	// attachRelayed). Guarded by reporting.
+	attachFailure recordedFailure
 }
 
 // recordedFailure is the latest result of one stage of the per-request
@@ -244,6 +261,7 @@ type mountFailureKind string
 // Reasons a mount check fails.
 const (
 	mountWritable    mountFailureKind = "writable"      // a container can write a protected path (mountcheck.WritableError)
+	mountReachable   mountFailureKind = "reachable"     // a request process path is reachable (mountcheck.ReachableError)
 	mountUnreadable  mountFailureKind = "unreadable"    // a container's mounts cannot be read (mountcheck.UnreadableError)
 	mountNotMounted  mountFailureKind = "not mounted"   // a required path is not a mount of its own (mountcheck.NotMountedError)
 	mountNotReadOnly mountFailureKind = "not read-only" // a container can write a path required read-only (mountcheck.ReadOnlyRequirementError)
@@ -262,6 +280,9 @@ const (
 var mountFailureMessages = map[mountFailureKind]func(key mountFailureKey, subject func() string) string{
 	mountWritable: func(key mountFailureKey, subject func() string) string {
 		return fmt.Sprintf(mountWritableMessageForm, subject(), key.containerPath)
+	},
+	mountReachable: func(key mountFailureKey, subject func() string) string {
+		return fmt.Sprintf(mountReachableMessageForm, subject(), key.containerPath)
 	},
 	mountUnreadable: func(_ mountFailureKey, subject func() string) string {
 		return fmt.Sprintf(mountUnreadableMessageForm, subject())
@@ -296,9 +317,9 @@ const (
 type mountFailureKey struct {
 	stage         mountStage
 	kind          mountFailureKind
-	container     string // the container ID, of a writable, unreadable or uncheckable container or one failing a mount requirement
+	container     string // the ID of the failing container
 	name          string // the name of that container; "" when it has none or the failure names no container
-	containerPath string // where in the container a protected path is writable, or a mount requirement fails
+	containerPath string // the container path that is writable, reachable, or fails a mount requirement
 	// rule is the rule whose mount requirements failed, for a failure of
 	// the requirements stage; "" otherwise.
 	rule string
@@ -372,6 +393,9 @@ func failureKey(failure error, stage mountStage, rule string) mountFailureKey {
 	if w, ok := errors.AsType[*mountcheck.WritableError](failure); ok {
 		return mountFailureKey{kind: mountWritable, container: w.Container, name: w.Name, containerPath: w.ContainerPath}
 	}
+	if r, ok := errors.AsType[*mountcheck.ReachableError](failure); ok {
+		return mountFailureKey{kind: mountReachable, container: r.Container, name: r.Name, containerPath: r.ContainerPath}
+	}
 	if u, ok := errors.AsType[*mountcheck.UnreadableError](failure); ok {
 		return mountFailureKey{kind: mountUnreadable, container: u.Container, name: u.Name}
 	}
@@ -380,6 +404,35 @@ func failureKey(failure error, stage mountStage, rule string) mountFailureKey {
 		return mountFailureKey{kind: mountUncheckable, container: u.Container, name: u.Name}
 	}
 	return mountFailureKey{kind: mountUncheckable}
+}
+
+// wire returns k, the key of a failure, as a request process forwards it
+// to its hub (protocol.MountCheckFailed.Key); its stage and rule go in
+// MountCheckFailed.Rule (see relayedKey).
+func (k mountFailureKey) wire() *protocol.MountFailureKey {
+	return &protocol.MountFailureKey{
+		Reason:        string(k.kind),
+		Container:     k.container,
+		Name:          k.name,
+		ContainerPath: k.containerPath,
+	}
+}
+
+// relayedKey returns the key of m, a failure a request process forwarded
+// to its hub with its key (see wire): of the requirements stage of m.Rule
+// when it names one, of the protected paths otherwise.
+func relayedKey(m protocol.MountCheckFailed) mountFailureKey {
+	key := mountFailureKey{
+		kind:          mountFailureKind(m.Key.Reason),
+		container:     m.Key.Container,
+		name:          m.Key.Name,
+		containerPath: m.Key.ContainerPath,
+		rule:          m.Rule,
+	}
+	if m.Rule != "" {
+		key.stage = stageRequirements
+	}
+	return key
 }
 
 // mountSnapshot is the result of the latest mount check, read at once.
@@ -443,6 +496,9 @@ func (m *mountState) snapshot() mountSnapshot {
 // mountState.failureRefusal); the daemon log, the session's notice and
 // protocol.DaemonInfo.MountCheckFailed carry the error's text, which
 // names its ID, name and config file.
+//
+// A hub (see WithHub) ignores it: it checks no mounts itself and keeps
+// the results its request processes forward instead.
 func WithMountCheck(offHint string, check MountCheck) Option {
 	return func(s *Server) { s.mountOffHint, s.mountLiveCheck = &offHint, check }
 }
@@ -529,9 +585,12 @@ func (m *mountState) rearmed(armedAt time.Time) {
 // its host paths, and the approval session serving the Server, if it reads
 // it (protocol.Serve.MountCheck), is told. Every --ask request still
 // waiting for an answer ends for it (protocol.WithdrawnMountCheck), its
-// client refused as a new request would be. It is safe for concurrent use
-// with request handling and MountRearmed, and does nothing without
-// WithMountCheck.
+// client refused as a new request would be. A request process given it
+// before it serves (WithSessionSocket) tells its hub of the result, a
+// pass too, each time it joins one, the next after a move too (see
+// mountState.relayAttach). It is safe for
+// concurrent use with request handling and MountRearmed, and does nothing
+// without WithMountCheck.
 func (s *Server) MountChecked(armedAt time.Time, err error) { s.mount.checked(armedAt, err) }
 
 // checked is MountChecked of a Server that checks the mounts: it records
@@ -666,35 +725,86 @@ func (m *mountState) requestChecked(seq uint64, protected error, required []rule
 	if protected != nil {
 		return
 	}
+	for _, r := range required {
+		m.recordRule(r.rule, func(f *recordedFailure) { m.record(f, seq, r.err, stageRequirements, r.rule) })
+	}
+}
+
+// recordRule has record record a result of the requirements stage for
+// rule in ruleFailures[rule], which it creates for the first. The caller
+// holds reporting.
+func (m *mountState) recordRule(rule string, record func(f *recordedFailure)) {
 	if m.ruleFailures == nil {
 		m.ruleFailures = make(map[string]recordedFailure)
 	}
-	for _, r := range required {
-		// Kept once it passes, so that its seq still drops stale results.
-		f := m.ruleFailures[r.rule]
-		m.record(&f, seq, r.err, stageRequirements, r.rule)
-		m.ruleFailures[r.rule] = f
-	}
+	// Kept once it passes, so that its seq still drops stale results.
+	f := m.ruleFailures[rule]
+	record(&f)
+	m.ruleFailures[rule] = f
 }
 
 // record records in f the result of the live check numbered seq, failure,
 // of stage (of the requirements of rule for stageRequirements, "" for
-// stageProtected; see failureKey), unless it is stale, and tells the
-// session serving the daemon of a failure unlike the one f holds (see
-// requestChecked). The caller holds reporting.
+// stageProtected; see failureKey), as recordKey does, and, unless it is
+// stale, forwards it, a failure or a pass, to the hub of a request process
+// relaying its approvals (see tellHub), which keeps the record of its
+// request processes, each having a record of its own request alone (see
+// requestRelayed). The caller holds reporting.
 func (m *mountState) record(f *recordedFailure, seq uint64, failure error, stage mountStage, rule string) {
+	key := failureKey(failure, stage, rule)
+	var failed string
+	if failure != nil {
+		failed = failure.Error()
+	}
+	switch {
+	case !m.recordKey(f, seq, key, failed):
+	case failure != nil:
+		m.approvals.tellHub(
+			protocol.FrameMountCheckFailed,
+			protocol.MountCheckFailed{Error: failed, Rule: key.rule, Key: key.wire()},
+		)
+	default:
+		m.approvals.tellHub(protocol.FrameMountCheckPassed, protocol.MountCheckPassed{Rule: rule})
+	}
+}
+
+// recordKey records in f key, the key of the result of the live check
+// numbered seq, which failed saying failed when key is not the zero key,
+// unless it is stale (see requestChecked), and reports whether it
+// recorded it; it tells the session serving the daemon of a failure
+// unlike the one f holds. The caller holds reporting.
+func (m *mountState) recordKey(f *recordedFailure, seq uint64, key mountFailureKey, failed string) bool {
 	if seq < f.seq {
-		return
+		return false
 	}
 	f.seq = seq
-	key := failureKey(failure, stage, rule)
 	if key == f.key {
-		return
+		return true
 	}
 	f.key = key
-	if failure != nil {
-		m.approvals.tellMountCheckFailed(failure, key.rule)
+	if key != (mountFailureKey{}) {
+		m.approvals.tellMountCheckFailed(failed, key.rule)
 	}
+	return true
+}
+
+// requestRelayed is a hub's record of the result of a per-request check
+// one of its request processes forwarded (see record): key, the key of a
+// failure that failed says why of, or the zero key of a pass, for the
+// requirements of rule, or for the protected paths when rule is "". The
+// hub records it, numbered as it
+// arrives, as a daemon records the result of its own check (see
+// requestChecked), so that its session is told of each failure once per
+// path and reason, whichever request process it refused.
+func (m *mountState) requestRelayed(rule string, key mountFailureKey, failed string) {
+	m.reporting.Lock()
+	defer m.reporting.Unlock()
+	seq := m.requestsStarted.Add(1)
+	if rule == "" {
+		m.recordKey(&m.requestFailure, seq, key, failed)
+		return
+	}
+	m.recordRule(rule, func(f *recordedFailure) { m.recordKey(f, seq, key, failed) })
 }
 
 // failureRefusal returns the refusal of a run, dry run or --ask from who
@@ -759,14 +869,90 @@ func (m *mountState) holdReports() (release func()) {
 	return m.reporting.Unlock
 }
 
+// relayAttach tells the hub the request process relays through, each time
+// it joins one (see joinSession) or follows its hub's move to the next
+// (see hubLink.rejoin), the result of the check it made as it attached,
+// before it serves its request (see MountChecked), a failure or a pass, so
+// that the hub's session learns of it as a daemon's does (see
+// attachRelayed). The next hub starts with no result, so each is told. A
+// check that has not run, pending, tells nothing. It takes reporting, then
+// the approvals' lock and the hub's frameWriter's, so the caller holds none
+// of the locks (see the order of the locks in Server).
+func (m *mountState) relayAttach() {
+	m.reporting.Lock()
+	defer m.reporting.Unlock()
+	r := m.snapshot()
+	switch {
+	case !r.checked:
+	case r.failure != nil:
+		key := failureKey(r.failure, stageProtected, "")
+		m.approvals.tellHub(
+			protocol.FrameMountCheckFailed,
+			protocol.MountCheckFailed{Error: r.failure.Error(), Key: key.wire(), Attach: true},
+		)
+	default:
+		m.approvals.tellHub(protocol.FrameMountCheckPassed, protocol.MountCheckPassed{Attach: true})
+	}
+}
+
+// attachRelayed is a hub's record of the result of the attach-time check
+// of one of its request processes (protocol.MountCheckFailed.Attach,
+// protocol.MountCheckPassed.Attach): key, the key of a failure that failed
+// says why of, or the zero key of a pass. As a daemon records its own (see
+// checked), it becomes the hub's latest result, which its DaemonInfo
+// carries and a session starting to serve it is told of (see
+// serveSession). Every request process makes that check, so the session
+// serving the hub is told of a failure as of a per-request one, once per
+// path and reason, again after a pass (see attachFailure), and so is a
+// session starting to serve it: a failure with the key of the one before
+// counts as no new failed check (see mountSnapshot.failures). Unlike
+// checked, it ends no request waiting for an answer.
+func (m *mountState) attachRelayed(key mountFailureKey, failed string) {
+	m.reporting.Lock()
+	defer m.reporting.Unlock()
+	var failure error
+	if key != (mountFailureKey{}) {
+		failure = errors.New(failed)
+	}
+	m.mu.Lock()
+	m.latest.checked, m.latest.failure = true, failure
+	if failure != nil && key != m.attachFailure.key {
+		m.latest.failures++
+	}
+	m.mu.Unlock()
+	m.recordKey(&m.attachFailure, m.requestsStarted.Add(1), key, failed)
+}
+
+// tellHub sends the hub that the connection serving the Server goes to,
+// for a request process relaying its approvals (see sessionConn.relay), a
+// frame of type t carrying v, a result of its mount check, if that hub
+// takes them (sessionConn.hubMountChecks); with no such connection or an
+// older hub, nothing: its request goes on as before. As in enqueue, a hub
+// that does not take the frame is gone: the connection is closed.
+func (a *approvals) tellHub(t protocol.FrameType, v any) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	c := a.serving
+	a.mu.Unlock()
+	if c == nil || !c.relay || !c.hubMountChecks {
+		return
+	}
+	if err := c.out.writeJSON(t, v); err != nil {
+		c.conn.Close()
+	}
+}
+
 // tellMountCheckFailed tells the session serving the daemon, if it reads
 // the frame (protocol.Serve.MountCheck), that a per-request mount check
-// failed with failure, which the frame names in Rule, not in Error, when
-// it is a failure of the requirements stage, of the mount requirements of
-// rule; rule is "" for one of the protected paths. Unlike
-// mountCheckFailed, it ends no request. A session that does not take the
-// frame is gone, as in enqueue.
-func (a *approvals) tellMountCheckFailed(failure error, rule string) {
+// failed, failed saying why, a failure the frame names in Rule, not in
+// Error, when it is a failure of the requirements stage, of the mount
+// requirements of rule; rule is "" for one of the protected paths, or for
+// an attach-time failure a hub's request process forwarded (see
+// mountState.attachRelayed). Unlike mountCheckFailed, it ends no request.
+// A session that does not take the frame is gone, as in enqueue.
+func (a *approvals) tellMountCheckFailed(failed, rule string) {
 	if a == nil {
 		return
 	}
@@ -776,7 +962,7 @@ func (a *approvals) tellMountCheckFailed(failure error, rule string) {
 	if c == nil {
 		return
 	}
-	if err := c.sendMountCheckFailed(c.out.writeJSON, failure.Error(), rule); err != nil {
+	if err := c.sendMountCheckFailed(c.out.writeJSON, failed, rule); err != nil {
 		c.conn.Close()
 	}
 }

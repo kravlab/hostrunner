@@ -27,14 +27,18 @@ func TestRegisterRestartAddsTheFlagsOfStopAndTheDaemonsPaths(t *testing.T) {
 	if want := []string{"config", "config-file", "devcontainer-id", "id-label", "mount-check", "no-mount-check", "process", "rules-file", "runtime-root", "settings", "stop-timeout", "workspace-settings"}; !slices.Equal(got, want) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
-	if got, want := settings.RestartUsage(), "[--settings <path>] [--workspace-settings <path>] [--rules-file <path>] [--mount-check | --no-mount-check] [--process <own|shared>] [--id-label <name=value>]... [--config-file <path>] [--devcontainer-id <id>] [--runtime-root <path>] [--stop-timeout <duration>]"; got != want {
+	if got, want := settings.RestartUsage(), "[--settings <path>] [--workspace-settings <path>] "+
+		"[--rules-file <path>] [--mount-check | --no-mount-check] [--process <own|shared|per-request>] "+
+		"[--id-label <name=value>]... [--config-file <path>] [--devcontainer-id <id>] "+
+		"[--runtime-root <path>] [--stop-timeout <duration>]"; got != want {
 		t.Fatalf("RestartUsage: got %q, want %q", got, want)
 	}
 }
 
 // restart resolves its own settings with ResolveHost and the new
 // daemon's, for the old daemon's workspace, with Resolve: each reads
-// the keys and the flags of its own alone.
+// the keys and the flags of its own alone, but the stop timeout, which
+// the new daemon's up takes as restart does.
 func TestRestartResolvesItsSettingsAndTheNewDaemonsApart(t *testing.T) {
 	ws := t.TempDir()
 	host := writeFile(t, "stop_timeout: 1m\ngrace: 2m\n"+section(ws, "poll_interval: 3s"))
@@ -50,6 +54,7 @@ func TestRestartResolvesItsSettingsAndTheNewDaemonsApart(t *testing.T) {
 	got, err := f.Resolve(vars, ws)
 	want := defaults
 	want.RulesFile, want.Grace, want.PollInterval, want.AskTimeout, want.ReadyTimeout = "/r/hostrun.yaml", 2*time.Minute, 3*time.Second, 4*time.Minute, 5*time.Second
+	want.StopTimeout = time.Minute
 	if err != nil || !reflect.DeepEqual(got.Settings, want) {
 		t.Fatalf("Resolve: got %+v, %v; want %+v", got, err, want)
 	}
@@ -98,7 +103,7 @@ func TestResolveRestartKeepsTheRunningDaemonsSelector(t *testing.T) {
 	}
 	got, err := f.ResolveRestart(env(nil), noWorkspace, running)
 	want := defaults
-	want.Grace = 2 * time.Minute
+	want.Grace, want.StopTimeout = 2*time.Minute, settings.DefaultStopTimeout
 	want.IDLabels, want.ConfigFile, want.DevcontainerID = []string{"a=b", "c=d"}, "/w/devcontainer.json", devcontainerID
 	if err != nil || !reflect.DeepEqual(got.Settings, want) {
 		t.Fatalf("got %+v, %v; want %+v", got.Settings, err, want)

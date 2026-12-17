@@ -1,4 +1,4 @@
-package main
+package serving
 
 import (
 	"context"
@@ -25,7 +25,7 @@ import (
 // and the panic, with its stack, reaches the log of the daemon that
 // panicked and the process log, not the other daemon's log.
 func TestSharedProcessEndsOnlyTheDaemonWhoseWatchPanics(t *testing.T) {
-	cfgs := map[string]serveConfig{"a": sharedWatchConfig(t), "b": sharedWatchConfig(t)}
+	cfgs := map[string]Config{"a": sharedWatchConfig(t), "b": sharedWatchConfig(t)}
 	runtimes := map[string]*watchtest.Runtime{"a": {}, "b": {}}
 	prepare := func(args, _ []string) (shared.Daemon, error) {
 		return newSharedDaemon(cfgs[args[0]], []watch.Runtime{runtimes[args[0]]})
@@ -63,7 +63,15 @@ func TestSharedProcessEndsOnlyTheDaemonWhoseWatchPanics(t *testing.T) {
 	}
 	b := cfgs["b"]
 	tr := transport.Unix{Path: b.socket}
-	if code := client.Run(context.Background(), tr, []string{"true"}, b.containerWorkspace, strings.NewReader(""), io.Discard, io.Discard); code != 0 {
+	if code := client.Run(
+		context.Background(),
+		tr,
+		[]string{"true"},
+		b.ContainerWorkspace,
+		strings.NewReader(""),
+		io.Discard,
+		io.Discard,
+	); code != 0 {
 		t.Errorf("the other daemon ran an allowed command with exit %d, want 0", code)
 	}
 	approvalSession(t, b)
@@ -91,12 +99,12 @@ func TestSharedProcessEndsOnlyTheDaemonWhoseWatchPanics(t *testing.T) {
 // for longer than any test, and whose rules allow `true` with no
 // arguments, unchecked by the mount check, so the daemon serves until it
 // is stopped.
-func sharedWatchConfig(t *testing.T) serveConfig {
+func sharedWatchConfig(t *testing.T) Config {
 	t.Helper()
 	cfg := watchConfig(t)
 	cfg.StartupTimeout = time.Hour
 	cfg.MountCheck = false
-	cfg.RulesFile = filepath.Join(cfg.workspace, "hostrun.yaml")
+	cfg.RulesFile = filepath.Join(cfg.Workspace, "hostrun.yaml")
 	if err := os.WriteFile(cfg.RulesFile, []byte("rules:\n  - command: true\n    args: none\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +115,7 @@ func sharedWatchConfig(t *testing.T) serveConfig {
 // which must see, within 5 s, its hello answered with FrameDaemonInfo,
 // its FrameServe with FrameServing and then its FrameStanding with a
 // FrameStandingList without error.
-func approvalSession(t *testing.T, cfg serveConfig) {
+func approvalSession(t *testing.T, cfg Config) {
 	t.Helper()
 	c, err := transport.Unix{Path: launch.ApprovalSocket(filepath.Dir(cfg.socket))}.Dial(context.Background())
 	if err != nil {
@@ -142,7 +150,7 @@ func approvalSession(t *testing.T, cfg serveConfig) {
 
 // daemonLog returns the daemon.log of the daemon of cfg, beside its
 // socket.
-func daemonLog(t *testing.T, cfg serveConfig) string {
+func daemonLog(t *testing.T, cfg Config) string {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join(filepath.Dir(cfg.socket), launch.LogName))
 	if err != nil {

@@ -152,10 +152,16 @@ func (r *approvedRun) feed() *runFeed {
 	return r.a.runFeed()
 }
 
-// output tells the session of p, a chunk of r's output on stderr or
-// stdout.
+// output tells the session serving the daemon now of p, a chunk of r's
+// output on stderr or stdout.
 func (r *approvedRun) output(stderr bool, p []byte) {
-	if feed := r.feed(); feed != nil && len(p) > 0 {
+	r.outputTo(r.feed(), stderr, p)
+}
+
+// outputTo tells the session whose run feed is feed, nil for none, of p, a
+// chunk of r's output on stderr or stdout.
+func (r *approvedRun) outputTo(feed *runFeed, stderr bool, p []byte) {
+	if feed != nil && len(p) > 0 {
 		feed.output(r.id, stderr, p)
 	}
 }
@@ -209,9 +215,16 @@ type runTee struct {
 }
 
 // Write writes p to the container, then hands the session what it took.
+// The session is the one serving the daemon before the container takes p,
+// not after: a session that starts serving meanwhile, whose contract is
+// that output from before it served is not received, is not told what the
+// container, and so the client, already had. The price is that a chunk
+// written just after a take over, whose session was chosen before it,
+// reaches the session taken over from.
 func (t runTee) Write(p []byte) (int, error) {
+	feed := t.run.feed()
 	n, err := t.w.Write(p)
-	t.run.output(t.stderr, p[:n])
+	t.run.outputTo(feed, t.stderr, p[:n])
 	return n, err
 }
 
@@ -278,10 +291,12 @@ func (f *runFeed) output(run uint64, stderr bool, p []byte) {
 	f.signal()
 }
 
-// ended queues the end of a run, with the bytes of its output dropped.
+// ended queues the end of a run, with the bytes of its output dropped
+// added to those m counts already: those a hub's request process dropped
+// before the hub (see relay).
 func (f *runFeed) ended(m protocol.RunEnded) {
 	f.mu.Lock()
-	m.Dropped = f.dropped[m.Run]
+	m.Dropped += f.dropped[m.Run]
 	delete(f.dropped, m.Run)
 	f.queueLocked(runFrame{t: protocol.FrameRunEnded, v: m})
 	f.mu.Unlock()

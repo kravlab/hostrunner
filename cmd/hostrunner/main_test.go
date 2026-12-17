@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -16,11 +15,10 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
+	"github.com/kravlab/hostrunner/internal/activation/activationtest"
 	"github.com/kravlab/hostrunner/internal/allow"
 	"github.com/kravlab/hostrunner/internal/allow/allowtest"
 	"github.com/kravlab/hostrunner/internal/client"
@@ -30,15 +28,25 @@ import (
 	"github.com/kravlab/hostrunner/internal/launch"
 	"github.com/kravlab/hostrunner/internal/protocol"
 	"github.com/kravlab/hostrunner/internal/rules"
-	"github.com/kravlab/hostrunner/internal/selector"
+	"github.com/kravlab/hostrunner/internal/serving"
+	"github.com/kravlab/hostrunner/internal/serving/servingtest"
 	"github.com/kravlab/hostrunner/internal/settings"
 	"github.com/kravlab/hostrunner/internal/settings/settingstest"
 	"github.com/kravlab/hostrunner/internal/stop"
 	"github.com/kravlab/hostrunner/internal/transport"
 	"github.com/kravlab/hostrunner/internal/update"
-	"github.com/kravlab/hostrunner/internal/watch"
-	"github.com/kravlab/hostrunner/internal/watch/watchtest"
 )
+
+// TestMain runs the fake systemctl, or its activator, when the test binary
+// was started as one (see activationtest.Main), and otherwise the tests,
+// removing the binaries the tests of a request process built (see
+// binaries) once they have run.
+func TestMain(m *testing.M) {
+	activationtest.Main()
+	code := m.Run()
+	removeBinaries()
+	os.Exit(code)
+}
 
 func TestBuildVersionReportsTheModuleVersion(t *testing.T) {
 	tests := []struct {
@@ -145,144 +153,30 @@ func TestParseVersionHelpIsTheFlagHelp(t *testing.T) {
 	}
 }
 
-func TestParseServeAcceptsAllFlags(t *testing.T) {
-	got, err := parseServe([]string{"--socket", "/run/h.sock", "--workspace", "/home/u/app", "--container-workspace", "/workspaces/app"}, withDataHome(noEnv), io.Discard)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := serveConfig{
-		socket:            "/run/h.sock",
-		workspaceFlags:    workspaceFlags{workspace: "/home/u/app", containerWorkspace: "/workspaces/app"},
-		workspaceSettings: "/home/u/app/.devcontainer/hostrunner.yaml",
-		allows:            allow.Store{Dir: "/data/hostrunner/allow"},
-		runsIn:            settings.ProcessOwn,
-		environment:       daemon.ProcessEnvironment(),
-		Settings:          tuned("/home/u/app/.devcontainer/hostrunner-rules.yaml", 30*time.Minute, 15*time.Second, true),
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("got %+v, want %+v", got, want)
-	}
-}
-
-func TestParseServeAcceptsWatchSettings(t *testing.T) {
-	got, err := parseServe([]string{
-		"--socket", "/run/h.sock", "--workspace", "/w", "--container-workspace", "/c",
-		"--watch", "--startup-timeout", "5m", "--grace", "3s",
-	}, withDataHome(noEnv), io.Discard)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !got.watch || got.StartupTimeout != 5*time.Minute || got.Grace != 3*time.Second {
-		t.Fatalf("got %+v, want watch with 5m startup timeout and 3s grace", got)
-	}
-}
-
-// The watcher of a serve --watch is configured with the workspace and the
-// settings that tune it, among them the age at which the check of a
-// request inspects a stopped armed container again.
-func TestWatcherConfigTakesTheWatchSettingsOfTheServeConfig(t *testing.T) {
-	cfg := serveConfig{Settings: settings.Settings{
-		StartupTimeout: time.Hour, Grace: time.Minute, PollInterval: 2 * time.Second,
-		StoppedInspectionMaxAge: 7 * time.Second,
-	}}
-	cfg.workspace = "/w"
-	got, err := watcherConfig(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tt := range []struct {
-		name      string
-		got, want any
-	}{
-		{"Workspace", got.Workspace, "/w"},
-		{"Selector's filter", got.Selector.Filter(), selector.LabelFilter{Name: selector.LocalFolderLabel, Value: "/w"}},
-		{"PollInterval", got.PollInterval, 2 * time.Second},
-		{"StoppedInspectionMaxAge", got.StoppedInspectionMaxAge, 7 * time.Second},
-		{"QueryTimeout", got.QueryTimeout, queryTimeout},
-		{"StartupTimeout", got.StartupTimeout, time.Hour},
-		{"Grace", got.Grace, time.Minute},
-	} {
-		if tt.got != tt.want {
-			t.Errorf("%s: got %v, want %v", tt.name, tt.got, tt.want)
-		}
-	}
-}
-
-// The watcher's container selector is the one the serve config's
-// settings give: id labels in place of the workspace's local folder
-// label, and a config file that leaves out the containers of the
-// workspace's other configs.
-func TestWatcherConfigTakesTheContainerSelectorOfTheServeConfig(t *testing.T) {
-	cfg := serveConfig{Settings: settings.Settings{IDLabels: []string{"app=agent"}}}
-	cfg.workspace = "/w"
-	got, err := watcherConfig(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if f, want := got.Selector.Filter(), (selector.LabelFilter{Name: "app", Value: "agent"}); f != want {
-		t.Errorf("with an id label: filter %+v, want %+v", f, want)
-	}
-
-	cfg = serveConfig{Settings: settings.Settings{ConfigFile: "/w/.devcontainer/a/devcontainer.json"}}
-	cfg.workspace = "/w"
-	if got, err = watcherConfig(cfg); err != nil {
-		t.Fatal(err)
-	}
-	own := map[string]string{"devcontainer.local_folder": "/w", "devcontainer.config_file": "/w/.devcontainer/a/devcontainer.json"}
-	other := map[string]string{"devcontainer.local_folder": "/w", "devcontainer.config_file": "/w/.devcontainer/b/devcontainer.json"}
-	if !got.Selector.Picks(own) {
-		t.Error("with a config file: the container of that config is not picked")
-	}
-	if got.Selector.Picks(other) {
-		t.Error("with a config file: the container of another config is picked")
-	}
-}
-
-func TestParseServeRequiresEveryFlag(t *testing.T) {
-	full := map[string]string{"--socket": "/run/h.sock", "--workspace": "/home/u/app", "--container-workspace": "/workspaces/app"}
-	for missing := range full {
-		var args []string
-		for flag, value := range full {
-			if flag != missing {
-				args = append(args, flag, value)
-			}
-		}
-		if _, err := parseServe(args, noEnv, io.Discard); err == nil {
-			t.Errorf("expected an error when %s is missing", missing)
-		}
-	}
-}
-
-func TestParseServeRejectsPositionalArguments(t *testing.T) {
-	args := []string{"--socket", "/run/h.sock", "--workspace", "/w", "--container-workspace", "/c", "extra"}
-	if _, err := parseServe(args, noEnv, io.Discard); err == nil {
-		t.Fatal("expected an error for an unexpected positional argument")
-	}
-}
-
-// The allow store serve checks a hand edit in is the one allow.Open
-// opens; with no place to keep an allow there is nothing to check
-// against, which is an error.
-func TestParseServeFindsTheAllowStore(t *testing.T) {
-	args := []string{"--socket", "/run/h.sock", "--workspace", "/w", "--container-workspace", "/c"}
-	got, err := parseServe(args, envOf(map[string]string{"HOME": "/home/u"}), io.Discard)
-	if want := "/home/u/.local/share/hostrunner/allow"; err != nil || got.allows.Dir != want {
-		t.Fatalf("got %q, %v; want %q", got.allows.Dir, err, want)
-	}
-	if _, err := parseServe(args, noEnv, io.Discard); err == nil || !strings.Contains(err.Error(), "XDG_DATA_HOME") {
-		t.Fatalf("got %v, want an error naming XDG_DATA_HOME", err)
-	}
-}
-
 // up tells the human, on its output, what it says besides an error (see
 // launch.Config.Stderr).
 func TestParseUpBuildsLaunchConfig(t *testing.T) {
 	exe := "/home/u/.local/bin/hostrunner"
 	var output strings.Builder
-	got, err := parseUp([]string{"--dir", "/run/user/1000/hostrunner/abc", "--workspace", "/home/u/app", "--container-workspace", "/workspaces/app"}, exe, withDataHome(noEnv), &output)
+	got, err := parseUp(
+		[]string{
+			"--dir", "/run/user/1000/hostrunner/abc",
+			"--workspace", "/home/u/app",
+			"--container-workspace", "/workspaces/app",
+		},
+		exe,
+		servingtest.WithDataHome(servingtest.NoEnv),
+		&output,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
+	tuned := servingtest.Tuned(
+		"/home/u/app/.devcontainer/hostrunner-rules.yaml",
+		30*time.Minute,
+		15*time.Second,
+		true,
+	)
 	want := launch.Config{
 		Dir:                "/run/user/1000/hostrunner/abc",
 		Workspace:          "/home/u/app",
@@ -292,10 +186,36 @@ func TestParseUpBuildsLaunchConfig(t *testing.T) {
 		Allows:             allow.Store{Dir: "/data/hostrunner/allow"},
 		Stderr:             &output,
 		WorkspaceSettings:  "/home/u/app/.devcontainer/hostrunner.yaml",
-		Settings:           tuned("/home/u/app/.devcontainer/hostrunner-rules.yaml", 30*time.Minute, 15*time.Second, true),
+		Settings:           tuned,
 	}
+	want.Settings.StopTimeout = settings.DefaultStopTimeout
+	// up reads XDG_RUNTIME_DIR from the environment it was parsed with; a
+	// function is not comparable, so it is checked by what it reads.
+	if got.launch.Getenv == nil || got.launch.Getenv("XDG_DATA_HOME") != "/data" {
+		t.Error("Getenv is not set to read the environment up was parsed with")
+	}
+	got.launch.Getenv = nil
 	if !reflect.DeepEqual(got.launch, want) || got.restart || got.answer != stop.Ask {
 		t.Fatalf("got %+v, want %+v without --restart", got, want)
+	}
+}
+
+// up passes its stop timeout, the default unless --stop-timeout gives
+// one, in the launch config: what it stops before it starts a daemon
+// (an activation socket, the daemon of --restart) has as long to end.
+func TestParseUpTakesTheStopTimeout(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		flags []string
+		want  time.Duration
+	}{
+		{"default", nil, settings.DefaultStopTimeout},
+		{"--stop-timeout", []string{"--stop-timeout", "3m"}, 3 * time.Minute},
+	} {
+		got, err := resolveUp(tt.flags, servingtest.NoEnv)
+		if err != nil || got.StopTimeout != tt.want {
+			t.Errorf("%s: got %v, %v; want %v", tt.name, got.StopTimeout, err, tt.want)
+		}
 	}
 }
 
@@ -303,11 +223,12 @@ func TestParseUpBuildsLaunchConfig(t *testing.T) {
 // keep an allow there is nothing to check against, which is an error.
 func TestParseUpFindsTheAllowStore(t *testing.T) {
 	args := []string{"--dir", "/d", "--workspace", "/w", "--container-workspace", "/c"}
-	got, err := parseUp(args, "/bin/hostrunner", envOf(map[string]string{"HOME": "/home/u"}), io.Discard)
+	got, err := parseUp(args, "/bin/hostrunner", servingtest.EnvOf(map[string]string{"HOME": "/home/u"}), io.Discard)
 	if want := "/home/u/.local/share/hostrunner/allow"; err != nil || got.launch.Allows.Dir != want {
 		t.Fatalf("got %q, %v; want %q", got.launch.Allows.Dir, err, want)
 	}
-	if _, err := parseUp(args, "/bin/hostrunner", noEnv, io.Discard); err == nil || !strings.Contains(err.Error(), "XDG_DATA_HOME") {
+	if _, err := parseUp(args, "/bin/hostrunner", servingtest.NoEnv, io.Discard); err == nil ||
+		!strings.Contains(err.Error(), "XDG_DATA_HOME") {
 		t.Fatalf("got %v, want an error naming XDG_DATA_HOME", err)
 	}
 }
@@ -321,13 +242,20 @@ func TestUpAndServeMakeTheWorkspaceAbsolute(t *testing.T) {
 		t.Fatal(err)
 	}
 	ws := filepath.Join(cwd, "app")
-	up, err := parseUp([]string{"--dir", "/d", "--workspace", "app", "--container-workspace", "/c"}, "/bin/hostrunner", withDataHome(noEnv), io.Discard)
+	up, err := parseUp(
+		[]string{"--dir", "/d", "--workspace", "app", "--container-workspace", "/c"},
+		"/bin/hostrunner",
+		servingtest.WithDataHome(servingtest.NoEnv),
+		io.Discard,
+	)
 	if err != nil || up.launch.Workspace != ws || up.launch.RulesFile != filepath.Join(ws, ".devcontainer", "hostrunner-rules.yaml") {
 		t.Fatalf("up: got %q and %q, %v; want %q", up.launch.Workspace, up.launch.RulesFile, err, ws)
 	}
-	serve, err := parseServe([]string{"--socket", "/run/h.sock", "--workspace", "app", "--container-workspace", "/c"}, withDataHome(noEnv), io.Discard)
-	if err != nil || serve.workspace != ws || serve.RulesFile != filepath.Join(ws, ".devcontainer", "hostrunner-rules.yaml") {
-		t.Fatalf("serve: got %q and %q, %v; want %q", serve.workspace, serve.RulesFile, err, ws)
+	serve, err := prepareServe([]string{"--socket", "/run/h.sock", "--workspace", "app", "--container-workspace", "/c"},
+		servingtest.WithDataHome(servingtest.NoEnv))
+	if err != nil || serve.Workspace != ws ||
+		serve.RulesFile != filepath.Join(ws, ".devcontainer", "hostrunner-rules.yaml") {
+		t.Fatalf("serve: got %q and %q, %v; want %q", serve.Workspace, serve.RulesFile, err, ws)
 	}
 }
 
@@ -340,7 +268,7 @@ func TestParseUpRequiresEveryFlag(t *testing.T) {
 				args = append(args, flag, value)
 			}
 		}
-		if _, err := parseUp(args, "/bin/hostrunner", noEnv, io.Discard); err == nil {
+		if _, err := parseUp(args, "/bin/hostrunner", servingtest.NoEnv, io.Discard); err == nil {
 			t.Errorf("expected an error when %s is missing", missing)
 		}
 	}
@@ -349,42 +277,20 @@ func TestParseUpRequiresEveryFlag(t *testing.T) {
 // --no-reread keeps a daemon from rereading its rules file by itself: up
 // passes it on to the daemon it starts.
 func TestParseNoReread(t *testing.T) {
-	up, err := parseUp([]string{"--dir", "/d", "--workspace", "/w", "--container-workspace", "/c", "--no-reread"}, "/bin/hostrunner", withDataHome(noEnv), io.Discard)
+	up, err := parseUp(
+		[]string{"--dir", "/d", "--workspace", "/w", "--container-workspace", "/c", "--no-reread"},
+		"/bin/hostrunner",
+		servingtest.WithDataHome(servingtest.NoEnv),
+		io.Discard,
+	)
 	if err != nil || up.launch.Reread {
 		t.Fatalf("up: got %+v, %v; want no reread", up.launch, err)
 	}
-	sv, err := parseServe([]string{"--socket", "/run/h.sock", "--workspace", "/w", "--container-workspace", "/c", "--no-reread"}, withDataHome(noEnv), io.Discard)
+	sv, err := prepareServe([]string{"--socket", "/run/h.sock", "--workspace", "/w", "--container-workspace", "/c",
+		"--no-reread"}, servingtest.WithDataHome(servingtest.NoEnv))
 	if err != nil || sv.Reread {
 		t.Fatalf("serve: got %+v, %v; want no reread", sv, err)
 	}
-}
-
-// tuned is the built-in settings (settingstest.Defaults) with the rules
-// file, the startup timeout, the grace and reread given.
-func tuned(rulesFile string, startupTimeout, grace time.Duration, reread bool) settings.Settings {
-	s := settingstest.Defaults(rulesFile)
-	s.StartupTimeout, s.Grace, s.Reread = startupTimeout, grace, reread
-	return s
-}
-
-// noEnv is a getenv for an empty environment: no HOSTRUNNER_* variable,
-// and no HOME or XDG_CONFIG_HOME, so no default host settings file.
-func noEnv(string) string { return "" }
-
-// withDataHome returns getenv with XDG_DATA_HOME set to /data, so the
-// allow store of an up or a serve lies in /data/hostrunner/allow.
-func withDataHome(getenv func(string) string) func(string) string {
-	return func(name string) string {
-		if name == "XDG_DATA_HOME" {
-			return "/data"
-		}
-		return getenv(name)
-	}
-}
-
-// envOf is a getenv over vars; every other variable is empty.
-func envOf(vars map[string]string) func(string) string {
-	return func(name string) string { return vars[name] }
 }
 
 // settingsFile writes content to a host settings file in a temporary
@@ -403,7 +309,7 @@ func settingsFile(t *testing.T, content string) string {
 // test sets, has the data directory of the allow store.
 func resolveUp(flags []string, getenv func(string) string) (settings.Settings, error) {
 	args := append([]string{"--dir", "/d", "--workspace", "/w", "--container-workspace", "/c"}, flags...)
-	cfg, err := parseUp(args, "/bin/hostrunner", withDataHome(getenv), io.Discard)
+	cfg, err := parseUp(args, "/bin/hostrunner", servingtest.WithDataHome(getenv), io.Discard)
 	return cfg.launch.Settings, err
 }
 
@@ -412,8 +318,15 @@ func resolveUp(flags []string, getenv func(string) string) (settings.Settings, e
 // test sets, has the data directory of the allow store.
 func resolveServe(flags []string, getenv func(string) string) (settings.Settings, error) {
 	args := append([]string{"--socket", "/run/h.sock", "--workspace", "/w", "--container-workspace", "/c"}, flags...)
-	cfg, err := parseServe(args, withDataHome(getenv), io.Discard)
+	cfg, err := prepareServe(args, servingtest.WithDataHome(getenv))
 	return cfg.Settings, err
+}
+
+// prepareServe prepares `hostrunner serve` with args as serving.Prepare
+// does for run, in the environment of this process and with no version.
+func prepareServe(args []string, getenv func(string) string) (serving.Config, error) {
+	cfg, _, err := serving.Prepare(args, getenv, daemon.ProcessEnvironment(), io.Discard, "")
+	return cfg, err
 }
 
 // commands are the parsers that resolve the settings, by command name.
@@ -421,7 +334,8 @@ var commands = map[string]func([]string, func(string) string) (settings.Settings
 
 // up and serve take each setting from the highest source that sets it:
 // the flag, the HOSTRUNNER_* variable, the host settings file, then the
-// default.
+// default; up also holds the default stop timeout, which serve does not
+// take.
 func TestUpAndServeResolveEachSettingFromTheHighestSource(t *testing.T) {
 	file := "startup_timeout: 1h\ngrace: 1m\nreread: false\n"
 	defaultRules := filepath.Join("/w", ".devcontainer", "hostrunner-rules.yaml")
@@ -433,23 +347,39 @@ func TestUpAndServeResolveEachSettingFromTheHighestSource(t *testing.T) {
 		flags []string
 		want  settings.Settings
 	}{
-		{"defaults", "", nil, nil, tuned(defaultRules, 30*time.Minute, 15*time.Second, true)},
-		{"host settings file", file, nil, nil, tuned(defaultRules, time.Hour, time.Minute, false)},
-		{"variables over the file", file, vars, nil, tuned(defaultRules, 2*time.Hour, 2*time.Minute, true)},
-		{"flags over the variables", file, vars, []string{"--startup-timeout", "3h", "--grace", "3m", "--no-reread"}, tuned(defaultRules, 3*time.Hour, 3*time.Minute, false)},
-		{"--reread over the file", file, nil, []string{"--reread"}, tuned(defaultRules, time.Hour, time.Minute, true)},
+		{"defaults", "", nil, nil, servingtest.Tuned(defaultRules, 30*time.Minute, 15*time.Second, true)},
+		{"host settings file", file, nil, nil, servingtest.Tuned(defaultRules, time.Hour, time.Minute, false)},
+		{"variables over the file", file, vars, nil, servingtest.Tuned(defaultRules, 2*time.Hour, 2*time.Minute, true)},
+		{
+			"flags over the variables",
+			file,
+			vars,
+			[]string{"--startup-timeout", "3h", "--grace", "3m", "--no-reread"},
+			servingtest.Tuned(defaultRules, 3*time.Hour, 3*time.Minute, false),
+		},
+		{
+			"--reread over the file",
+			file,
+			nil,
+			[]string{"--reread"},
+			servingtest.Tuned(defaultRules, time.Hour, time.Minute, true),
+		},
 	}
 	for name, resolve := range commands {
 		for _, tt := range tests {
 			t.Run(name+"/"+tt.name, func(t *testing.T) {
 				env := map[string]string{"HOSTRUNNER_SETTINGS": settingsFile(t, tt.file)}
 				maps.Copy(env, tt.vars)
-				got, err := resolve(tt.flags, envOf(env))
+				got, err := resolve(tt.flags, servingtest.EnvOf(env))
 				if err != nil {
 					t.Fatal(err)
 				}
-				if !reflect.DeepEqual(got, tt.want) {
-					t.Fatalf("got %+v, want %+v", got, tt.want)
+				want := tt.want
+				if name == "up" {
+					want.StopTimeout = settings.DefaultStopTimeout
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("got %+v, want %+v", got, want)
 				}
 			})
 		}
@@ -484,7 +414,7 @@ func TestUpAndServeFindTheHostSettingsFile(t *testing.T) {
 	}
 	for name, resolve := range commands {
 		for _, tt := range tests {
-			got, err := resolve(tt.flags, envOf(tt.vars))
+			got, err := resolve(tt.flags, servingtest.EnvOf(tt.vars))
 			if err != nil || got.Grace != tt.want {
 				t.Errorf("%s, %s: got grace %v, %v; want %v", name, tt.name, got.Grace, err, tt.want)
 			}
@@ -517,7 +447,7 @@ func TestUpAndServeFailOnAnInvalidSetting(t *testing.T) {
 	}
 	for name, resolve := range commands {
 		for _, tt := range tests {
-			if _, err := resolve(tt.flags, envOf(tt.vars)); err == nil || !strings.Contains(err.Error(), tt.want) {
+			if _, err := resolve(tt.flags, servingtest.EnvOf(tt.vars)); err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Errorf("%s, %s: got %v, want an error containing %q", name, tt.name, err, tt.want)
 			}
 		}
@@ -533,7 +463,7 @@ func TestServeGivenEverySettingReadsNoOtherSource(t *testing.T) {
 	}
 	flags := []string{"--settings", settingsFile(t, "grase: [\n"), "--workspace-settings", settingsFile(t, "grase: [\n"), "--rules-file", "/r.yaml", "--startup-timeout", "1h", "--grace", "1m", "--reread", "--poll-interval", "1s", "--stopped-inspection-max-age", "3s", "--ask-timeout", "1m", "--request-timeout", "1s", "--mount-check", "--process", string(settingstest.GivenProcess)}
 	got, err := resolveServe(flags, getenv)
-	want := tuned("/r.yaml", time.Hour, time.Minute, true)
+	want := servingtest.Tuned("/r.yaml", time.Hour, time.Minute, true)
 	want.PollInterval, want.AskTimeout, want.RequestTimeout = time.Second, time.Minute, time.Second
 	want.StoppedInspectionMaxAge = 3 * time.Second
 	want.Process = settingstest.GivenProcess
@@ -583,31 +513,35 @@ func TestUpAndServeReadTheWorkspaceSettings(t *testing.T) {
 	for name, resolve := range commands {
 		for _, tt := range tests {
 			// A later --workspace replaces the /w resolve gives.
-			got, err := resolve(append([]string{"--workspace", ws}, tt.flags...), envOf(tt.vars))
+			got, err := resolve(append([]string{"--workspace", ws}, tt.flags...), servingtest.EnvOf(tt.vars))
 			if err != nil || got.Grace != tt.want {
 				t.Errorf("%s, %s: got grace %v, %v; want %v", name, tt.name, got.Grace, err, tt.want)
 			}
 		}
 		without := t.TempDir()
-		if got, err := resolve([]string{"--workspace", without, "--settings", host}, noEnv); err != nil || got.Grace != time.Minute {
+		if got, err := resolve([]string{"--workspace", without, "--settings", host}, servingtest.NoEnv); err != nil ||
+			got.Grace != time.Minute {
 			t.Errorf("%s, no workspace settings file: got grace %v, %v; want 1m", name, got.Grace, err)
 		}
 		missing := filepath.Join(without, "missing.yaml")
 		for _, args := range [][]string{{"--workspace-settings", missing}, {"--workspace-settings", filepath.Join(ws, "refused.yaml")}} {
-			if _, err := resolve(append([]string{"--workspace", ws}, args...), noEnv); err == nil || !strings.Contains(err.Error(), args[1]) {
+			if _, err := resolve(append([]string{"--workspace", ws}, args...), servingtest.NoEnv); err == nil ||
+				!strings.Contains(err.Error(), args[1]) {
 				t.Errorf("%s, %q: got %v, want an error naming %s", name, args, err, args[1])
 			}
 		}
-		if _, err := resolve([]string{"--workspace", without}, envOf(map[string]string{"HOSTRUNNER_WORKSPACE_SETTINGS": "missing.yaml"})); err == nil || !strings.Contains(err.Error(), missing) {
+		missingEnv := servingtest.EnvOf(map[string]string{"HOSTRUNNER_WORKSPACE_SETTINGS": "missing.yaml"})
+		if _, err := resolve([]string{"--workspace", without}, missingEnv); err == nil ||
+			!strings.Contains(err.Error(), missing) {
 			t.Errorf("%s, missing HOSTRUNNER_WORKSPACE_SETTINGS file: got %v, want an error naming %s", name, err, missing)
 		}
 	}
 }
 
-// up and serve name the same workspace settings file, the one they read,
-// absolute: up passes it to the daemon it starts (see launch.Config), and
-// serve protects it in its mount check, whether or not it exists.
-func TestUpAndServeNameTheWorkspaceSettingsFile(t *testing.T) {
+// up names the workspace settings file it reads, absolute, and passes it
+// to the daemon it starts (see launch.Config); serve names the same file
+// (see TestServeNamesTheWorkspaceSettingsFile in internal/serving).
+func TestUpNamesTheWorkspaceSettingsFile(t *testing.T) {
 	ws, cwd := t.TempDir(), t.TempDir()
 	t.Chdir(cwd)
 	tests := []struct {
@@ -626,13 +560,14 @@ func TestUpAndServeNameTheWorkspaceSettingsFile(t *testing.T) {
 		}
 	}
 	for _, tt := range tests {
-		up, err := parseUp(append([]string{"--dir", "/d", "--workspace", ws, "--container-workspace", "/c"}, tt.flags...), "/bin/hostrunner", withDataHome(envOf(tt.vars)), io.Discard)
+		up, err := parseUp(
+			append([]string{"--dir", "/d", "--workspace", ws, "--container-workspace", "/c"}, tt.flags...),
+			"/bin/hostrunner",
+			servingtest.WithDataHome(servingtest.EnvOf(tt.vars)),
+			io.Discard,
+		)
 		if err != nil || up.launch.WorkspaceSettings != tt.want {
 			t.Errorf("up, %s: got %q, %v; want %q", tt.name, up.launch.WorkspaceSettings, err, tt.want)
-		}
-		sv, err := parseServe(append([]string{"--socket", "/run/h.sock", "--workspace", ws, "--container-workspace", "/c"}, tt.flags...), withDataHome(envOf(tt.vars)), io.Discard)
-		if err != nil || sv.workspaceSettings != tt.want {
-			t.Errorf("serve, %s: got %q, %v; want %q", tt.name, sv.workspaceSettings, err, tt.want)
 		}
 	}
 }
@@ -659,7 +594,7 @@ func TestRestartNamesTheSameWorkspaceSettingsFileAsUp(t *testing.T) {
 		}
 	}
 	for _, tt := range tests {
-		env := withDataHome(envOf(tt.vars))
+		env := servingtest.WithDataHome(servingtest.EnvOf(tt.vars))
 		up, err := parseUp(append([]string{"--dir", "/d", "--workspace", ws, "--container-workspace", "/c"}, tt.flags...), "/bin/hostrunner", env, io.Discard)
 		if err != nil || up.launch.WorkspaceSettings != tt.want {
 			t.Errorf("up, %s: got %q, %v; want %q", tt.name, up.launch.WorkspaceSettings, err, tt.want)
@@ -692,14 +627,21 @@ func TestUpGivenEverySettingStillReadsEverySource(t *testing.T) {
 		{"invalid variable", nil, map[string]string{"HOSTRUNNER_GRACE": "abc"}, "HOSTRUNNER_GRACE"},
 	}
 	for _, tt := range tests {
-		if _, err := resolveUp(append(all, tt.flags...), envOf(tt.vars)); err == nil || !strings.Contains(err.Error(), tt.want) {
+		if _, err := resolveUp(append(all, tt.flags...), servingtest.EnvOf(tt.vars)); err == nil ||
+			!strings.Contains(err.Error(), tt.want) {
 			t.Errorf("%s: got %v, want an error containing %q", tt.name, err, tt.want)
 		}
 	}
 }
 
-// The usages name the settings' flags.
+// The usages name the settings' flags. serve's is the error it gives
+// without its required flags.
 func TestUsagesNameTheSettingsFlags(t *testing.T) {
+	_, err := prepareServe(nil, servingtest.NoEnv)
+	if err == nil {
+		t.Fatal("serve without flags gave no usage")
+	}
+	serveUsage := err.Error()
 	for name, u := range map[string]string{"up": upUsage, "serve": serveUsage} {
 		for _, f := range []string{"[--settings <path>]", "[--workspace-settings <path>]", "[--startup-timeout <duration>]", "[--grace <duration>]", "[--reread | --no-reread]", "[--poll-interval <duration>]", "[--stopped-inspection-max-age <duration>]", "[--ask-timeout <duration>]", "[--request-timeout <duration>]"} {
 			if !strings.Contains(u, f) {
@@ -734,13 +676,19 @@ func TestUsagesNameTheSettingsFlags(t *testing.T) {
 
 // up and serve take the poll interval, the ask timeout and the request
 // timeout from the settings file, their variables and their flags; up
-// also takes its ready timeout, which serve neither reads nor checks.
+// also takes its ready timeout, which serve neither reads nor checks,
+// and holds the default stop timeout.
 func TestUpAndServeResolveTheTimings(t *testing.T) {
 	file := "poll_interval: 3s\nask_timeout: 3m\nrequest_timeout: 3s\nready_timeout: 3s\n"
 	vars := map[string]string{"HOSTRUNNER_POLL_INTERVAL": "4s", "HOSTRUNNER_ASK_TIMEOUT": "4m", "HOSTRUNNER_REQUEST_TIMEOUT": "4s", "HOSTRUNNER_READY_TIMEOUT": "4s"}
 	flags := []string{"--poll-interval", "5s", "--ask-timeout", "5m", "--request-timeout", "5s"}
 	timings := func(d time.Duration) settings.Settings {
-		s := tuned(filepath.Join("/w", ".devcontainer", "hostrunner-rules.yaml"), 30*time.Minute, 15*time.Second, true)
+		s := servingtest.Tuned(
+			filepath.Join("/w", ".devcontainer", "hostrunner-rules.yaml"),
+			30*time.Minute,
+			15*time.Second,
+			true,
+		)
 		s.PollInterval, s.AskTimeout, s.RequestTimeout, s.ReadyTimeout = d, time.Duration(d.Seconds())*time.Minute, d, d
 		return s
 	}
@@ -760,8 +708,10 @@ func TestUpAndServeResolveTheTimings(t *testing.T) {
 			want := tt.want
 			if name == "serve" {
 				want.ReadyTimeout = 10 * time.Second
+			} else {
+				want.StopTimeout = settings.DefaultStopTimeout
 			}
-			if got, err := resolve(tt.flags, envOf(env)); err != nil || !reflect.DeepEqual(got, want) {
+			if got, err := resolve(tt.flags, servingtest.EnvOf(env)); err != nil || !reflect.DeepEqual(got, want) {
 				t.Errorf("%s, %s: got %+v, %v; want %+v", name, tt.name, got, err, want)
 			}
 		}
@@ -770,170 +720,33 @@ func TestUpAndServeResolveTheTimings(t *testing.T) {
 	maps.Copy(env, vars)
 	want := timings(5 * time.Second)
 	want.ReadyTimeout = 10 * time.Second
-	if got, err := resolveServe(flags, envOf(env)); err != nil || !reflect.DeepEqual(got, want) {
+	if got, err := resolveServe(flags, servingtest.EnvOf(env)); err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("serve, flags over the variables: got %+v, %v; want %+v", got, err, want)
 	}
-	want.ReadyTimeout = 5 * time.Second
-	if got, err := resolveUp(append(flags, "--ready-timeout", "5s"), envOf(env)); err != nil || !reflect.DeepEqual(got, want) {
+	want.ReadyTimeout, want.StopTimeout = 5*time.Second, settings.DefaultStopTimeout
+	if got, err := resolveUp(append(flags, "--ready-timeout", "5s"), servingtest.EnvOf(env)); err != nil ||
+		!reflect.DeepEqual(got, want) {
 		t.Errorf("up, flags over the variables: got %+v, %v; want %+v", got, err, want)
 	}
-	if _, err := resolveServe([]string{"--ready-timeout", "5s"}, noEnv); err == nil {
+	if _, err := resolveServe([]string{"--ready-timeout", "5s"}, servingtest.NoEnv); err == nil {
 		t.Error("serve: got no error for --ready-timeout")
 	}
-	if _, err := resolveServe(nil, envOf(map[string]string{"HOSTRUNNER_READY_TIMEOUT": "soon"})); err != nil {
+	if _, err := resolveServe(nil, servingtest.EnvOf(map[string]string{"HOSTRUNNER_READY_TIMEOUT": "soon"})); err != nil {
 		t.Errorf("serve: got %v for an invalid HOSTRUNNER_READY_TIMEOUT, which it does not read", err)
 	}
-	if _, err := resolveUp(nil, envOf(map[string]string{"HOSTRUNNER_READY_TIMEOUT": "soon"})); err == nil {
+	if _, err := resolveUp(nil, servingtest.EnvOf(map[string]string{"HOSTRUNNER_READY_TIMEOUT": "soon"})); err == nil {
 		t.Error("up: got no error for an invalid HOSTRUNNER_READY_TIMEOUT")
 	}
 }
 
 func TestParseUpRejectsPositionalArguments(t *testing.T) {
-	if _, err := parseUp([]string{"--dir", "/d", "--workspace", "/w", "--container-workspace", "/c", "extra"}, "/bin/hostrunner", noEnv, io.Discard); err == nil {
+	if _, err := parseUp(
+		[]string{"--dir", "/d", "--workspace", "/w", "--container-workspace", "/c", "extra"},
+		"/bin/hostrunner",
+		servingtest.NoEnv,
+		io.Discard,
+	); err == nil {
 		t.Fatal("expected an error for an unexpected positional argument")
-	}
-}
-
-// watchConfig is a `serve --watch` over a temporary workspace with short
-// timings.
-func watchConfig(t *testing.T) serveConfig {
-	t.Helper()
-	base, err := os.MkdirTemp("", "hrs")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(base) })
-	return serveConfig{
-		socket:         filepath.Join(base, "h.sock"),
-		runsIn:         settings.ProcessOwn,
-		environment:    daemon.ProcessEnvironment(),
-		workspaceFlags: workspaceFlags{workspace: base, containerWorkspace: "/workspaces/app"},
-		watch:          true,
-		Settings: settings.Settings{
-			StartupTimeout: 400 * time.Millisecond,
-			Grace:          100 * time.Millisecond,
-			Reread:         true,
-			PollInterval:   5 * time.Millisecond,
-			AskTimeout:     10 * time.Minute,
-			RequestTimeout: 10 * time.Second,
-			MountCheck:     true,
-		},
-	}
-}
-
-// startServe runs serve in the background and returns its result channel
-// once its socket and its approval socket accept connections. A serve
-// still running when the test ends is stopped then.
-func startServe(t *testing.T, cfg serveConfig, runtimes ...*watchtest.Runtime) <-chan error {
-	t.Helper()
-	return startLoggingServe(t, cfg, slog.New(slog.DiscardHandler), runtimes...)
-}
-
-// startLoggingServe is startServe for a serve that logs to log.
-func startLoggingServe(t *testing.T, cfg serveConfig, log *slog.Logger, runtimes ...*watchtest.Runtime) <-chan error {
-	t.Helper()
-	rts := make([]watch.Runtime, len(runtimes))
-	for i, rt := range runtimes {
-		rts[i] = rt
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	exited := make(chan struct{})
-	go func() {
-		done <- serve(ctx, cfg, log, rts)
-		close(exited)
-	}()
-	t.Cleanup(func() {
-		cancel()
-		<-exited
-	})
-	waitListening(t, cfg.socket)
-	waitListening(t, launch.ApprovalSocket(filepath.Dir(cfg.socket)))
-	return done
-}
-
-// waitListening waits until the Unix socket at path accepts connections.
-func waitListening(t *testing.T, path string) {
-	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		if c, err := net.Dial("unix", path); err == nil {
-			c.Close()
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("nothing listens on %s", path)
-		}
-	}
-}
-
-// expectServeExit waits for serve to return nil and checks the socket is gone.
-func expectServeExit(t *testing.T, done <-chan error, socket string) {
-	t.Helper()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("serve: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("serve --watch did not exit")
-	}
-	if _, err := os.Stat(socket); !os.IsNotExist(err) {
-		t.Fatalf("socket left behind: %v", err)
-	}
-}
-
-func TestServeWatchExitsWhenContainerStops(t *testing.T) {
-	cfg := watchConfig(t)
-	rt := &watchtest.Runtime{}
-	done := startServe(t, cfg, rt)
-	rt.Start("c")
-	time.Sleep(50 * time.Millisecond)
-	rt.Stop("c")
-	expectServeExit(t, done, cfg.socket)
-}
-
-func TestServeWatchExitsWhenContainerNeverStarts(t *testing.T) {
-	cfg := watchConfig(t)
-	expectServeExit(t, startServe(t, cfg, &watchtest.Runtime{}), cfg.socket)
-}
-
-func TestServeWatchWaitsAgainWhenArmed(t *testing.T) {
-	cfg := watchConfig(t)
-	rt := &watchtest.Runtime{}
-	rt.Start("c")
-	done := startServe(t, cfg, rt)
-	time.Sleep(50 * time.Millisecond)
-
-	rt.Stop("c") // rebuild: old container removed, image building
-	if stepAside := armServe(t, cfg, rulesDigest(t, cfg)); stepAside {
-		t.Fatal("serve stepped aside although the rules did not change")
-	}
-
-	select {
-	case err := <-done:
-		t.Fatalf("serve exited (%v) within the grace period after being armed", err)
-	case <-time.After(3 * cfg.Grace):
-	}
-	rt.Start("c") // the rebuilt container starts
-	time.Sleep(cfg.StartupTimeout)
-	select {
-	case err := <-done:
-		t.Fatalf("serve exited (%v) while the rebuilt container runs", err)
-	default:
-	}
-	rt.Stop("c")
-	expectServeExit(t, done, cfg.socket)
-}
-
-func TestParseServeAcceptsConfigPath(t *testing.T) {
-	for _, name := range []string{"--rules-file", "--config"} {
-		got, err := parseServe([]string{"--socket", "/s", "--workspace", "/w", "--container-workspace", "/c", name, "/etc/rules.yaml"}, withDataHome(noEnv), io.Discard)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got.RulesFile != "/etc/rules.yaml" {
-			t.Fatalf("%s: rules file %q, want /etc/rules.yaml", name, got.RulesFile)
-		}
 	}
 }
 
@@ -958,7 +771,7 @@ func TestUpAndServeResolveTheRulesFile(t *testing.T) {
 	}
 	for name, resolve := range commands {
 		for _, tt := range tests {
-			got, err := resolve(append([]string{"--workspace", ws}, tt.flags...), envOf(tt.vars))
+			got, err := resolve(append([]string{"--workspace", ws}, tt.flags...), servingtest.EnvOf(tt.vars))
 			if err != nil || got.RulesFile != tt.want {
 				t.Errorf("%s, %s: got rules file %q, %v; want %q", name, tt.name, got.RulesFile, err, tt.want)
 			}
@@ -968,351 +781,10 @@ func TestUpAndServeResolveTheRulesFile(t *testing.T) {
 
 func TestUpAndServeRejectRulesFileWithConfig(t *testing.T) {
 	for name, resolve := range commands {
-		_, err := resolve([]string{"--rules-file", "/a.yaml", "--config", "/b.yaml"}, noEnv)
+		_, err := resolve([]string{"--rules-file", "/a.yaml", "--config", "/b.yaml"}, servingtest.NoEnv)
 		if err == nil || !strings.HasPrefix(err.Error(), "--rules-file and --config exclude each other; usage: hostrunner "+name) {
 			t.Errorf("%s: got %v, want the conflict with the usage", name, err)
 		}
-	}
-}
-
-func TestServeRefusesInvalidConfig(t *testing.T) {
-	cfg := watchConfig(t)
-	cfg.watch = false
-	cfg.RulesFile = filepath.Join(cfg.workspace, "hostrun.yaml")
-	if err := os.WriteFile(cfg.RulesFile, []byte("rules:\n  - command: git\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	err := serve(context.Background(), cfg, slog.New(slog.DiscardHandler), nil)
-	if err == nil || !strings.Contains(err.Error(), cfg.RulesFile) {
-		t.Fatalf("got %v, want an error naming the config", err)
-	}
-	if _, err := os.Stat(cfg.socket); !os.IsNotExist(err) {
-		t.Fatal("serve listened despite an invalid config")
-	}
-}
-
-func TestServeEnforcesConfig(t *testing.T) {
-	cfg := watchConfig(t)
-	cfg.watch = false
-	cfg.RulesFile = filepath.Join(cfg.workspace, "hostrun.yaml")
-	if err := os.WriteFile(cfg.RulesFile, []byte("rules:\n  - command: true\n    args: none\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	startServe(t, cfg)
-	tr := transport.Unix{Path: cfg.socket}
-	run := func(argv ...string) int {
-		return client.Run(context.Background(), tr, argv, cfg.containerWorkspace, strings.NewReader(""), io.Discard, io.Discard)
-	}
-	if code := run("true"); code != 0 {
-		t.Errorf("allowed command exited %d", code)
-	}
-	if code := run("false"); code != protocol.ExitRejected {
-		t.Errorf("unlisted command exited %d, want %d", code, protocol.ExitRejected)
-	}
-}
-
-// rulesDigest is the digest of the rules serve loaded for cfg.
-func rulesDigest(t *testing.T, cfg serveConfig) string {
-	t.Helper()
-	p, err := rules.Load(cfg.RulesFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return p.Digest()
-}
-
-// armServe arms the daemon as `hostrunner up` would, on its approval
-// socket, and returns whether it stepped aside.
-func armServe(t *testing.T, cfg serveConfig, digest string) bool {
-	t.Helper()
-	return armServeWith(t, cfg, digest, nil)
-}
-
-// armServeWith is armServe for an arm that carries the given daemon
-// settings.
-func armServeWith(t *testing.T, cfg serveConfig, digest string, carried map[string]string) bool {
-	t.Helper()
-	c, err := transport.Unix{Path: launch.ApprovalSocket(filepath.Dir(cfg.socket))}.Dial(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	if err := protocol.WriteJSON(c, protocol.FrameArm, protocol.Arm{Version: protocol.Version, ConfigDigest: digest, Settings: carried}); err != nil {
-		t.Fatal(err)
-	}
-	f, err := protocol.ReadFrame(c)
-	var reply protocol.Armed
-	if err != nil || f.Type != protocol.FrameArmed || protocol.DecodeJSON(f, &reply) != nil {
-		t.Fatalf("arm: frame %v, err %v", f.Type, err)
-	}
-	return reply.Restart
-}
-
-func TestArmHandlerStepsAsideOnceTheWatchEnded(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		discard := slog.New(slog.DiscardHandler)
-		w := watch.New([]watch.Runtime{&watchtest.Runtime{}}, watch.Config{
-			PollInterval: time.Second, QueryTimeout: time.Second, StartupTimeout: time.Hour, Grace: time.Second,
-		}, discard)
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan error, 1)
-		go func() { done <- w.Run(ctx) }()
-		synctest.Wait() // the watch runs, waiting for its next poll
-
-		onArm := armHandler("rules.yaml", true, noSettings, w, discard)
-		if onArm(protocol.Arm{ConfigDigest: "digest"}, "digest") {
-			t.Fatal("stepped aside while the watch runs")
-		}
-		cancel()
-		if err := <-done; !errors.Is(err, context.Canceled) {
-			t.Fatalf("watch ended with %v, want context.Canceled", err)
-		}
-		if !onArm(protocol.Arm{ConfigDigest: "digest"}, "digest") {
-			t.Fatal("did not step aside after the watch ended")
-		}
-	})
-}
-
-// An arm from an up whose --no-reread differs from the daemon's makes it
-// step aside, so the new setting takes effect.
-func TestArmHandlerStepsAsideWhenRereadingDiffers(t *testing.T) {
-	for _, noReread := range []bool{false, true} {
-		onArm := armHandler("rules.yaml", !noReread, noSettings, nil, slog.New(slog.DiscardHandler))
-		if !onArm(protocol.Arm{ConfigDigest: "digest", NoReread: !noReread}, "digest") {
-			t.Errorf("daemon noReread=%v kept running for an arm with the other setting", noReread)
-		}
-		if onArm(protocol.Arm{ConfigDigest: "digest", NoReread: noReread}, "digest") {
-			t.Errorf("daemon noReread=%v stepped aside for an arm with its own setting", noReread)
-		}
-	}
-}
-
-// serve rereads its rules file by itself unless --no-reread, and its
-// hello says so.
-func TestServeSaysWhetherItRereads(t *testing.T) {
-	for _, noReread := range []bool{false, true} {
-		cfg := watchConfig(t)
-		cfg.Reread = !noReread
-		startServe(t, cfg, &watchtest.Runtime{})
-		c, err := transport.Unix{Path: launch.ApprovalSocket(filepath.Dir(cfg.socket))}.Dial(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer c.Close()
-		if err := protocol.WriteJSON(c, protocol.FrameHello, protocol.Hello{Version: protocol.ApprovalVersion}); err != nil {
-			t.Fatal(err)
-		}
-		f, err := protocol.ReadFrame(c)
-		var info protocol.DaemonInfo
-		if err != nil || f.Type != protocol.FrameDaemonInfo || protocol.DecodeJSON(f, &info) != nil {
-			t.Fatalf("hello: frame %v, err %v", f.Type, err)
-		}
-		if info.Rereads == noReread || info.NoReread != noReread {
-			t.Errorf("--no-reread %v: got Rereads=%v NoReread=%v", noReread, info.Rereads, info.NoReread)
-		}
-	}
-}
-
-// noSettings are the daemon settings of an armHandler whose tests carry
-// none in their arms.
-var noSettings map[string]string
-
-// with is m with key set to value, m unchanged.
-func with(m map[string]string, key, value string) map[string]string {
-	out := maps.Clone(m)
-	out[key] = value
-	return out
-}
-
-// An arm carrying daemon settings other than the daemon's makes it step
-// aside, so a settings edit applies on the next container start; the
-// daemon compares only the settings the arm carries (but the container
-// selector's, see TestArmHandlerStepsAsideWhenTheContainerSelectorChanges),
-// and an arm with none, from an up that predates them, compares nothing.
-func TestArmHandlerStepsAsideWhenSettingsDiffer(t *testing.T) {
-	own := map[string]string{"rules_file": "/w/rules.yaml", "grace": "15s", "reread": "true"}
-	onArm := armHandler("rules.yaml", true, own, nil, slog.New(slog.DiscardHandler))
-	for _, tt := range []struct {
-		name      string
-		carried   map[string]string
-		stepAside bool
-	}{
-		{"same settings", own, false},
-		{"a subset of the same", map[string]string{"rules_file": "/w/rules.yaml"}, false},
-		{"none", nil, false},
-		{"another duration", with(own, "grace", "1m0s"), true},
-		{"another path", with(own, "rules_file", "/w/other.yaml"), true},
-		{"another bool", with(own, "reread", "false"), true},
-		{"an unknown key", with(own, "new_key", "x"), true},
-		{"an empty unknown key", with(own, "new_key", ""), true},
-	} {
-		if got := onArm(protocol.Arm{ConfigDigest: "digest", Settings: tt.carried}, "digest"); got != tt.stepAside {
-			t.Errorf("%s: stepped aside %v, want %v", tt.name, got, tt.stepAside)
-		}
-	}
-}
-
-// A change of the container selector makes the daemon step aside, also
-// when the arm drops it: an arm carrying settings but no selector key is
-// an arm without that key, not one from an older up, though a subset of
-// the other keys still compares nothing more. The same id labels in
-// another order are the same selector, and an arm from an up that
-// predates the settings compares nothing. The log names the side that
-// lacks a key as (none).
-func TestArmHandlerStepsAsideWhenTheContainerSelectorChanges(t *testing.T) {
-	plain := settings.Settings{RulesFile: "/w/rules.yaml", Grace: 15 * time.Second, Reread: true}
-	selected := plain
-	selected.IDLabels = []string{"app=agent", "role=dev"}
-	selected.ConfigFile = "/w/.devcontainer/a/devcontainer.json"
-	reordered := selected
-	reordered.IDLabels = []string{"role=dev", "app=agent"}
-	other := selected
-	other.IDLabels = []string{"app=other"}
-	for _, tt := range []struct {
-		name      string
-		own       settings.Settings
-		carried   map[string]string
-		stepAside bool
-		logged    []string
-	}{
-		{name: "the same selector", own: selected, carried: selected.ArmSettings()},
-		{name: "the id labels in another order", own: selected, carried: reordered.ArmSettings()},
-		{name: "an arm from an older up", own: selected, carried: nil},
-		{name: "another selector", own: selected, carried: other.ArmSettings(), stepAside: true,
-			logged: []string{`id_label="[\"app=agent\",\"role=dev\"] → [\"app=other\"]"`}},
-		{name: "an arm without a selector", own: selected, carried: plain.ArmSettings(), stepAside: true,
-			logged: []string{
-				`config_file="/w/.devcontainer/a/devcontainer.json → (none)"`,
-				`id_label="[\"app=agent\",\"role=dev\"] → (none)"`,
-			}},
-		{name: "a daemon without a selector", own: plain, carried: selected.ArmSettings(), stepAside: true,
-			logged: []string{
-				`config_file="(none) → /w/.devcontainer/a/devcontainer.json"`,
-				`id_label="(none) → [\"app=agent\",\"role=dev\"]"`,
-			}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			var logged bytes.Buffer
-			onArm := armHandler("rules.yaml", true, tt.own.ArmSettings(), nil, slog.New(slog.NewTextHandler(&logged, nil)))
-			if got := onArm(protocol.Arm{ConfigDigest: "digest", Settings: tt.carried}, "digest"); got != tt.stepAside {
-				t.Errorf("stepped aside %v, want %v", got, tt.stepAside)
-			}
-			for _, want := range tt.logged {
-				if !strings.Contains(logged.String(), want) {
-					t.Errorf("logged %q, want %s", logged.String(), want)
-				}
-			}
-		})
-	}
-}
-
-// An arm carrying settings has the daemon compare its rereading with
-// them, so a change of it is logged as the other settings' are; only an
-// arm from an up that predates them is compared by its no_reread.
-func TestArmHandlerComparesRereadingAmongTheSettings(t *testing.T) {
-	var logged bytes.Buffer
-	onArm := armHandler("rules.yaml", true, map[string]string{"reread": "true"}, nil, slog.New(slog.NewTextHandler(&logged, nil)))
-	if !onArm(protocol.Arm{ConfigDigest: "digest", NoReread: true, Settings: map[string]string{"reread": "false"}}, "digest") {
-		t.Fatal("kept running for an arm that does not reread")
-	}
-	if got := logged.String(); !strings.Contains(got, "stepping aside: the settings changed") || !strings.Contains(got, `reread="true → false"`) {
-		t.Fatalf("logged %q, want the change of reread among the settings", got)
-	}
-}
-
-// An arm whose mount check differs from the daemon's makes it step aside,
-// so turning the check off or on on the host applies on the next `up`.
-func TestArmHandlerStepsAsideWhenTheMountCheckDiffers(t *testing.T) {
-	var logged bytes.Buffer
-	own := map[string]string{"reread": "true", "mount_check": "true"}
-	onArm := armHandler("rules.yaml", true, own, nil, slog.New(slog.NewTextHandler(&logged, nil)))
-	if onArm(protocol.Arm{ConfigDigest: "digest", Settings: own}, "digest") {
-		t.Fatal("stepped aside for an arm with the daemon's mount check")
-	}
-	if !onArm(protocol.Arm{ConfigDigest: "digest", Settings: with(own, "mount_check", "false")}, "digest") {
-		t.Fatal("kept running for an arm with the mount check off")
-	}
-	if got := logged.String(); !strings.Contains(got, `mount_check="true → false"`) {
-		t.Fatalf("logged %q, want the change of mount_check", got)
-	}
-}
-
-func TestArmHandlerStepsAsideWhenRulesChanged(t *testing.T) {
-	onArm := armHandler("rules.yaml", true, noSettings, nil, slog.New(slog.DiscardHandler))
-	if !onArm(protocol.Arm{ConfigDigest: "other"}, "digest") {
-		t.Fatal("kept running with other rules")
-	}
-	if onArm(protocol.Arm{ConfigDigest: "digest"}, "digest") {
-		t.Fatal("stepped aside with the same rules and no watch")
-	}
-}
-
-func TestServeStepsAsideWhenRulesChanged(t *testing.T) {
-	cfg := watchConfig(t)
-	rt := &watchtest.Runtime{}
-	rt.Start("c")
-	done := startServe(t, cfg, rt)
-	if stepAside := armServe(t, cfg, "some other digest"); !stepAside {
-		t.Fatal("serve kept running with stale rules")
-	}
-	expectServeExit(t, done, cfg.socket)
-}
-
-// serve keeps running for an arm carrying its own settings and steps
-// aside for one carrying another duration, path or bool.
-func TestServeStepsAsideWhenSettingsDiffer(t *testing.T) {
-	for _, tt := range []struct {
-		name   string
-		change func(*settings.Settings)
-	}{
-		{"another duration", func(s *settings.Settings) { s.Grace += time.Second }},
-		{"another path", func(s *settings.Settings) { s.RulesFile += ".other" }},
-		{"another bool", func(s *settings.Settings) { s.Reread = !s.Reread }},
-	} {
-		cfg := watchConfig(t)
-		rt := &watchtest.Runtime{}
-		rt.Start("c")
-		done := startServe(t, cfg, rt)
-		if stepAside := armServeWith(t, cfg, rulesDigest(t, cfg), cfg.Settings.ArmSettings()); stepAside {
-			t.Fatalf("%s: serve stepped aside for its own settings", tt.name)
-		}
-		other := cfg.Settings
-		tt.change(&other)
-		if stepAside := armServeWith(t, cfg, rulesDigest(t, cfg), other.ArmSettings()); !stepAside {
-			t.Fatalf("%s: serve kept running with other settings", tt.name)
-		}
-		expectServeExit(t, done, cfg.socket)
-	}
-}
-
-// serve keeps running for an arm carrying its own process and steps aside
-// for one carrying the other, whichever it runs in: the process is a
-// daemon setting the arm carries and the daemon compares, though the allow
-// does not cover it.
-func TestServeStepsAsideWhenTheProcessDiffers(t *testing.T) {
-	for _, tt := range []struct {
-		name       string
-		own, other settings.Process
-	}{
-		{"own to shared", settings.ProcessOwn, settings.ProcessShared},
-		{"shared to own", settings.ProcessShared, settings.ProcessOwn},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := watchConfig(t)
-			cfg.Process = tt.own
-			rt := &watchtest.Runtime{}
-			rt.Start("c")
-			done := startServe(t, cfg, rt)
-			if stepAside := armServeWith(t, cfg, rulesDigest(t, cfg), cfg.Settings.ArmSettings()); stepAside {
-				t.Fatalf("serve stepped aside for an arm with its own process %q", tt.own)
-			}
-			other := cfg.Settings
-			other.Process = tt.other
-			if stepAside := armServeWith(t, cfg, rulesDigest(t, cfg), other.ArmSettings()); !stepAside {
-				t.Fatalf("serve in process %q kept running for an arm with %q", tt.own, tt.other)
-			}
-			expectServeExit(t, done, cfg.socket)
-		})
 	}
 }
 
@@ -1408,61 +880,6 @@ func TestUpdateMessage(t *testing.T) {
 	}
 }
 
-// serve listens for approval sessions beside its socket's directory, the
-// runtime directory, which the container mounts, so the container cannot
-// reach it; it removes the socket when it stops. Its hello reports the
-// build version it is given and the settings it runs with that the allow
-// covers (settings.Settings.AllowedSettings: not its process).
-func TestServeListensOnTheApprovalSocket(t *testing.T) {
-	cfg := watchConfig(t)
-	cfg.Process = settings.ProcessShared
-	cfg.watch = false
-	cfg.RulesFile = filepath.Join(cfg.workspace, "hostrun.yaml")
-	cfg.version = "v1.2.0"
-	approvalSocket := launch.ApprovalSocket(filepath.Dir(cfg.socket))
-	t.Cleanup(func() { os.Remove(approvalSocket) })
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- serve(ctx, cfg, slog.New(slog.DiscardHandler), nil) }()
-	// Stopped here as the test ends, should it fail before it stops serve.
-	t.Cleanup(cancel)
-	waitListening(t, approvalSocket)
-	c, err := net.Dial("unix", approvalSocket)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	info, err := os.Stat(approvalSocket)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("approval socket mode %v, want 0600", info.Mode().Perm())
-	}
-	if err := protocol.WriteJSON(c, protocol.FrameHello, protocol.Hello{Version: protocol.ApprovalVersion}); err != nil {
-		t.Fatal(err)
-	}
-	f, err := protocol.ReadFrame(c)
-	var got protocol.DaemonInfo
-	if err != nil || f.Type != protocol.FrameDaemonInfo || protocol.DecodeJSON(f, &got) != nil {
-		t.Fatalf("hello: frame %v, err %v", f.Type, err)
-	}
-	want := protocol.DaemonInfo{Version: protocol.ApprovalVersion, Workspace: cfg.workspace, ContainerWorkspace: cfg.containerWorkspace, RulesFile: cfg.RulesFile, RulesDigest: "missing", Stops: true, Rereads: true, BuildVersion: "v1.2.0", Runs: true, Settings: cfg.Settings.AllowedSettings(), Process: "own"}
-	if real, err := filepath.EvalSymlinks(cfg.workspace); err == nil {
-		want.Workspace = real
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("hello: got %+v, want %+v", got, want)
-	}
-	cancel()
-	if err := <-done; err != nil {
-		t.Fatalf("serve: %v", err)
-	}
-	if _, err := os.Stat(approvalSocket); !os.IsNotExist(err) {
-		t.Fatalf("approval socket left behind: %v", err)
-	}
-}
-
 // With --dir, the session serves the approval socket beside that runtime
 // directory alone.
 func TestParseApproveServesTheRuntimeDirectorysApprovalSocket(t *testing.T) {
@@ -1492,61 +909,12 @@ func TestParseApproveListsTheDaemonsOfTheRuntimeRootWithoutADirectory(t *testing
 	if got.Root != "/run/user/1000/hostrunner" || got.Cwd != cwd || got.Socket != "" {
 		t.Fatalf("got %+v, want the runtime root and %s", got, cwd)
 	}
-	if _, err := parseApprove(nil, noEnv, io.Discard); !errors.Is(err, errNoRuntimeRoot) {
+	if _, err := parseApprove(nil, servingtest.NoEnv, io.Discard); !errors.Is(err, errNoRuntimeRoot) {
 		t.Fatalf("got %v, want it to need a runtime root", err)
 	}
 	if _, err := parseApprove([]string{"--dir", "/d", "extra"}, xdgEnv, io.Discard); err == nil {
 		t.Fatal("expected an error for an unexpected positional argument")
 	}
-}
-
-// An approval socket inside the workspace, which the container mounts,
-// would let the container answer its own requests: serve refuses it.
-func TestServeRefusesAnApprovalSocketInsideTheWorkspace(t *testing.T) {
-	cfg := watchConfig(t)
-	cfg.watch = false
-	runtimeDir := filepath.Join(cfg.workspace, "rt")
-	if err := os.Mkdir(runtimeDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	cfg.socket = filepath.Join(runtimeDir, "h.sock")
-	err := serve(context.Background(), cfg, slog.New(slog.DiscardHandler), nil)
-	if err == nil || !strings.Contains(err.Error(), "inside the workspace") {
-		t.Fatalf("got %v, want the approval socket inside the workspace refused", err)
-	}
-	if _, err := os.Stat(launch.ApprovalSocket(runtimeDir)); !os.IsNotExist(err) {
-		t.Fatalf("approval socket created: %v", err)
-	}
-}
-
-// A daemon stepping aside closes its approval socket before its socket, so
-// once `up` sees the socket closed, the new daemon can take the approval
-// socket.
-func TestServeClosesTheApprovalSocketFirstWhenSteppingAside(t *testing.T) {
-	cfg := watchConfig(t)
-	approvalSocket := launch.ApprovalSocket(filepath.Dir(cfg.socket))
-	t.Cleanup(func() { os.Remove(approvalSocket) })
-	rt := &watchtest.Runtime{}
-	rt.Start("c")
-	done := startServe(t, cfg, rt)
-	if stepAside := armServe(t, cfg, "some other digest"); !stepAside {
-		t.Fatal("serve kept running with stale rules")
-	}
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
-		c, err := net.Dial("unix", cfg.socket)
-		if err != nil {
-			break
-		}
-		c.Close()
-		if time.Now().After(deadline) {
-			t.Fatal("the socket stayed open")
-		}
-	}
-	if c, err := net.Dial("unix", approvalSocket); err == nil {
-		c.Close()
-		t.Fatal("the approval socket still listens after the socket closed")
-	}
-	expectServeExit(t, done, cfg.socket)
 }
 
 // A session that adds a rule makes serve reread its rules file: the next
@@ -1559,16 +927,25 @@ func TestServeClosesTheApprovalSocketFirstWhenSteppingAside(t *testing.T) {
 // another rules file keeps its allow.
 func TestServeRereadsItsRulesOnceARuleIsAdded(t *testing.T) {
 	isolate(t)
-	cfg := watchConfig(t)
-	cfg.watch = false
-	cfg.RulesFile = filepath.Join(cfg.workspace, "hostrun.yaml")
+	base := serveBase(t)
+	socket := filepath.Join(base, "h.sock")
 	loaded := []byte("rules:\n  - command: echo\n    args: any\n")
-	if err := os.WriteFile(cfg.RulesFile, loaded, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(base, "hostrun.yaml"), loaded, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := prepareServe([]string{
+		"--socket", socket, "--workspace", base, "--container-workspace", "/workspaces/app",
+		"--rules-file", filepath.Join(base, "hostrun.yaml"), "--startup-timeout", "400ms", "--grace", "100ms",
+		"--reread", "--poll-interval", "5ms", "--ask-timeout", "10m", "--request-timeout", "10s", "--mount-check",
+	}, os.Getenv)
+	if err != nil {
 		t.Fatal(err)
 	}
 	store := allowStore(t)
-	allowtest.Allow(t, store, servePlace(cfg), allow.NewTarget(cfg.RulesFile, rules.ContentDigest(loaded), cfg.Settings.AllowedSettings()))
-	elsewhereFile := filepath.Join(cfg.workspace, "other.yaml")
+	place := allow.Place{Workspace: cfg.Workspace, RuntimeDir: base} // the runtime directory serve's socket lies in
+	allowed := allow.NewTarget(cfg.RulesFile, rules.ContentDigest(loaded), cfg.Settings.AllowedSettings())
+	allowtest.Allow(t, store, place, allowed)
+	elsewhereFile := filepath.Join(cfg.Workspace, "other.yaml")
 	if err := os.WriteFile(elsewhereFile, loaded, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1589,13 +966,13 @@ func TestServeRereadsItsRulesOnceARuleIsAdded(t *testing.T) {
 		return append([]string{"--rules-file", rulesFile}, flags...)
 	}
 	for _, o := range others {
-		tg := allow.NewTarget(o.rulesFile, rules.ContentDigest(o.allowed), upSettings(t, cfg.workspace, upFlags(o.rulesFile, o.flags)...))
-		allowtest.Allow(t, store, allow.Place{Workspace: cfg.workspace, RuntimeDir: runtimeDir(t, o.dir)}, tg)
+		upAllowed := upSettings(t, cfg.Workspace, upFlags(o.rulesFile, o.flags)...)
+		tg := allow.NewTarget(o.rulesFile, rules.ContentDigest(o.allowed), upAllowed)
+		allowtest.Allow(t, store, allow.Place{Workspace: cfg.Workspace, RuntimeDir: runtimeDir(t, o.dir)}, tg)
 	}
-	cfg.allows = store
-	approvalSocket := launch.ApprovalSocket(filepath.Dir(cfg.socket))
+	approvalSocket := launch.ApprovalSocket(base)
 	t.Cleanup(func() { os.Remove(approvalSocket) })
-	startServe(t, cfg)
+	startServe(t, cfg, socket)
 	c, err := transport.Unix{Path: approvalSocket}.Dial(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -1632,186 +1009,18 @@ func TestServeRereadsItsRulesOnceARuleIsAdded(t *testing.T) {
 	if res.Error != "" || res.Digest != p.Digest() {
 		t.Fatalf("reread: got %+v, want the new file's digest %s", res, p.Digest())
 	}
-	if ok, err := store.Allowed(servePlace(cfg), allow.Scope{Digest: p.Digest(), Settings: cfg.Settings.AllowedSettings()}); err != nil || !ok {
+	scope := allow.Scope{Digest: p.Digest(), Settings: cfg.Settings.AllowedSettings()}
+	if ok, err := store.Allowed(place, scope); err != nil || !ok {
 		t.Fatalf("the store allows the file as written: %v, %v; want it allowed", ok, err)
 	}
 	for _, o := range others {
-		err := upAllowCheckIn(t, runtimeDir(t, o.dir), cfg.workspace, upFlags(o.rulesFile, o.flags)...)
+		err := upAllowCheckIn(t, runtimeDir(t, o.dir), cfg.Workspace, upFlags(o.rulesFile, o.flags)...)
 		if _, notAllowed := errors.AsType[*launch.NotAllowedError](err); (o.upAllowed && err != nil) || (!o.upAllowed && !notAllowed) {
 			t.Errorf("%s: the next up returned %v; want it allowed: %v", o.name, err, o.upAllowed)
 		}
 	}
-	if stepAside := armServe(t, cfg, p.Digest()); stepAside {
+	if stepAside := armServe(t, socket, p.Digest()); stepAside {
 		t.Fatal("stepped aside for the rules it reread")
-	}
-}
-
-// logBuffer collects a serve's log for a test to wait on.
-type logBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *logBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-// String returns what the log holds so far.
-func (b *logBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-// waitFor waits until the log holds text, for 5 s at most.
-func (b *logBuffer) waitFor(t *testing.T, text string) {
-	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		b.mu.Lock()
-		got := b.buf.String()
-		b.mu.Unlock()
-		if strings.Contains(got, text) {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the log lacks %q:\n%s", text, got)
-		}
-	}
-}
-
-// handEdit is the rules a hand-edit test of serve starts with, and the
-// edit, which adds a rule for `sh -c 'exit 3'`.
-const (
-	handEditLoaded = "rules:\n  - command: true\n    args: none\n"
-	handEdited     = handEditLoaded + "  - command: sh\n    args: any\n"
-)
-
-// runServed runs argv in the container workspace of cfg's serve and
-// returns its exit code.
-func runServed(cfg serveConfig, argv ...string) int {
-	return client.Run(context.Background(), transport.Unix{Path: cfg.socket}, argv, cfg.containerWorkspace, strings.NewReader(""), io.Discard, io.Discard)
-}
-
-// waitServed runs `sh -c 'exit 3'` on cfg's serve until the edit allowing
-// it is served, for 5 s at most.
-func waitServed(t *testing.T, cfg serveConfig) {
-	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); runServed(cfg, "sh", "-c", "exit 3") != 3; time.Sleep(cfg.PollInterval) {
-		if time.Now().After(deadline) {
-			t.Fatal("the edit allowed is not served")
-		}
-	}
-}
-
-// serve rereads a hand edit of its rules file only once it is allowed in
-// its allow store, the one allow.Open opens.
-func TestServeRereadsAHandEditOnceAllowed(t *testing.T) {
-	cfg := watchConfig(t)
-	cfg.watch = false
-	cfg.RulesFile = filepath.Join(cfg.workspace, "hostrun.yaml")
-	if err := os.WriteFile(cfg.RulesFile, []byte(handEditLoaded), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	store, err := allow.Open(envOf(map[string]string{"XDG_DATA_HOME": t.TempDir()}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.allows = store
-	var log logBuffer
-	startLoggingServe(t, cfg, slog.New(slog.NewTextHandler(&log, nil)))
-	if err := os.WriteFile(cfg.RulesFile, []byte(handEdited), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	log.waitFor(t, "rules changed but not allowed")
-	if code := runServed(cfg, "sh", "-c", "exit 3"); code != protocol.ExitRejected {
-		t.Fatalf("a command of the edit not allowed exited %d, want %d", code, protocol.ExitRejected)
-	}
-	allowtest.Allow(t, store, servePlace(cfg), allow.NewTarget(cfg.RulesFile, rules.ContentDigest([]byte(handEdited)), cfg.Settings.AllowedSettings()))
-	waitServed(t, cfg)
-}
-
-// serve checks and records the allow of its own runtime directory, the
-// one its socket lies in: an allow of the hand edit for another runtime
-// directory of the workspace does not let it serve the edit, the request
-// it records is that of its own runtime directory, leaving the other's,
-// and the allow of its own lets it serve the edit.
-func TestServeChecksAndRecordsTheAllowOfItsOwnRuntimeDir(t *testing.T) {
-	cfg := watchConfig(t)
-	cfg.watch = false
-	cfg.RulesFile = filepath.Join(cfg.workspace, "hostrun.yaml")
-	if err := os.WriteFile(cfg.RulesFile, []byte(handEditLoaded), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	store, err := allow.Open(envOf(map[string]string{"XDG_DATA_HOME": t.TempDir()}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.allows = store
-	// The runtime directory, apart from the workspace, as `up` gives it.
-	own, err := os.MkdirTemp("", "hrr")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(own) })
-	cfg.socket = filepath.Join(own, "h.sock")
-	t.Cleanup(func() { os.Remove(launch.ApprovalSocket(own)) })
-	other := filepath.Join(t.TempDir(), "other")
-	edited := allow.NewTarget(cfg.RulesFile, rules.ContentDigest([]byte(handEdited)), cfg.Settings.AllowedSettings())
-	allowtest.Allow(t, store, allow.Place{Workspace: cfg.workspace, RuntimeDir: other}, edited)
-	if err := store.Request(allow.Place{Workspace: cfg.workspace, RuntimeDir: other}, allow.NewTarget(cfg.RulesFile, "other request", nil)); err != nil {
-		t.Fatal(err)
-	}
-	var log logBuffer
-	startLoggingServe(t, cfg, slog.New(slog.NewTextHandler(&log, nil)))
-	if err := os.WriteFile(cfg.RulesFile, []byte(handEdited), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	log.waitFor(t, "rules changed but not allowed")
-	if code := runServed(cfg, "sh", "-c", "exit 3"); code != protocol.ExitRejected {
-		t.Fatalf("a command of an edit allowed for another runtime directory exited %d, want %d", code, protocol.ExitRejected)
-	}
-	got, ok, err := pendingOf(store, cfg.workspace, own)
-	if err != nil || !ok || got.Digest != edited.Digest {
-		t.Fatalf("Pending of its own runtime directory = %+v, %v, %v; want the request of the edit", got, ok, err)
-	}
-	if got, ok, err := pendingOf(store, cfg.workspace, other); err != nil || !ok || got.Digest != "other request" {
-		t.Fatalf("Pending of the other runtime directory = %+v, %v, %v; want its own request", got, ok, err)
-	}
-	allowtest.Allow(t, store, servePlace(cfg), edited)
-	waitServed(t, cfg)
-}
-
-// serve without reread leaves an allowed hand edit to the next up: it
-// goes on serving the rules it loaded, and the next arm makes it step
-// aside. With no watcher there is no log to wait on, so the test waits
-// many of its polls.
-func TestServeWithoutRereadLeavesAnAllowedHandEditToTheNextUp(t *testing.T) {
-	cfg := watchConfig(t)
-	cfg.watch = false
-	cfg.Reread = false
-	cfg.RulesFile = filepath.Join(cfg.workspace, "hostrun.yaml")
-	if err := os.WriteFile(cfg.RulesFile, []byte(handEditLoaded), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	store, err := allow.Open(envOf(map[string]string{"XDG_DATA_HOME": t.TempDir()}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.allows = store
-	startServe(t, cfg)
-	if err := os.WriteFile(cfg.RulesFile, []byte(handEdited), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	digest := rules.ContentDigest([]byte(handEdited))
-	allowtest.Allow(t, store, servePlace(cfg), allow.NewTarget(cfg.RulesFile, digest, cfg.Settings.AllowedSettings()))
-	time.Sleep(20 * cfg.PollInterval)
-	if code := runServed(cfg, "sh", "-c", "exit 3"); code != protocol.ExitRejected {
-		t.Fatalf("a command of the edit exited %d, want %d", code, protocol.ExitRejected)
-	}
-	if stepAside := armServe(t, cfg, digest); !stepAside {
-		t.Fatal("kept running for an arm with the edit")
 	}
 }
 
@@ -1820,28 +1029,25 @@ func TestServeWithoutRereadLeavesAnAllowedHandEditToTheNextUp(t *testing.T) {
 // daemon checks, though serve was given a setting `up` without flags does
 // not resolve; the daemon then serves the edit.
 func TestServeRecordsTheAllowRequestOfAHandEdit(t *testing.T) {
-	base, err := os.MkdirTemp("", "hrs")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(base) })
+	base := serveBase(t)
+	socket := filepath.Join(base, "h.sock")
 	rulesFile := filepath.Join(base, ".devcontainer", "hostrunner-rules.yaml")
 	if err := os.MkdirAll(filepath.Dir(rulesFile), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(rulesFile, []byte(handEditLoaded), 0o644); err != nil {
+	if err := os.WriteFile(rulesFile, []byte(servingtest.HandEditLoaded), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	getenv := envOf(map[string]string{"XDG_DATA_HOME": t.TempDir()})
-	cfg, err := parseServe([]string{
-		"--socket", filepath.Join(base, "h.sock"), "--workspace", base, "--container-workspace", "/workspaces/app",
+	getenv := servingtest.EnvOf(map[string]string{"XDG_DATA_HOME": t.TempDir()})
+	cfg, err := prepareServe([]string{
+		"--socket", socket, "--workspace", base, "--container-workspace", "/workspaces/app",
 		"--grace", "1m", "--poll-interval", "10ms",
-	}, getenv, io.Discard)
+	}, getenv)
 	if err != nil {
 		t.Fatal(err)
 	}
-	startServe(t, cfg)
-	if err := os.WriteFile(rulesFile, []byte(handEdited), 0o644); err != nil {
+	startServe(t, cfg, socket)
+	if err := os.WriteFile(rulesFile, []byte(servingtest.HandEdited), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	ac, err := parseAllow([]string{base}, getenv, io.Discard)
@@ -1849,7 +1055,7 @@ func TestServeRecordsTheAllowRequestOfAHandEdit(t *testing.T) {
 		t.Fatal(err)
 	}
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(cfg.PollInterval) {
-		if _, ok, err := pendingOf(ac.store, base, base); err != nil || ok {
+		if _, ok, err := servingtest.PendingOf(ac.store, base, base); err != nil || ok {
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1862,7 +1068,84 @@ func TestServeRecordsTheAllowRequestOfAHandEdit(t *testing.T) {
 	if err := runAllow(ac, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	waitServed(t, cfg)
+	waitServed(t, cfg, socket)
+}
+
+// serveBase returns a new directory for the workspace and the socket of a
+// serve, short for the socket path limit, removed when the test ends.
+func serveBase(t *testing.T) string {
+	t.Helper()
+	base, err := os.MkdirTemp("", "hrs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(base) })
+	return base
+}
+
+// startServe runs serving.Serve with cfg, listening on socket, in the
+// background, and returns once its socket and its approval socket accept
+// connections. The serve is stopped when the test ends.
+func startServe(t *testing.T, cfg serving.Config, socket string) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		_ = serving.Serve(ctx, cfg, slog.New(slog.DiscardHandler), nil)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-exited
+	})
+	for _, path := range []string{socket, launch.ApprovalSocket(filepath.Dir(socket))} {
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			if c, err := net.Dial("unix", path); err == nil {
+				c.Close()
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("nothing listens on %s", path)
+			}
+		}
+	}
+}
+
+// armServe arms the serve listening on socket with the config digest and
+// returns whether it answers that it steps aside.
+func armServe(t *testing.T, socket, digest string) bool {
+	t.Helper()
+	c, err := transport.Unix{Path: launch.ApprovalSocket(filepath.Dir(socket))}.Dial(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	arm := protocol.Arm{Version: protocol.Version, ConfigDigest: digest}
+	if err := protocol.WriteJSON(c, protocol.FrameArm, arm); err != nil {
+		t.Fatal(err)
+	}
+	f, err := protocol.ReadFrame(c)
+	var reply protocol.Armed
+	if err != nil || f.Type != protocol.FrameArmed || protocol.DecodeJSON(f, &reply) != nil {
+		t.Fatalf("arm: frame %v, err %v", f.Type, err)
+	}
+	return reply.Restart
+}
+
+// waitServed runs `sh -c 'exit 3'` on the serve of cfg listening on socket
+// until the edit allowing it is served, for 5 s at most.
+func waitServed(t *testing.T, cfg serving.Config, socket string) {
+	t.Helper()
+	run := func() int {
+		argv := []string{"sh", "-c", "exit 3"}
+		return client.Run(context.Background(), transport.Unix{Path: socket}, argv, cfg.ContainerWorkspace,
+			strings.NewReader(""), io.Discard, io.Discard)
+	}
+	for deadline := time.Now().Add(5 * time.Second); run() != 3; time.Sleep(cfg.PollInterval) {
+		if time.Now().After(deadline) {
+			t.Fatal("the edit allowed is not served")
+		}
+	}
 }
 
 // TestParseInstructions checks that --append takes an optional path,
@@ -2040,52 +1323,6 @@ func TestIsTerminal(t *testing.T) {
 	})
 }
 
-// helloInfo opens the approval socket of the serve on socket and returns
-// the daemon's hello.
-func helloInfo(t *testing.T, socket string) protocol.DaemonInfo {
-	t.Helper()
-	c, err := net.Dial("unix", launch.ApprovalSocket(filepath.Dir(socket)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-	if err := protocol.WriteJSON(c, protocol.FrameHello, protocol.Hello{Version: protocol.ApprovalVersion}); err != nil {
-		t.Fatal(err)
-	}
-	f, err := protocol.ReadFrame(c)
-	var info protocol.DaemonInfo
-	if err != nil || f.Type != protocol.FrameDaemonInfo || protocol.DecodeJSON(f, &info) != nil {
-		t.Fatalf("hello: frame %v, err %v", f.Type, err)
-	}
-	return info
-}
-
-// serve --watch reports its armed container stopped once the watcher sees
-// it stop, while it counts the grace; not while waiting for it or while it
-// runs.
-func TestServeReportsTheArmedContainerStopped(t *testing.T) {
-	cfg := watchConfig(t)
-	cfg.Grace = 2 * time.Second // long enough to ask while it counts
-	rt := &watchtest.Runtime{}
-	startServe(t, cfg, rt)
-	if helloInfo(t, cfg.socket).ContainerStopped {
-		t.Fatal("the hello reported the container stopped while waiting for it")
-	}
-	rt.Start("c")
-	for until := time.Now().Add(20 * cfg.PollInterval); time.Now().Before(until); time.Sleep(cfg.PollInterval) {
-		if helloInfo(t, cfg.socket).ContainerStopped {
-			t.Fatal("the hello reported the armed container stopped while it runs")
-		}
-	}
-	rt.Stop("c")
-	for deadline := time.Now().Add(5 * time.Second); !helloInfo(t, cfg.socket).ContainerStopped; time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("the hello never reported the armed container stopped")
-		}
-	}
-}
-
 func TestParseUpRestart(t *testing.T) {
 	base := []string{"--dir", "/d", "--workspace", "/w", "--container-workspace", "/c"}
 	for _, tt := range []struct {
@@ -2096,7 +1333,12 @@ func TestParseUpRestart(t *testing.T) {
 		{[]string{"--restart", "--kill"}, stop.Kill},
 		{[]string{"--restart", "--wait"}, stop.Wait},
 	} {
-		got, err := parseUp(append(base, tt.flags...), "/bin/hostrunner", withDataHome(noEnv), io.Discard)
+		got, err := parseUp(
+			append(base, tt.flags...),
+			"/bin/hostrunner",
+			servingtest.WithDataHome(servingtest.NoEnv),
+			io.Discard,
+		)
 		if err != nil {
 			t.Fatalf("%q: %v", tt.flags, err)
 		}
@@ -2105,9 +1347,38 @@ func TestParseUpRestart(t *testing.T) {
 		}
 	}
 	for _, flags := range [][]string{{"--kill"}, {"--wait"}, {"--restart", "--kill", "--wait"}} {
-		if _, err := parseUp(append(base, flags...), "/bin/hostrunner", noEnv, io.Discard); err == nil {
+		if _, err := parseUp(append(base, flags...), "/bin/hostrunner", servingtest.NoEnv, io.Discard); err == nil {
 			t.Errorf("%q: expected a usage error", flags)
 		}
+	}
+}
+
+// `up --restart` gives the daemon it replaces up's stop timeout to close
+// its sockets: one that never does fails the restart once that timeout,
+// not the default, is over.
+func TestUpRestartWaitsUpsStopTimeout(t *testing.T) {
+	isolate(t)
+	emptyStdin(t)
+	ws, _ := devcontainerWith(t, allowRules, "hostrunner-rules.yaml")
+	refuseUp(t, ws)
+	if _, _, err := runAllowCmd(t, "allow", ws); err != nil {
+		t.Fatal(err)
+	}
+	rd := runtimeDir(t, "a")
+	if err := os.MkdirAll(rd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fakedaemon.ServeStuck(t, rd)
+	err := run(
+		[]string{
+			"up", "--restart", "--stop-timeout", "200ms",
+			"--dir", rd, "--workspace", ws, "--container-workspace", "/w",
+		},
+		io.Discard,
+		io.Discard,
+	)
+	if err == nil || !strings.Contains(err.Error(), "the daemon did not stop within 200ms") {
+		t.Fatalf("got %v, want the error of up's stop timeout, 200ms", err)
 	}
 }
 
@@ -2115,7 +1386,7 @@ func TestParseUpRestart(t *testing.T) {
 // XDG_RUNTIME_DIR=/run/user/1000 alone.
 var (
 	xdgVars = map[string]string{"XDG_RUNTIME_DIR": "/run/user/1000"}
-	xdgEnv  = envOf(xdgVars)
+	xdgEnv  = servingtest.EnvOf(xdgVars)
 )
 
 func TestParseStop(t *testing.T) {
@@ -2124,15 +1395,45 @@ func TestParseStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	const stopTimeout = 10 * time.Second // the default
+	// The unit directory of the user service manager, where up puts the
+	// units of an activation socket.
+	const unitDir = "/run/user/1000/systemd/user"
 	for _, tt := range []struct {
 		args []string
 		want stop.Config
 	}{
-		{nil, stop.Config{Root: "/run/user/1000/hostrunner", Cwd: cwd, Commands: stop.Commands{StopTimeout: stopTimeout}}},
-		{[]string{"--dir", "/run/user/1000/hostrunner/abc"}, stop.Config{Dir: "/run/user/1000/hostrunner/abc", Cwd: cwd, Commands: stop.Commands{StopTimeout: stopTimeout}}},
-		{[]string{"--all"}, stop.Config{Root: "/run/user/1000/hostrunner", All: true, Cwd: cwd, Commands: stop.Commands{StopTimeout: stopTimeout}}},
-		{[]string{"--choose", "--kill"}, stop.Config{Root: "/run/user/1000/hostrunner", Choose: true, Cwd: cwd, Commands: stop.Commands{Answer: stop.Kill, StopTimeout: stopTimeout}}},
-		{[]string{"--wait"}, stop.Config{Root: "/run/user/1000/hostrunner", Cwd: cwd, Commands: stop.Commands{Answer: stop.Wait, StopTimeout: stopTimeout}}},
+		{nil, stop.Config{
+			Root:     "/run/user/1000/hostrunner",
+			Cwd:      cwd,
+			UnitDir:  unitDir,
+			Commands: stop.Commands{StopTimeout: stopTimeout},
+		}},
+		{[]string{"--dir", "/run/user/1000/hostrunner/abc"}, stop.Config{
+			Dir:      "/run/user/1000/hostrunner/abc",
+			Cwd:      cwd,
+			UnitDir:  unitDir,
+			Commands: stop.Commands{StopTimeout: stopTimeout},
+		}},
+		{[]string{"--all"}, stop.Config{
+			Root:     "/run/user/1000/hostrunner",
+			All:      true,
+			Cwd:      cwd,
+			UnitDir:  unitDir,
+			Commands: stop.Commands{StopTimeout: stopTimeout},
+		}},
+		{[]string{"--choose", "--kill"}, stop.Config{
+			Root:     "/run/user/1000/hostrunner",
+			Choose:   true,
+			Cwd:      cwd,
+			UnitDir:  unitDir,
+			Commands: stop.Commands{Answer: stop.Kill, StopTimeout: stopTimeout},
+		}},
+		{[]string{"--wait"}, stop.Config{
+			Root:     "/run/user/1000/hostrunner",
+			Cwd:      cwd,
+			UnitDir:  unitDir,
+			Commands: stop.Commands{Answer: stop.Wait, StopTimeout: stopTimeout},
+		}},
 	} {
 		got, err := parseStop("stop", tt.args, "/bin/hostrunner", xdgEnv, io.Discard)
 		if err != nil {
@@ -2165,13 +1466,32 @@ func TestParseStopRejectsExclusiveFlags(t *testing.T) {
 // Without XDG_RUNTIME_DIR, stop needs a runtime root from a setting or a
 // runtime directory.
 func TestParseStopNeedsARuntimeRootWithoutDir(t *testing.T) {
-	if _, err := parseStop("stop", nil, "/bin/hostrunner", noEnv, io.Discard); !errors.Is(err, errNoRuntimeRoot) {
+	if _, err := parseStop(
+		"stop",
+		nil,
+		"/bin/hostrunner",
+		servingtest.NoEnv,
+		io.Discard,
+	); !errors.Is(err, errNoRuntimeRoot) {
 		t.Fatalf("got %v, want it to need a runtime root or --dir", err)
 	}
-	if _, err := parseStop("stop", []string{"--dir", "/d"}, "/bin/hostrunner", noEnv, io.Discard); err != nil {
-		t.Fatalf("--dir: %v", err)
+	// Nor is there a unit directory to find activation sockets in.
+	if got, err := parseStop(
+		"stop",
+		[]string{"--dir", "/d"},
+		"/bin/hostrunner",
+		servingtest.NoEnv,
+		io.Discard,
+	); err != nil || got.UnitDir != "" {
+		t.Fatalf("--dir: got the unit directory %q, %v; want none", got.UnitDir, err)
 	}
-	if got, err := parseStop("stop", []string{"--runtime-root", "/r"}, "/bin/hostrunner", noEnv, io.Discard); err != nil || got.Root != "/r" {
+	if got, err := parseStop(
+		"stop",
+		[]string{"--runtime-root", "/r"},
+		"/bin/hostrunner",
+		servingtest.NoEnv,
+		io.Discard,
+	); err != nil || got.Root != "/r" {
 		t.Fatalf("--runtime-root: got %q, %v; want /r", got.Root, err)
 	}
 }
@@ -2209,16 +1529,22 @@ func TestStopRestartAndApproveResolveTheirSettings(t *testing.T) {
 	}
 	for _, tt := range tests {
 		for _, name := range []string{"stop", "restart"} {
-			got, err := parseStop(name, tt.stopFlags, "/bin/hostrunner", withDataHome(envOf(tt.vars)), io.Discard)
+			got, err := parseStop(
+				name,
+				tt.stopFlags,
+				"/bin/hostrunner",
+				servingtest.WithDataHome(servingtest.EnvOf(tt.vars)),
+				io.Discard,
+			)
 			if err != nil || got.Root != tt.root || got.StopTimeout != tt.stopTimeout {
 				t.Errorf("%s, %s: got %q and %v, %v; want %q and %v", name, tt.name, got.Root, got.StopTimeout, err, tt.root, tt.stopTimeout)
 			}
 		}
-		got, err := parseApprove(tt.rootFlags, envOf(tt.vars), io.Discard)
+		got, err := parseApprove(tt.rootFlags, servingtest.EnvOf(tt.vars), io.Discard)
 		if err != nil || got.Root != tt.root || got.TailLines != tt.tailLines {
 			t.Errorf("approve, %s: got %q, tail lines %d, %v; want %q and %d", tt.name, got.Root, got.TailLines, err, tt.root, tt.tailLines)
 		}
-		withDir, err := parseApprove(append([]string{"--dir", "/d"}, tt.rootFlags...), envOf(tt.vars), io.Discard)
+		withDir, err := parseApprove(append([]string{"--dir", "/d"}, tt.rootFlags...), servingtest.EnvOf(tt.vars), io.Discard)
 		if err != nil || withDir.TailLines != tt.tailLines {
 			t.Errorf("approve --dir, %s: got tail lines %d, %v; want %d", tt.name, withDir.TailLines, err, tt.tailLines)
 		}
@@ -2248,7 +1574,8 @@ func TestStopRestartAndApproveRefuseInvalidSettings(t *testing.T) {
 		{"zero flag", xdgVars, []string{"--stop-timeout", "0s"}, "--stop-timeout: must be positive; usage: hostrunner stop"},
 		{"empty flag", xdgVars, []string{"--runtime-root", ""}, "--runtime-root: empty path; usage: hostrunner stop"},
 	} {
-		if _, err := parseStop("stop", tt.args, "/bin/hostrunner", envOf(tt.vars), io.Discard); err == nil || !strings.Contains(err.Error(), tt.want) {
+		if _, err := parseStop("stop", tt.args, "/bin/hostrunner", servingtest.EnvOf(tt.vars), io.Discard); err == nil ||
+			!strings.Contains(err.Error(), tt.want) {
 			t.Errorf("stop, %s: got %v, want an error containing %q", tt.name, err, tt.want)
 		}
 	}
@@ -2268,14 +1595,21 @@ func TestStopRestartAndApproveRefuseInvalidSettings(t *testing.T) {
 		{"non-numeric tail lines flag", xdgVars, []string{"--approve-tail-lines", "many"}, `invalid value "many" for flag -approve-tail-lines`},
 		{"hex tail lines flag", xdgVars, []string{"--approve-tail-lines", "0x10"}, `invalid value "0x10" for flag -approve-tail-lines: parse error`},
 	} {
-		if _, err := parseApprove(tt.args, envOf(tt.vars), io.Discard); err == nil || !strings.Contains(err.Error(), tt.want) {
+		if _, err := parseApprove(tt.args, servingtest.EnvOf(tt.vars), io.Discard); err == nil ||
+			!strings.Contains(err.Error(), tt.want) {
 			t.Errorf("approve, %s: got %v, want an error containing %q", tt.name, err, tt.want)
 		}
 	}
 }
 
 func TestParseRestartStartsTheInstalledHostrunner(t *testing.T) {
-	got, err := parseStop("restart", []string{"--all"}, "/home/u/.local/bin/hostrunner", withDataHome(xdgEnv), io.Discard)
+	got, err := parseStop(
+		"restart",
+		[]string{"--all"},
+		"/home/u/.local/bin/hostrunner",
+		servingtest.WithDataHome(xdgEnv),
+		io.Discard,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2292,7 +1626,13 @@ func TestParseRestartStartsTheInstalledHostrunner(t *testing.T) {
 // there is nothing to check against, which is an error of restart, not of
 // stop.
 func TestParseRestartFindsTheAllowStore(t *testing.T) {
-	got, err := parseStop("restart", []string{"--all"}, "/bin/hostrunner", envOf(map[string]string{"XDG_RUNTIME_DIR": "/run/user/1000", "HOME": "/home/u"}), io.Discard)
+	got, err := parseStop(
+		"restart",
+		[]string{"--all"},
+		"/bin/hostrunner",
+		servingtest.EnvOf(map[string]string{"XDG_RUNTIME_DIR": "/run/user/1000", "HOME": "/home/u"}),
+		io.Discard,
+	)
 	if want := "/home/u/.local/share/hostrunner/allow"; err != nil || got.Restart == nil || got.Restart.Allows.Dir != want {
 		t.Fatalf("got %+v, %v; want the allow store %q", got.Restart, err, want)
 	}
@@ -2314,7 +1654,13 @@ func TestParseRestartResolvesTheNewDaemonsSettings(t *testing.T) {
 	host := settingsFile(t, "stop_timeout: 1m\ngrace: 2m\nworkspaces:\n  "+ws+":\n    poll_interval: 3s\n")
 	wsFile := settingsFile(t, "ask_timeout: 4m\n")
 	vars := map[string]string{"XDG_RUNTIME_DIR": "/run/user/1000", "HOSTRUNNER_SETTINGS": host, "HOSTRUNNER_READY_TIMEOUT": "5s"}
-	got, err := parseStop("restart", []string{"--workspace-settings", wsFile, "--rules-file", "/r/hostrun.yaml"}, "/bin/hostrunner", withDataHome(envOf(vars)), io.Discard)
+	got, err := parseStop(
+		"restart",
+		[]string{"--workspace-settings", wsFile, "--rules-file", "/r/hostrun.yaml"},
+		"/bin/hostrunner",
+		servingtest.WithDataHome(servingtest.EnvOf(vars)),
+		io.Discard,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2348,7 +1694,13 @@ func TestParseRestartKeepsTheRunningDaemonsSelector(t *testing.T) {
 	ws := t.TempDir()
 	const id = "0123456789abcdefghijklmnopqrstuv0123456789abcdefghij"
 	vars := map[string]string{"XDG_RUNTIME_DIR": "/run/user/1000", "HOSTRUNNER_CONFIG_FILE": "/v/devcontainer.json"}
-	got, err := parseStop("restart", []string{"--all", "--devcontainer-id", id}, "/bin/hostrunner", withDataHome(envOf(vars)), io.Discard)
+	got, err := parseStop(
+		"restart",
+		[]string{"--all", "--devcontainer-id", id},
+		"/bin/hostrunner",
+		servingtest.WithDataHome(servingtest.EnvOf(vars)),
+		io.Discard,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2372,7 +1724,13 @@ func TestParseRestartRefusesTheDaemonsPathFlagsWithAll(t *testing.T) {
 			t.Errorf("--%s: got %v, want %q with the usage", flagName, err, want)
 		}
 	}
-	if _, err := parseStop("restart", []string{"--choose", "--rules-file", "/r/file.yaml"}, "/bin/hostrunner", withDataHome(xdgEnv), io.Discard); err != nil {
+	if _, err := parseStop(
+		"restart",
+		[]string{"--choose", "--rules-file", "/r/file.yaml"},
+		"/bin/hostrunner",
+		servingtest.WithDataHome(xdgEnv),
+		io.Discard,
+	); err != nil {
 		t.Errorf("--choose, which restarts one daemon: %v", err)
 	}
 }
@@ -2398,7 +1756,8 @@ func TestParseRestartRefusesAnEmptyConfig(t *testing.T) {
 // source.
 func TestParseRestartFindsAnInvalidDaemonSettingForTheNewDaemon(t *testing.T) {
 	bad := settingsFile(t, "grace: soon\n")
-	got, err := parseStop("restart", nil, "/bin/hostrunner", withDataHome(envOf(map[string]string{"XDG_RUNTIME_DIR": "/run/user/1000", "HOSTRUNNER_SETTINGS": bad})), io.Discard)
+	badEnv := servingtest.EnvOf(map[string]string{"XDG_RUNTIME_DIR": "/run/user/1000", "HOSTRUNNER_SETTINGS": bad})
+	got, err := parseStop("restart", nil, "/bin/hostrunner", servingtest.WithDataHome(badEnv), io.Discard)
 	if err != nil {
 		t.Fatalf("parse: %v; want the setting found only for the new daemon", err)
 	}
