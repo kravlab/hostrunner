@@ -841,3 +841,57 @@ for any failure the live e2e shows.
   say what the README says: `poll_interval` only sets how often an
   approval session's hub rereads the rules file; the ADR is 0014,
   accepted.
+
+## Branch review
+- Branch: `feat/daemonless-mode`
+- Primary branch: `main`
+- Fixed point: `ee12634`
+- Reviewed commit: `1674340`
+- Fix decision: Fix all confirmed findings
+- Fix commits: `d7e88ad`
+
+## Decided in the branch review
+
+- Spec findings, all fixed:
+  - P1: after `update`, the program version an installed unit still
+    names is kept, so a request process does not lose its program.
+  - P3: a request process names the container of an armed request.
+  - P2: the client tests run per-request against the real request
+    process and the real approval hub. The serve and request-process
+    wiring moved to `internal/serving`.
+  - P4–P7: the bodies of #174, #176 and #179 now match what was built.
+    They name `stopped_inspection_max_age`, `up --stop-timeout`, the new
+    relay frames and the work beyond the stories.
+- Standards findings: S1–S14 fixed, with two rejected.
+  - S7 was rejected at assessment. The code names the systemd
+    `.socket` unit, not the Activation socket term that `CONTEXT.md`
+    bans.
+  - S10a was rejected at fix time: `ApprovalHub` takes only the unit
+    dir, a per-process setting.
+- N1 (#208): the flaky allow test read the rules file between the
+  truncate and the write of `os.WriteFile`. The serving tests now write
+  a rules edit atomically. Before the fix it failed 7 of 200 runs;
+  after, 0 of 100 runs for each of the three tests. The same fix
+  closes #209, the race of `TestServeServesAChangeOfMountsOnlyOnceAllowed`
+  (5 of 200 runs before).
+- Known differences and gaps, kept:
+  - Six per-request client cases stay on the in-memory hub, because
+    the real hub cannot produce their condition:
+    - four need the reread question, which the real hub never asks;
+    - one needs an allow write that fails after a read that passes,
+      and root ignores write protection;
+    - one needs a request with no allow record, and the hub always
+      records one.
+  - The mount-check tests with injected results, the relative-program
+    tests and `WithRulesNotAllowed` stay on the in-memory path.
+  - A request process refuses with 125 where a daemon refuses with 126
+    when the allow cannot be checked. A warning that picks nothing is
+    not available in a request process.
+  - Not covered per-request:
+    - the `FrameArm` refusal on the container's socket;
+    - `TestAddRuleRereadsAHandEditWithoutAsking`, which needs a
+      settable `poll_interval` in the per-request harness.
+  - In `daemon.Server`, if `WithHub` and `WithSessionSocket` are both
+    given, the last one wins. No caller combines them.
+  - The client tests still edit rules in place with `os.WriteFile`, as
+    an editor does. They did not fail in 150 runs.
